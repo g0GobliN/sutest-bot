@@ -793,11 +793,13 @@ def ci_sentence(report: "Report") -> str:
             + (f", {count['pending']} still running" if count["pending"] else ""))
 
 
-def cited_files(previous: list[dict] | None, limit: int = 4000) -> str:
+def cited_files(previous: list[dict] | None, limit: int = 40000) -> str:
     """The current text of the files a previous round cited, so the model can check it.
 
     A carried finding quotes the text it saw. Without that text the model can only
-    repeat it, which is how a fixed finding stays open for rounds.
+    repeat it, which is how a fixed finding stays open for rounds. The limit is
+    generous on purpose: a fix often lands at the end of a file, and a truncated
+    window there reads as "still present" no matter what the diff did.
     """
     seen: dict[str, str] = {}
     for item in previous or []:
@@ -805,9 +807,11 @@ def cited_files(previous: list[dict] | None, limit: int = 4000) -> str:
         if path in seen or not path.is_file():
             continue
         try:
-            seen[path] = path.read_text(encoding="utf-8", errors="replace")[:limit]
+            text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
+        seen[path] = text if len(text) <= limit else text[:limit] + (
+            f"\n… {path} is longer than {limit} characters and was cut here.")
     if not seen:
         return ""
     blocks = [f"--- {path} (current) ---\n{text}" for path, text in seen.items()]
