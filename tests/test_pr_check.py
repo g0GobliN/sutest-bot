@@ -214,7 +214,7 @@ class CarriedFinding(unittest.TestCase):
 
 
 class CitedFiles(unittest.TestCase):
-    def test_a_long_file_is_cut_with_a_marker(self, tmp_path=None):
+    def test_a_long_file_is_cut_with_a_marker(self):
         import tempfile
         handle = tempfile.NamedTemporaryFile("w", suffix=".py", delete=False)
         handle.write("x = 1\n" * 50)

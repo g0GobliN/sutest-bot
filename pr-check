@@ -816,7 +816,12 @@ def current_files(previous: list[dict] | None, limit: int = 40000) -> dict[str, 
 
 def carried_is_open(answer: dict, item: dict,
                     texts: dict[str, str]) -> tuple[bool, str, bool, bool]:
-    """Whether a carried finding is still open, why, and whether it was verified.
+    """Whether a carried finding is open, why, whether it was verified, and
+    whether the model stated a verdict at all.
+
+    Returns ``(open, reason, verified, explicit)``. ``verified`` and
+    ``explicit`` are only meaningful while ``open`` is true: a closed finding
+    carries no evidence requirement.
 
     A finding closes only on an explicit ``fixed`` verdict. When the model says
     it is not fixed but quotes no line of the current file, the finding stays
