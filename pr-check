@@ -376,8 +376,10 @@ def review_shape(report: Report) -> None:
         state = str(issue.get("state") or "").upper()
         if state and state != "OPEN" and str(pr.get("state")) == "OPEN" and not str(body).lower().count("closes"):
             report.add(LOW, f"issue #{issue.get('number')}", "the linked issue is already closed", "check the link")
-    if pr.get("state") == "OPEN" and not bot and not re.search(r"(?i)\b(closes|fixes|resolves)\s+#\d+", body):
-        report.add(MEDIUM, "body", "the body has no closing reference", "state `Closes #N` in the description")
+    if pr.get("state") == "OPEN" and not bot and issues and \
+            not re.search(r"(?i)\b(closes|fixes|resolves)\s+#\d+", body):
+        report.add(MEDIUM, "body", "the body references an issue without closing it",
+                   "state `Closes #N` in the description")
     if len(body.strip()) < 80 and not bot:
         report.add(MEDIUM, "body", f"the description is {len(body.strip())} characters",
                    "state the problem, the change and how it was validated")
