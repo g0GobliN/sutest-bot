@@ -29,22 +29,55 @@ class StoredVerdict(unittest.TestCase):
         self.assertEqual(prcheck.stored_verdict("verdict **BLOCK**"), "BLOCK")
 
 
-class PassParagraph(unittest.TestCase):
-    def test_green_ci_is_one_paragraph(self):
+class PassReport(unittest.TestCase):
+    def test_green_ci_has_the_report_shape(self):
         r = report(number=7, title="fix: x", changedFiles=1,
                    checks=[{"bucket": "pass"}, {"bucket": "pass"}, {"bucket": "skipping"}])
         text = prcheck.render_pass(r)
-        self.assertIn("all good to go", text)
-        self.assertIn("CI is green (2 passing, 1 skipped)", text)
+        self.assertTrue(text.startswith("**BOT-REVIEW — PASS**"))
+        self.assertIn("Reviewed PR #7 (`fix: x`).", text)
+        self.assertIn("**Review summary**", text)
+        self.assertIn("- No blocking correctness issues identified.", text)
+        self.assertIn("- CI: 2/3 checks passing (1 skipped).", text)
+        self.assertIn("- Changes reviewed across 1 file.", text)
+        self.assertIn("**Final assessment:**", text)
         self.assertNotIn("| severity |", text)
-        self.assertNotIn("\n", text)
 
-    def test_unexplained_failure_is_not_called_unrelated(self):
+    def test_low_findings_are_numbered_observations(self):
+        r = report(number=7, title="fix: x", changedFiles=2,
+                   checks=[{"bucket": "pass"}], findings=[
+                       prcheck.Finding("low", "pr-check:1", "A note.", "Do the thing."),
+                       prcheck.Finding("low", "pr-check:2", "Another note.", "Do the other.")])
+        text = prcheck.render_pass(r)
+        self.assertIn("**Non-blocking observations**", text)
+        self.assertIn("1. **`pr-check:1`** — A note.", text)
+        self.assertIn("   **Recommendation:** Do the thing.", text)
+        self.assertIn("2. **`pr-check:2`** — Another note.", text)
+
+    def test_failing_ci_never_certifies_the_pull_request(self):
         r = report(number=7, title="docs: x", changedFiles=1,
                    checks=[{"bucket": "pass"}, {"bucket": "fail"}])
         text = prcheck.render_pass(r)
-        self.assertIn("nothing in this diff explains them", text)
-        self.assertNotIn("does not touch", text)
+        self.assertIn("1 failing", text)
+        self.assertIn("does not certify", text)
+        self.assertNotIn("eligible for merge", text)
+
+    def test_title_backticks_cannot_break_the_code_span(self):
+        r = report(number=7, title="fix: `code` in title", changedFiles=1, checks=[])
+        text = prcheck.render_pass(r)
+        self.assertIn("`fix: 'code' in title`", text)
+
+    def test_missing_test_finding_drops_the_assurance_line(self):
+        r = report(number=7, title="fix: x", changedFiles=1, checks=[{"bucket": "pass"}],
+                   findings=[prcheck.Finding("medium", "tests", "source changed with no test file", "add one")])
+        text = prcheck.render_pass(r)
+        self.assertNotIn("No missing tests", text)
+
+    def test_no_checks_does_not_claim_merge_eligibility(self):
+        r = report(number=7, title="fix: x", changedFiles=1, checks=[])
+        text = prcheck.render_pass(r)
+        self.assertIn("No CI checks were reported", text)
+        self.assertNotIn("eligible for merge", text)
 
 
 class Shape(unittest.TestCase):
