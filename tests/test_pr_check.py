@@ -101,8 +101,6 @@ class Dedupe(unittest.TestCase):
         self.assertEqual(len(prcheck.dedupe_findings(findings)), 1)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class NoDefect(unittest.TestCase):
@@ -119,3 +117,7 @@ class NoDefect(unittest.TestCase):
             "the arm mixes prices", "Re-price only when every session states a cost."))
         self.assertFalse(prcheck._states_no_defect(
             "the tag is missing", "Add the tag before the CLI parses the prompt."))
+
+
+if __name__ == "__main__":
+    unittest.main()

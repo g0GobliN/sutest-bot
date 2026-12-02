@@ -958,6 +958,8 @@ def review_with_model(report: Report, previous: list[dict] | None = None) -> Non
         })
         if not fixed:
             if _states_no_defect(item["problem"], item["fix"]):
+                print(f"dropped a carried finding whose fix asks for nothing: "
+                      f"{item['where']}", file=sys.stderr)
                 continue
             report.add(item["severity"], item["where"], item["problem"], item["fix"])
             unfixed += 1
@@ -969,6 +971,8 @@ def review_with_model(report: Report, previous: list[dict] | None = None) -> Non
         if key in seen or _problem_key(item["problem"]) in carried:
             continue
         if _states_no_defect(item["problem"], item["fix"]):
+            print(f"dropped a finding whose fix asks for nothing: {item['where']}",
+                  file=sys.stderr)
             continue
         seen.add(key)
         report.add(item["severity"], item["where"], item["problem"], item["fix"])
