@@ -370,14 +370,12 @@ def review_shape(report: Report) -> None:
     if bot:
         report.notes.append("automated pull request: issue-linking and body-length checks skipped")
     if not issues and not bot:
-        report.add(MEDIUM, "pull request body", "the pull request does not close or reference an issue",
+        report.add(MEDIUM, "pull request body", "the pull request does not close an issue",
                    "add `Closes #N` so the change is traceable")
     for issue in issues:
         state = str(issue.get("state") or "").upper()
         if state and state != "OPEN" and str(pr.get("state")) == "OPEN" and not str(body).lower().count("closes"):
             report.add(LOW, f"issue #{issue.get('number')}", "the linked issue is already closed", "check the link")
-    if pr.get("state") == "OPEN" and not bot and not re.search(r"(?i)\b(closes|fixes|resolves)\s+#\d+", body):
-        report.add(MEDIUM, "body", "the body has no closing reference", "state `Closes #N` in the description")
     if len(body.strip()) < 80 and not bot:
         report.add(MEDIUM, "body", f"the description is {len(body.strip())} characters",
                    "state the problem, the change and how it was validated")
@@ -477,6 +475,10 @@ def existing_report(repo: str, number: str, sha: str) -> dict:
 
 def stored_verdict(body: str) -> str:
     """The verdict a posted report states, so a rerun can exit with it."""
+    # A passing report is one paragraph with no verdict line, so it is recognised
+    # by its opening sentence.
+    if body.lstrip().startswith("**BOT-REVIEW**") and "all good to go" in body:
+        return "PASS"
     for name in ("BLOCK", "NEEDS_REVISION", "PASS"):
         if f"verdict **{name}**" in body:
             return name
@@ -1582,7 +1584,7 @@ def review(args) -> int:
     # Read after the lock: the run that held it may have posted while this one
     # waited, and a commit is reviewed once.
     posted = existing_report(repo, number, sha) if repo and sha else empty
-    if posted["channel"] and not args.force_review:
+    if posted["channel"] and not args.force_review and not args.status:
         print(f"This commit ({sha[:7]}) already has a report: "
               f"{posted['url'] or posted['channel']}\n"
               f"Not reviewing it again; pass --force-review to redo it.",
