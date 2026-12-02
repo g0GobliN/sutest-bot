@@ -103,3 +103,19 @@ class Dedupe(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NoDefect(unittest.TestCase):
+    def test_a_fix_that_asks_for_nothing_is_not_a_finding(self):
+        self.assertTrue(prcheck._states_no_defect(
+            "the guard reads wrong", "No change needed; re-verify the filter is intentional."))
+        self.assertTrue(prcheck._states_no_defect(
+            "argued in circles", "No bug here."))
+        self.assertTrue(prcheck._states_no_defect(
+            "argued in circles", "Nothing to fix; the guard is adequate."))
+
+    def test_a_real_fix_is_a_finding(self):
+        self.assertFalse(prcheck._states_no_defect(
+            "the arm mixes prices", "Re-price only when every session states a cost."))
+        self.assertFalse(prcheck._states_no_defect(
+            "the tag is missing", "Add the tag before the CLI parses the prompt."))
