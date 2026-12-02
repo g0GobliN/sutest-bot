@@ -996,31 +996,56 @@ def dedupe_findings(findings: list[Finding]) -> list[Finding]:
 
 
 def render_pass(report: Report) -> str:
-    """A passing review is one plain, human paragraph: good to go, and why."""
+    """A passing review: what was checked, the advisory notes, and the verdict."""
     pr = report.pr
     passing = len([c for c in report.checks if c.get("bucket") == "pass"])
-    fails = len([c for c in report.checks if c.get("bucket") in ("fail", "cancel")])
+    total = len(report.checks)
     skipped = len([c for c in report.checks if c.get("bucket") == "skipping"])
     files = pr.get("changedFiles") or 0
     scope = "1 file" if files == 1 else f"{files} files"
-    if report.checks and fails:
-        ci = (f"CI reports {fails} failing job(s) alongside {passing} passing; nothing in "
-              "this diff explains them, so check the log before merging")
-    elif report.checks:
-        ci = f"CI is green ({passing} passing" + (f", {skipped} skipped" if skipped else "") + ")"
+    fails = len([c for c in report.checks if c.get("bucket") in ("fail", "cancel")])
+    if report.checks:
+        ci = f"{passing}/{total} checks passing"
+        if fails:
+            ci = f"{passing}/{total} checks passing, {fails} failing"
+        if skipped:
+            ci += f" ({skipped} skipped)"
     else:
-        ci = "no checks were reported"
-    text = (
-        f"**BOT-REVIEW** — all good to go. #{pr.get('number')} {pr.get('title') or ''} "
-        f"changes {scope} and {ci}. The diff has no bug, no missing test, no leftover "
-        "debug and no credential, so nothing here needs another round; merge when you are ready."
-    )
-    lows = [f for f in report.findings if f.severity == LOW]
+        ci = "no checks reported"
+    number = pr.get("number")
+    title = " ".join((pr.get("title") or "").split()).replace("`", "'")
+    title = title or "(untitled)"
+    lines = [
+        "**BOT-REVIEW — PASS**",
+        "",
+        f"Reviewed PR #{number} (`{title}`).",
+        "",
+        "**Review summary**",
+        "- No blocking correctness issues identified.",
+    ]
+    if not report.findings:
+        lines.append("- No missing tests, debug artifacts, or exposed credentials detected.")
+    lines.append(f"- CI: {ci}.")
+    lines.append(f"- Changes reviewed across {scope}.")
+    lows = dedupe_findings([f for f in report.findings if f.severity == LOW])
     if lows:
-        notes = "; ".join(f"`{f.where}` — {f.problem} (→ {f.fix})" for f in lows[:3])
-        more = f", plus {len(lows) - 3} more" if len(lows) > 3 else ""
-        text += f" Optional, not blocking: {notes}{more}."
-    return text
+        lines += ["", "**Non-blocking observations**", ""]
+        for n, f in enumerate(lows, 1):
+            lines.append(f"{n}. **`{f.where}`** — {f.problem}")
+            lines.append(f"   **Recommendation:** {f.fix}")
+            lines.append("")
+        lines.pop()
+    if not report.checks:
+        assessment = ("**Final assessment:** No CI checks were reported, so merge "
+                      "eligibility is unverified. Merge once the checks you rely on pass.")
+    elif fails:
+        assessment = ("**Final assessment:** CI has failing checks; this report does not "
+                      "certify the pull request. Resolve them and push again.")
+    else:
+        assessment = ("**Final assessment:** No blocking issues identified. The PR is "
+                      "eligible for merge based on the current reviewed code and passing CI.")
+    lines += ["", assessment]
+    return "\n".join(lines)
 
 
 def render(report: Report) -> str:
