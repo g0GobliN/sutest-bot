@@ -824,6 +824,8 @@ def model_review(diff_text: str, pr: dict,
         "\"problem\": \"what is wrong\", \"fix\": \"the concrete change\"}]}. "
         "No style nitpicks, no praise, at most \" + str(MODEL_MAX_FINDINGS) + \" findings. "
         "Report a blocker only for data loss, credential exposure, a security hole, or code that cannot run."
+        " When your reading of the code finds no defect, return no finding for it: a "
+        "finding states a defect and the concrete change that fixes it."
     )
     previous = previous or []
     if previous:
@@ -955,6 +957,10 @@ def review_with_model(report: Report, previous: list[dict] | None = None) -> Non
             "reason": answer.get("reason") or ("" if answer else "the reviewer did not say"),
         })
         if not fixed:
+            if _states_no_defect(item["problem"], item["fix"]):
+                print(f"dropped a carried finding whose fix asks for nothing: "
+                      f"{item['where']}", file=sys.stderr)
+                continue
             report.add(item["severity"], item["where"], item["problem"], item["fix"])
             unfixed += 1
     seen = {f.where + "|" + f.problem for f in report.findings}
@@ -963,6 +969,10 @@ def review_with_model(report: Report, previous: list[dict] | None = None) -> Non
     for item in findings:
         key = item["where"] + "|" + item["problem"]
         if key in seen or _problem_key(item["problem"]) in carried:
+            continue
+        if _states_no_defect(item["problem"], item["fix"]):
+            print(f"dropped a finding whose fix asks for nothing: {item['where']}",
+                  file=sys.stderr)
             continue
         seen.add(key)
         report.add(item["severity"], item["where"], item["problem"], item["fix"])
@@ -976,6 +986,27 @@ def review_with_model(report: Report, previous: list[dict] | None = None) -> Non
     # comment, which is written for the author of the change.
     print(f"model review: {MODEL_ID}{cost}{rounds} · {added} new finding(s)"
           + (f" · {summary}" if summary else ""), file=sys.stderr)
+
+
+NO_DEFECT = re.compile(
+    r"^\W*(?:"
+    r"no (?:change|fix|action) (?:is )?(?:needed|required|necessary)"
+    r"|no (?:bug|defect)(?: here)?"
+    r"|nothing to (?:fix|change)"
+    r")"
+    r"(?:[.;,]\s*(?:re-?verify|confirm|double-check)\b[^.;]*)?"
+    r"[.\s]*$",
+    re.IGNORECASE)
+
+
+def _states_no_defect(problem: str, fix: str) -> bool:
+    """True when a finding's own text says there is nothing to change.
+
+    A reviewer that argues a line is fine and then files it as a finding blocks the
+    pull request on its own contradiction. Only the fix column can excuse it: the
+    problem column may explain a real defect before it argues the line is safe.
+    """
+    return bool(NO_DEFECT.search(fix or ""))
 
 
 def dedupe_findings(findings: list[Finding]) -> list[Finding]:
