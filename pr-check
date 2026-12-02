@@ -1003,14 +1003,17 @@ def render_pass(report: Report) -> str:
     skipped = len([c for c in report.checks if c.get("bucket") == "skipping"])
     files = pr.get("changedFiles") or 0
     scope = "1 file" if files == 1 else f"{files} files"
+    fails = len([c for c in report.checks if c.get("bucket") in ("fail", "cancel")])
     if report.checks:
         ci = f"{passing}/{total} checks passing"
+        if fails:
+            ci = f"{passing}/{total} checks passing, {fails} failing"
         if skipped:
             ci += f" ({skipped} skipped)"
     else:
         ci = "no checks reported"
     number = pr.get("number")
-    title = (pr.get("title") or "").strip()
+    title = (pr.get("title") or "").strip().replace("`", "'")
     lines = [
         "**BOT-REVIEW — PASS**",
         "",
@@ -1019,7 +1022,10 @@ def render_pass(report: Report) -> str:
         "**Review summary**",
         "- No blocking correctness issues identified.",
     ]
-    if not any(f.where.startswith(("tests", "test")) for f in report.findings):
+    missing_test = any("test" in f.problem.lower() and
+                       any(w in f.problem.lower() for w in ("no test", "missing test", "no coverage"))
+                       for f in report.findings)
+    if not missing_test:
         lines.append("- No missing tests, debug artifacts, or exposed credentials detected.")
     lines.append(f"- CI: {ci}.")
     lines.append(f"- Changes reviewed across {scope}.")
@@ -1031,11 +1037,13 @@ def render_pass(report: Report) -> str:
             lines.append(f"   **Recommendation:** {f.fix}")
             lines.append("")
         lines.pop()
-    lines += [
-        "",
-        "**Final assessment:** No blocking issues identified. The PR is eligible for merge "
-        "based on the current reviewed code and passing CI.",
-    ]
+    if fails:
+        assessment = ("**Final assessment:** CI has failing checks; this report does not "
+                      "certify the pull request. Resolve them and push again.")
+    else:
+        assessment = ("**Final assessment:** No blocking issues identified. The PR is "
+                      "eligible for merge based on the current reviewed code and passing CI.")
+    lines += ["", assessment]
     return "\n".join(lines)
 
 
