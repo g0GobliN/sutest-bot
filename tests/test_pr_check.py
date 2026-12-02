@@ -132,3 +132,42 @@ class NoDefect(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CancelledCheck(unittest.TestCase):
+    def test_a_cancelled_check_is_not_a_blocker(self):
+        r = report(number=9, title="x", changedFiles=1,
+                   checks=[{"name": "macos", "bucket": "cancel", "state": "cancelled",
+                            "link": "https://example/runs/1/job/2"}])
+        prcheck.check_ci(r)
+        self.assertNotEqual(r.verdict(), "BLOCK")
+        notes = " ".join(r.notes)
+        self.assertIn("cancelled before it finished", notes)
+        self.assertIn("gh run rerun", notes)
+
+    def test_a_failed_check_is_still_a_blocker(self):
+        r = report(number=9, title="x", changedFiles=1,
+                   checks=[{"name": "tests", "bucket": "fail", "state": "failure",
+                            "link": "https://example/runs/1/job/2"}])
+        prcheck.check_ci(r)
+        self.assertEqual(r.verdict(), "BLOCK")
+
+
+class PreviousRound(unittest.TestCase):
+    def test_a_fixed_finding_is_counted_not_quoted(self):
+        r = report(number=4, title="x", changedFiles=1)
+        r.add("medium", "core.py:3", "a real gap", "close it")
+        r.carried = [
+            {"severity": "high", "where": "core.py:1", "problem": "the rule name is unmeasured",
+             "fix": "use the reason name", "status": "fixed", "reason": "now matches"},
+            {"severity": "low", "where": "core.py:2", "problem": "the reuse baseline differs",
+             "fix": "document it", "status": "still present"},
+        ]
+        body = prcheck.render(r)
+        self.assertIn("1 of 2 fixed", body)
+        self.assertNotIn("the rule name is unmeasured", body)
+        self.assertIn("the reuse baseline differs", body)
+
+
+if __name__ == "__main__":
+    unittest.main()
