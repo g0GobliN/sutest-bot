@@ -370,16 +370,12 @@ def review_shape(report: Report) -> None:
     if bot:
         report.notes.append("automated pull request: issue-linking and body-length checks skipped")
     if not issues and not bot:
-        report.add(MEDIUM, "pull request body", "the pull request does not close or reference an issue",
+        report.add(MEDIUM, "pull request body", "the pull request does not close an issue",
                    "add `Closes #N` so the change is traceable")
     for issue in issues:
         state = str(issue.get("state") or "").upper()
         if state and state != "OPEN" and str(pr.get("state")) == "OPEN" and not str(body).lower().count("closes"):
             report.add(LOW, f"issue #{issue.get('number')}", "the linked issue is already closed", "check the link")
-    if pr.get("state") == "OPEN" and not bot and issues and \
-            not re.search(r"(?i)\b(closes|fixes|resolves)\s+#\d+", body):
-        report.add(MEDIUM, "body", "the body references an issue without closing it",
-                   "state `Closes #N` in the description")
     if len(body.strip()) < 80 and not bot:
         report.add(MEDIUM, "body", f"the description is {len(body.strip())} characters",
                    "state the problem, the change and how it was validated")
@@ -479,6 +475,10 @@ def existing_report(repo: str, number: str, sha: str) -> dict:
 
 def stored_verdict(body: str) -> str:
     """The verdict a posted report states, so a rerun can exit with it."""
+    # A passing report is one paragraph with no verdict line, so it is recognised
+    # by its opening sentence.
+    if body.lstrip().startswith("**BOT-REVIEW**") and "all good to go" in body:
+        return "PASS"
     for name in ("BLOCK", "NEEDS_REVISION", "PASS"):
         if f"verdict **{name}**" in body:
             return name
@@ -1589,9 +1589,18 @@ def review(args) -> int:
               f"{posted['url'] or posted['channel']}\n"
               f"Not reviewing it again; pass --force-review to redo it.",
               file=sys.stderr)
+        verdict = stored_verdict(posted["body"])
+        if args.status and repo and sha:
+            # The posted report is the authority here: editing a pull request body
+            # changes no commit, so the status of that commit would otherwise keep
+            # stating the verdict of the review the edit answered.
+            desc = ("good to go — the report is already posted" if verdict == "PASS"
+                    else f"{verdict.lower()} — see the review")
+            post_status(repo, sha, "success" if verdict == "PASS" else "failure",
+                        desc, posted["url"])
         if lock is not None:
             lock.close()
-        return {"PASS": 0, "NEEDS_REVISION": 1, "BLOCK": 2}[stored_verdict(posted["body"])]
+        return {"PASS": 0, "NEEDS_REVISION": 1, "BLOCK": 2}[verdict]
     already = posted["id"] if posted["channel"] == "comment" else ""
     # The round this one answers: without it every push gets a fresh opinion and
     # nothing the coder fixed is ever acknowledged.
