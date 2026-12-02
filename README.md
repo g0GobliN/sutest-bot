@@ -1,0 +1,124 @@
+# sutra-bot-review
+
+A pull-request reviewer and issue triager for repositories hosted on GitHub. It runs
+from a local checkout, needs no hosted service, and reviews each pull request once per
+pushed commit.
+
+## What it does
+
+- **Reviews pull requests.** For every open pull request whose head commit has not been
+  reviewed yet it reads the diff, runs the deterministic checks, optionally asks a model
+  to read the changed lines, and posts one report: `BLOCK`, `NEEDS_REVISION` or `PASS`.
+  A failing check, a credential, a conflict marker or a source change without a test
+  blocks; real findings are listed by severity with a fix each.
+- **Says good to go in one paragraph.** When nothing blocks, the report is a single
+  sentence-style paragraph instead of a table — the point of a passing review is that
+  there is nothing to work through.
+- **Triages issues.** Every open issue gets one triage role (`needs-triage`,
+  `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`) plus a type (`bug`,
+  `enhancement`, `documentation`, `question`, `performance`) and an area
+  (`area:board`, `area:tests`, `area:docs`, `area:cli`, `area:plugin`, `area:ci`,
+  `area:bench`). It replies only when the question can be answered from the
+  repository's own documentation; otherwise the label is the whole action.
+- **Publishes a commit status** named `bot-review`, so a passing review is visible even
+  where GitHub does not allow the bot to approve its own pull request.
+- **Follows the work.** The watcher reviews repositories whose local checkout shows a
+  commit or reflog entry in the last 24 hours, so a new project needs no registration.
+
+## Requirements
+
+- Python 3.9 or newer. Both scripts use the standard library only.
+- The `gh` CLI, authenticated with a token that can read pull requests, post reviews,
+  comments and commit statuses, and edit issues (`repo` scope on a classic token).
+- A model key is optional. Set `COMMANDCODE_API_KEY`, or leave it unset and only the
+  deterministic checks run. The key is never written to disk by these scripts.
+
+## Install
+
+```bash
+cp pr-check pr-reviewer ~/.local/bin/
+chmod +x ~/.local/bin/pr-check ~/.local/bin/pr-reviewer
+```
+
+`pr-reviewer` runs `~/.local/bin/pr-check`, so keep both in that directory or put it
+first on `PATH`.
+
+## Usage
+
+```bash
+pr-check 12 --repo owner/name                 # collect and print the report
+pr-check 12 --repo owner/name --comment       # post it as a comment
+pr-check 12 --repo owner/name --review        # submit it as a review, with inline comments
+pr-check 12 --repo owner/name --status        # publish the bot-review commit status
+pr-check 12 --repo owner/name --dry-run       # same judgement, write nothing
+
+pr-check issue 7 --repo owner/name            # label the issue, answer when grounded
+pr-check issue 7 --repo owner/name --no-comment
+pr-check issue 7 --repo owner/name --relabel-only   # add type and area, no model call
+
+pr-reviewer --once                            # one pass over the active repositories
+pr-reviewer --once --dry-run                  # show what would be reviewed
+pr-reviewer                                   # poll every 120 seconds
+pr-reviewer add owner/name                    # always watch a repository
+pr-reviewer list                              # show the active repositories
+```
+
+## Running it continuously
+
+A user unit keeps the watcher alive. `~/.config/systemd/user/pr-reviewer.service`:
+
+```ini
+[Unit]
+Description=bot review watcher for GitHub pull requests
+
+[Service]
+ExecStart=%h/.local/bin/pr-reviewer --interval 120
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now pr-reviewer
+```
+
+One watcher per machine: it holds an exclusive lock at
+`~/.cache/sutra-review/reviewer.lock`, and a second instance exits instead of double
+reviewing. State lives in `~/.local/share/pr-reviewer/state.json`, the log in
+`~/.local/share/pr-reviewer/reviewer.log`.
+
+## How often a pull request is reviewed
+
+Each review carries a hidden stamp with the head commit it judged, so the same commit
+is never reviewed twice — a re-run posts nothing. A new push gets a new review, and
+`--force-review` redoes the current commit on demand. The stamp is also how the tool
+finds its own previous review, so it can refresh that comment instead of stacking new
+ones.
+
+## Labels
+
+The five triage roles are the ones used by the reviewed repository, and the bot reads
+that repository's `docs/agents/triage-labels.md` as context when the file exists. Type
+and area labels are created on first use with their colors and descriptions, so an
+issue reads `bug, ready-for-agent, area:tests` instead of a lone status label.
+
+## Safety
+
+- `--dry-run` prints the plan and writes nothing. `--no-comment` and `--no-label` narrow
+  an issue pass, `--no-review` a pull-request pass.
+- The model call never blocks a review: if the endpoint fails, the deterministic checks
+  still produce the report.
+- The model's own cost line (model id, token counts) goes to stderr for the operator and
+  never into the public comment.
+
+## Limitations
+
+- Inline comments can only be placed on lines the diff adds or removes; a finding
+  elsewhere in a changed file is reported in the body instead.
+- GitHub forbids approving a pull request you authored, so on your own pull requests the
+  pass signal is the `bot-review` commit status, not an approval badge.
+- The deterministic checks are heuristics (credential patterns, conflict markers,
+  leftover debug, tests for source changes); the model pass is what reads intent.

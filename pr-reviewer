@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""Review the pull requests of the repositories you are actively working in.
+
+Watching a whole GitHub account burns tokens on repositories nobody is working in,
+so the watcher follows the work: a local checkout whose last commit is younger than
+``--active-hours`` (default 24) is a project being worked on, and its open pull
+requests get reviewed. Nothing has to be registered when work moves to another
+project. ``~/.config/pr-reviewer/repos`` still pins repositories that should be
+watched while quiet. For every open pull request whose head commit has
+not been reviewed yet it runs ``pr-check --greet --status``, which shows a
+"reviewing…" comment that turns into the report and publishes a ``bot-review``
+commit status.
+
+Open issues in the same repositories are triaged once through ``pr-check issue``:
+each gets one triage role (``needs-triage``, ``needs-info``, ``ready-for-agent``,
+``ready-for-human`` or ``wontfix``) plus a type and an area label, and the bot
+replies only when the answer is grounded in the repository's own documentation.
+An issue that already carries a role is left alone.
+
+
+    pr-reviewer add g0GobliN/sutra   # mark the repository being worked in
+    pr-reviewer list                 # show the active list
+    pr-reviewer --once               # one pass over the active repositories
+    pr-reviewer --once --dry-run
+    pr-reviewer                      # keep polling every 120 s
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import fcntl
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+STATE = HOME / ".local/share/pr-reviewer/state.json"
+LOG = HOME / ".local/share/pr-reviewer/reviewer.log"
+REPOS = HOME / ".config/pr-reviewer/repos"
+CHECK = HOME / ".local/bin/pr-check"
+LOCK_DIR = HOME / ".cache/sutra-review"
+
+
+def log(message: str) -> None:
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.open("a", encoding="utf-8") as handle:
+        handle.write(f"{stamp} {message}\n")
+    print(f"{stamp} {message}", flush=True)
+
+
+def gh(*args: str) -> str:
+    proc = subprocess.run(["gh", *args], capture_output=True, text=True)
+    if proc.returncode != 0:
+        log(f"gh {' '.join(args)} failed: {proc.stderr.strip()[:300]}")
+        return ""
+    return proc.stdout
+
+
+ROOTS = HOME / "github_projects"
+
+
+def git(*args: str, cwd: Path) -> str:
+    proc = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def repo_name(url: str) -> str:
+    """``git@github.com:owner/name.git`` and ``https://github.com/owner/name`` both fit."""
+    text = url.strip()
+    if text.endswith(".git"):
+        text = text[: -len(".git")]
+    if text.startswith("git@") and ":" in text:
+        text = text.split(":", 1)[1]
+    elif "github.com/" in text:
+        text = text.split("github.com/", 1)[1]
+    return text if text.count("/") == 1 else ""
+
+
+def discover_active(hours: float, roots: Path = ROOTS) -> list[str]:
+    """Repositories with a commit younger than ``hours``, i.e. the work in progress."""
+    cutoff = time.time() - hours * 3600
+    found: list[str] = []
+    if not roots.is_dir():
+        return found
+    for child in sorted(roots.iterdir()):
+        if not (child / ".git").exists():
+            continue
+        stamps = []
+        for output in (git("log", "-1", "--all", "--format=%ct", cwd=child),
+                       git("reflog", "-1", "--format=%ct", cwd=child)):
+            try:
+                stamps.append(float(output))
+            except ValueError:
+                pass
+        # a checkout is being worked in when it was committed to or touched locally
+        if not stamps or max(stamps) < cutoff:
+            continue
+        name = repo_name(git("remote", "get-url", "origin", cwd=child))
+        if name and name not in found:
+            found.append(name)
+    return found
+
+
+def active_repos() -> list[str]:
+    """The repositories the reviewer is allowed to look at, in file order."""
+    try:
+        raw = REPOS.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    out: list[str] = []
+    for line in raw:
+        entry = line.split("#", 1)[0].strip()
+        if entry and "/" in entry and entry not in out:
+            out.append(entry)
+    return out
+
+
+def write_repos(repos: list[str]) -> None:
+    REPOS.parent.mkdir(parents=True, exist_ok=True)
+    header = "# repositories this reviewer watches, one owner/name per line\n"
+    REPOS.write_text(header + "".join(f"{repo}\n" for repo in repos), encoding="utf-8")
+
+
+def load_state() -> dict:
+    try:
+        return json.loads(STATE.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_state(state: dict) -> None:
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    STATE.write_text(json.dumps(state, indent=1, sort_keys=True))
+
+
+def open_pulls(repo: str) -> list[dict]:
+    raw = gh("pr", "list", "-R", repo, "--state", "open", "--limit", "20",
+             "--json", "number,headRefOid,isDraft,title,author")
+    try:
+        rows = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+    return [row for row in rows if isinstance(row, dict) and row.get("number")]
+
+
+def is_bot(pull: dict) -> bool:
+    author = pull.get("author") or {}
+    login = str(author.get("login") or "")
+    return login.endswith("[bot]") or login.startswith("dependabot")
+
+
+TRIAGE_LABELS = (
+    "needs-triage",
+    "needs-info",
+    "ready-for-agent",
+    "ready-for-human",
+    "wontfix",
+)
+
+
+def open_issues(repo: str, limit: int = 20) -> list[dict]:
+    raw = gh("issue", "list", "-R", repo, "--state", "open", "--limit", str(limit),
+             "--json", "number,title,labels,updatedAt,author")
+    try:
+        rows = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+    return [row for row in rows if isinstance(row, dict) and row.get("number")]
+
+
+def issue_is_triaged(issue: dict) -> bool:
+    names = {str((label or {}).get("name")) for label in issue.get("labels") or []}
+    return bool(names & set(TRIAGE_LABELS))
+
+
+def triage_issue(repo: str, issue: dict, dry_run: bool) -> str:
+    number = str(issue.get("number"))
+    if dry_run:
+        log(f"would triage {repo}#{number} — {issue.get('title')}")
+        return "dry"
+    proc = subprocess.run([str(CHECK), "issue", number, "--repo", repo],
+                          capture_output=True, text=True, timeout=900)
+    outcome = {0: "triaged", 1: "missing", 2: "usage", 4: "ERROR"}.get(proc.returncode, "ERROR")
+    log(f"{repo}#{number} issue -> {outcome}")
+    if proc.returncode == 4:
+        log(proc.stderr.strip()[:500])
+    return outcome
+
+
+def review(repo: str, pull: dict, dry_run: bool) -> str:
+    number = str(pull.get("number"))
+    if dry_run:
+        log(f"would review {repo}#{number} — {pull.get('title')}")
+        return "dry"
+    started = time.time()
+    proc = subprocess.run([str(CHECK), number, "--repo", repo, "--status", "--review",
+                           "--wait-seconds", "900"],
+                          capture_output=True, text=True, timeout=1500)
+    verdict = {0: "PASS", 1: "NEEDS_REVISION", 2: "BLOCK", 4: "ERROR"}.get(proc.returncode, "ERROR")
+    log(f"{repo}#{number} -> {verdict} in {time.time() - started:.0f}s")
+    if proc.returncode == 4:
+        log(proc.stderr.strip()[:500])
+    return verdict
+
+
+def reviewed_repos(state: dict, cap: int = 5) -> list[str]:
+    """Repositories with a pull request this watcher already knows, newest key first.
+
+    A pull request can stay open for days while the local checkout goes quiet, so a
+    repository that was reviewed once keeps being watched for its open pull requests.
+    """
+    found: list[str] = []
+    for key in reversed(list(state)):
+        repo = key.rsplit("#", 1)[0]
+        if "/" in repo and repo not in found:
+            found.append(repo)
+        if len(found) >= cap:
+            break
+    return found
+
+
+def pass_once(state: dict, *, dry_run: bool, limit: int, bots: bool,
+              hours: float, auto: bool, issues: bool = True,
+              issue_limit: int = 3) -> int:
+    repos = active_repos()
+    if auto:
+        # Only what is being worked on right now. A repository that was reviewed
+        # once is not kept in the rotation: reviews follow the work, not the
+        # history, and every extra repository costs an API call on every pass.
+        for repo in discover_active(hours):
+            if repo not in repos:
+                repos.append(repo)
+    if not repos:
+        log(f"no repository has a commit in the last {hours:g}h — nothing to watch")
+        return 0
+    reviewed = 0
+    remembered = set(reviewed_repos(state))
+    for repo in repos:
+        pulls = open_pulls(repo)
+        if not pulls and repo in remembered:
+            # A repository is remembered only while it still has an open pull
+            # request; otherwise it would sit in the rotation forever and cost
+            # one API call every pass for a question nobody is asking.
+            for key in [k for k in state if k.rsplit("#", 1)[0] == repo and "!" not in k]:
+                state.pop(key, None)
+            save_state(state)
+            log(f"forgetting {repo}: no open pull request left")
+            continue
+        for pull in pulls:
+            if reviewed >= limit:
+                break
+            if pull.get("isDraft"):
+                continue
+            if is_bot(pull) and not bots:
+                continue
+            key = f"{repo}#{pull.get('number')}"
+            sha = str(pull.get("headRefOid") or "")
+            if state.get(key) == sha:
+                continue
+            verdict = review(repo, pull, dry_run)
+            if verdict != "dry":
+                state[key] = sha
+                save_state(state)
+            reviewed += 1
+    triaged = 0
+    if issues:
+        for repo in repos:
+            if triaged >= issue_limit:
+                break
+            for issue in open_issues(repo):
+                if triaged >= issue_limit:
+                    break
+                if issue_is_triaged(issue):
+                    continue
+                key = f"{repo}!{issue.get('number')}"
+                stamp = str(issue.get("updatedAt") or "")
+                if state.get(key) == stamp:
+                    continue
+                outcome = triage_issue(repo, issue, dry_run)
+                if outcome == "triaged":
+                    state[key] = stamp
+                    save_state(state)
+                    triaged += 1
+    if reviewed == 0 and triaged == 0:
+        log(f"nothing new to review in {', '.join(repos)}")
+    return 0
+
+
+def single_instance():
+    """Hold an exclusive lock for the lifetime of this process, or return None."""
+    path = LOCK_DIR / "reviewer.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    handle.write(str(os.getpid()))
+    handle.flush()
+    return handle
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", nargs="?", default="watch",
+                        choices=["watch", "add", "remove", "list"])
+    parser.add_argument("repo", nargs="?", help="owner/name for add and remove")
+    parser.add_argument("--once", action="store_true", help="run a single pass and exit")
+    parser.add_argument("--interval", type=int, default=120, help="seconds between passes")
+    parser.add_argument("--limit", type=int, default=5, help="pull requests per pass")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--bots", action="store_true", help="also review automated pull requests")
+    parser.add_argument("--active-hours", type=float, default=24.0,
+                        help="a checkout counts as a project being worked on when it has a commit this recent")
+    parser.add_argument("--no-auto", action="store_true",
+                        help="watch only the pinned list, never the checkouts with recent commits")
+    parser.add_argument("--no-issues", action="store_true",
+                        help="review pull requests only, never triage issues")
+    parser.add_argument("--issue-limit", type=int, default=3,
+                        help="issues to triage per pass")
+    args = parser.parse_args(argv)
+
+    if args.command == "list":
+        pinned = active_repos()
+        detected = [repo for repo in discover_active(args.active_hours) if repo not in pinned]
+        if not pinned and not detected:
+            print(f"no active repository (file: {REPOS})")
+            return 0
+        for repo in pinned:
+            print(f"pinned   {repo}")
+        for repo in detected:
+            print(f"detected {repo}  (commit within {args.active_hours:g}h)")
+        return 0
+    if args.command in {"add", "remove"}:
+        if not args.repo or "/" not in args.repo:
+            print("usage: pr-reviewer add|remove owner/name", file=sys.stderr)
+            return 2
+        repos = active_repos()
+        if args.command == "add":
+            if args.repo not in repos:
+                repos.append(args.repo)
+            write_repos(repos)
+            print(f"watching {args.repo}")
+        else:
+            write_repos([repo for repo in repos if repo != args.repo])
+            print(f"no longer watching {args.repo}")
+        return 0
+
+    if not CHECK.exists():
+        log(f"missing {CHECK}")
+        return 1
+    # One reviewer per machine: the service, the plugin and a manual run must
+    # never double-review the same head commit and post twice.
+    lock = single_instance()
+    if lock is None:
+        log("another reviewer already holds the lock — this instance stays idle")
+        return 0
+    state = load_state()
+    auto = not args.no_auto
+    if args.once:
+        return pass_once(state, dry_run=args.dry_run, limit=args.limit, bots=args.bots,
+                         hours=args.active_hours, auto=auto, issues=not args.no_issues,
+                         issue_limit=args.issue_limit)
+    log(f"watching every {args.interval}s; pinned={', '.join(active_repos()) or 'none'}, "
+        f"auto=checkouts with a commit in the last {args.active_hours:g}h")
+    while True:
+        try:
+            pass_once(state, dry_run=args.dry_run, limit=args.limit, bots=args.bots,
+                      hours=args.active_hours, auto=auto, issues=not args.no_issues,
+                      issue_limit=args.issue_limit)
+        except Exception as error:  # noqa: BLE001 - a polling loop must survive one bad pass
+            log(f"pass failed: {error}")
+        time.sleep(args.interval)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

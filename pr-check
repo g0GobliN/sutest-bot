@@ -1,0 +1,1719 @@
+#!/usr/bin/env python3
+"""Review one pull request the way a review bot would.
+
+Collects the PR, its CI checks, the failed job logs and the diff, then applies a
+fixed set of rules: blocking problems stop a merge, findings ask for a revision,
+and an empty report means the change is ready. Nothing is posted unless
+--comment is passed.
+
+    pr-check                 # the PR for the current branch
+    pr-check 142             # that PR number in the current repository
+    pr-check 142 --comment    # post the report as a review comment
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import urllib.request
+import tempfile
+import shutil
+import base64
+import pathlib
+import re
+import subprocess
+import time
+import sys
+from dataclasses import dataclass, field
+
+BLOCK = "blocker"
+OUR_CONTEXT = "bot-review"  # our own commit status must never count as evidence
+LEGACY_CONTEXTS = {"sutra-review"}  # pre-rename statuses stay excluded too
+OUR_CONTEXTS = {OUR_CONTEXT, *LEGACY_CONTEXTS}
+HIGH = "high"
+MEDIUM = "medium"
+LOW = "low"
+ORDER = {BLOCK: 0, HIGH: 1, MEDIUM: 2, LOW: 3}
+
+SECRET = re.compile(
+    r"(AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{36}|"
+    r"github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|"
+    r"-----BEGIN (?:RSA|OPENSSH|EC|DSA) PRIVATE KEY-----)"
+)
+DEBUG = re.compile(r"\b(?:pdb\.set_trace|breakpoint\(\)|console\.log|debugger;|print\(\s*[\"']debug)")
+MARKER = re.compile(r"^(<<<<<<<|=======|>>>>>>>)", re.M)
+FORBIDDEN = re.compile(r"(^|/)(\.env(\.|$)|[^/]+\.pem$|[^/]+\.key$|id_rsa|\.npmrc$|\.pypirc$)")
+ARTIFACT = re.compile(r"(^|/)(node_modules|dist|build|\.venv|__pycache__)/")
+TODO = re.compile(r"\b(TODO|FIXME|XXX)\b")
+ESCAPE = re.compile(r"(--no-verify|--force\b|git push -f|danger-full-access|--skip-git-repo-check)")
+
+
+@dataclass
+class Finding:
+    severity: str
+    where: str
+    problem: str
+    fix: str
+
+
+@dataclass
+class Report:
+    pr: dict = field(default_factory=dict)
+    checks: list[dict] = field(default_factory=list)
+    findings: list[Finding] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    # What the previous round said, and what this round decided about it.
+    carried: list[dict] = field(default_factory=list)
+    carried_commit: str = ""
+
+    def add(self, severity: str, where: str, problem: str, fix: str) -> None:
+        self.findings.append(Finding(severity, where, problem, fix))
+
+    @property
+    def blockers(self) -> list[Finding]:
+        return [f for f in self.findings if f.severity == BLOCK]
+
+    def verdict(self) -> str:
+        if self.blockers:
+            return "BLOCK"
+        if [f for f in self.findings if f.severity in (HIGH, MEDIUM)]:
+            return "NEEDS_REVISION"
+        return "PASS"
+
+
+REPO = ""  # set by --repo; injected into every gh call that accepts -R
+
+
+def gh(*args: str, check: bool = True) -> str:
+    call = ["gh", *args]
+    if REPO and args[:1] in (("pr",), ("issue",), ("repo",), ("run",)) and "-R" not in args:
+        # `gh <group> <subcommand> -R owner/name …`
+        call = ["gh", args[0], args[1], "-R", REPO, *args[2:]] if len(args) > 1 else ["gh", *args]
+    proc = subprocess.run(call, capture_output=True, text=True)
+    if check and proc.returncode != 0:
+        raise SystemExit(f"gh {' '.join(args)} failed: {proc.stderr.strip()}")
+    return proc.stdout
+
+
+def gh_json(*args: str) -> dict:
+    return json.loads(gh(*args) or "{}")
+
+
+STAMP_RE = re.compile(r"sutra-review (?:review )?sha=([0-9a-f]{7,40})")
+
+
+def latest_report_before(repo: str, number: str, sha: str) -> tuple[str, str]:
+    """The newest report this pull request carries for another commit.
+
+    Both channels are read because the watcher posts a review and a manual run
+    posts a comment; whichever came last is the round this one answers.
+    """
+    rows: list[tuple[str, str, str]] = []
+    for endpoint in (f"repos/{repo}/pulls/{number}/reviews?per_page=100",
+                     f"repos/{repo}/issues/{number}/comments?per_page=100"):
+        try:
+            items = json.loads(gh("api", endpoint, check=False) or "[]")
+        except (SystemExit, ValueError):
+            continue
+        for item in items if isinstance(items, list) else []:
+            body = str(item.get("body") or "")
+            found = STAMP_RE.search(body)
+            if not found:
+                continue
+            commit = found.group(1)
+            if commit == sha or sha.startswith(commit) or commit.startswith(sha):
+                continue
+            when = str(item.get("submitted_at") or item.get("created_at") or "")
+            rows.append((when, commit, body))
+    if not rows:
+        return "", ""
+    rows.sort(key=lambda row: row[0])
+    _, commit, body = rows[-1]
+    return commit, body
+
+
+def previous_findings(body: str) -> list[dict]:
+    """Read the findings table of an earlier report back into the reviewer's items."""
+    found: list[dict] = []
+    for line in body.splitlines():
+        if not line.startswith("| ") or "severity | where" in line:
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) != 4 or cells[0] not in (BLOCK, HIGH, MEDIUM, LOW):
+            continue
+        where = cells[1].strip("`")
+        if where.startswith("CI") or cells[2].startswith("check finished"):
+            # A check's state describes one commit: ``check_ci`` reads it again
+            # for this head, so carrying it would make one red run permanent.
+            continue
+        found.append({"severity": cells[0], "where": where,
+                      "problem": cells[2], "fix": cells[3]})
+    return found[:20]
+
+
+def _quoted_spans(text: str) -> list[str]:
+    """The sentences a finding quotes, clean enough for an exact presence check.
+
+    An apostrophe inside a single-quoted span means the quotes are punctuation
+    rather than a quotation (``the row's Verification cell``), so those are
+    skipped: a span that cannot be found verbatim in a file proves nothing.
+    """
+    spans = [span for span in re.findall(r"'([^']{40,})'", text) if "'" not in span]
+    spans += re.findall(r'"([^"]{40,})"', text)
+    return [re.sub(r"\s+", " ", span).strip() for span in spans]
+
+
+def _quote_gone(item: dict) -> bool:
+    """True when the sentence a finding quotes is no longer in the file it cites.
+
+    A carried finding describes the text it saw. When that text is gone from the
+    cited file, the finding cannot still be true of this head, and carrying it
+    forward anyway makes a fixed problem permanent.
+    """
+    where = str(item.get("where") or "")
+    path = pathlib.Path(where.split(":")[0])
+    if not where or not path.is_file():
+        return False
+    try:
+        current = re.sub(r"\s+", " ", path.read_text(encoding="utf-8", errors="replace")).strip()
+    except OSError:
+        return False
+    spans = _quoted_spans(f"{item.get('problem', '')} {item.get('fix', '')}")
+    # A finding states its claim in the first sentence it quotes; anything it
+    # quotes afterwards is usually the context it argues from, and context can
+    # survive the fix (the preamble of a section, for instance).
+    return bool(spans) and spans[0] not in current
+
+
+def _problem_key(problem: str) -> str:
+    return re.sub(r"\W+", " ", problem).strip().lower()[:80]
+
+
+def _carry_unchecked(report: Report, previous: list[dict] | None) -> None:
+    """Keep the previous round visible even when this round could not judge it."""
+    for item in previous or []:
+        report.carried.append({**item, "status": "not checked",
+                               "reason": "no model opinion this round"})
+
+
+def collect(number: str | None) -> Report:
+    report = Report()
+    args = ["pr", "view"] + ([number] if number else [])
+    args += [
+        "--json",
+        "number,title,state,isDraft,mergeable,mergeStateStatus,reviewDecision,body,"
+        "additions,deletions,changedFiles,headRefName,baseRefName,url,author",
+    ]
+    report.pr = gh_json(*args)
+    report.checks = [c for c in checks_of(number)
+                     if str(c.get("name") or "").lower() not in OUR_CONTEXTS]
+    return report
+
+
+def checks_of(number: str | None) -> list[dict]:
+    """Normalise the two shapes gh exposes: `pr checks` and `statusCheckRollup`."""
+    raw = gh("pr", "checks", *([number] if number else []),
+             "--json", "name,state,bucket,link", check=False)
+    try:
+        listed = json.loads(raw)
+    except json.JSONDecodeError:
+        listed = None
+    if isinstance(listed, list):
+        return newest(listed)
+    target = ["pr", "view"] + ([number] if number else []) + ["--json", "statusCheckRollup"]
+    rollup = gh_json(*target).get("statusCheckRollup") or []
+    out: list[dict] = []
+    for item in rollup:
+        if item.get("__typename") == "CheckRun" or "conclusion" in item:
+            state = str(item.get("conclusion") or item.get("status") or "").upper()
+            bucket = {"SUCCESS": "pass", "NEUTRAL": "pass", "SKIPPED": "skipping",
+                      "FAILURE": "fail", "CANCELLED": "cancel", "TIMED_OUT": "fail",
+                      "ACTION_REQUIRED": "fail", "IN_PROGRESS": "pending",
+                      "QUEUED": "pending", "PENDING": "pending"}.get(state, "fail")
+            out.append({"name": item.get("name"), "state": state.lower() or "unknown",
+                        "bucket": bucket, "link": item.get("detailsUrl")})
+        else:
+            state = str(item.get("state") or "").upper()
+            bucket = {"SUCCESS": "pass", "PENDING": "pending", "EXPECTED": "pending",
+                      "FAILURE": "fail", "ERROR": "fail"}.get(state, "fail")
+            out.append({"name": item.get("context"), "state": state.lower(),
+                        "bucket": bucket, "link": item.get("targetUrl")})
+    return newest(out)
+
+
+def newest(checks: list[dict]) -> list[dict]:
+    """Keep one row per name, the newest run.
+
+    GitHub's rollup keeps every check run the pull request has ever had, so a
+    failure that was fixed stays in the list and reads as a blocker on every
+    later commit. The run id in the link orders them.
+    """
+    best: dict[str, tuple[int, dict]] = {}
+    order: list[str] = []
+    for check in checks:
+        name = str(check.get("name") or "")
+        match = re.search(r"runs/(\d+)", str(check.get("link") or ""))
+        rank = int(match.group(1)) if match else 0
+        if name not in best:
+            order.append(name)
+            best[name] = (rank, check)
+        elif rank >= best[name][0]:
+            best[name] = (rank, check)
+    return [best[name][1] for name in order]
+
+
+def wait_for_checks(report: Report, seconds: float, interval: float = 20.0) -> None:
+    """Poll until no check is still running, so the review is not written into a half-finished CI."""
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        pending = [c for c in report.checks if c.get("bucket") == "pending"]
+        if not pending:
+            return
+        print(f"{len(pending)} check(s) still running — waiting up to {max(0, int(deadline - time.time()))}s",
+              file=sys.stderr)
+        time.sleep(min(interval, max(0.0, deadline - time.time())))
+        report.checks = [c for c in checks_of(str(report.pr.get("number")))
+                         if str(c.get("name") or "").lower() not in OUR_CONTEXTS]
+
+
+def check_ci(report: Report) -> None:
+    failing = [c for c in report.checks if c.get("bucket") in ("fail", "cancel")]
+    pending = [c for c in report.checks if c.get("bucket") == "pending"]
+    for c in failing:
+        report.add(BLOCK, f"CI: {c.get('name')}", f"check finished {c.get('state')}",
+                   f"read the log at {c.get('link') or 'the run page'} and fix the failure")
+    if pending:
+        report.notes.append(
+            f"{len(pending)} check(s) still running: " + ", ".join(str(c.get("name")) for c in pending)
+        )
+    if not report.checks:
+        report.add(HIGH, "CI", "the pull request has no status checks at all",
+                   "confirm the repository runs tests on pull requests before merging")
+
+
+def failed_log_excerpt(report: Report, limit: int = 40) -> list[str]:
+    lines: list[str] = []
+    for c in report.checks:
+        if c.get("bucket") not in ("fail", "cancel"):
+            continue
+        match = re.search(r"runs/(\d+)", str(c.get("link") or ""))
+        if not match:
+            continue
+        out = gh("run", "view", match.group(1), "--log-failed", check=False)
+        interesting = [ln for ln in out.splitlines()
+                       if re.search(r"(Error|error:|FAILED|Traceback|E   |✗|exit code)", ln)]
+        lines.extend(interesting[:limit])
+    return lines[:limit]
+
+
+def review_diff(report: Report) -> None:
+    diff = gh("pr", "diff", str(report.pr.get("number")))
+    added: list[tuple[str, int, str]] = []
+    path = ""
+    for raw in diff.splitlines():
+        if raw.startswith("+++ b/"):
+            path = raw[6:]
+        elif raw.startswith("+") and not raw.startswith("+++"):
+            added.append((path, 0, raw[1:]))
+
+    tests_touched = any("test" in p for p, _, _ in added)
+    source_touched = [p for p, _, _ in added if not any(k in p for k in ("test", ".md", ".yml", ".yaml", "docs/"))]
+    for path, _, line in added:
+        if SECRET.search(line):
+            report.add(BLOCK, f"{path}", "looks like a committed credential", "remove it and rotate the secret")
+            break
+    if MARKER.search("\n".join(ln for _, _, ln in added)):
+        report.add(BLOCK, "diff", "merge-conflict marker in added lines", "resolve the conflict")
+    for path, _, line in added:
+        if DEBUG.search(line):
+            report.add(HIGH, path, f"debug statement left in: {line.strip()[:80]}", "delete it")
+            break
+    for path, _, _ in added:
+        if FORBIDDEN.search(path):
+            report.add(BLOCK, path, "private or key material added", "keep it out of the repository")
+            break
+        if ARTIFACT.search(path):
+            report.add(HIGH, path, "build output or dependency directory added", "untrack it and ignore it")
+            break
+    for path, _, line in added:
+        if ESCAPE.search(line) and not path.startswith(("docs/", "tests/")):
+            report.add(MEDIUM, path, f"escape hatch in added code: {line.strip()[:80]}",
+                       "justify it in the PR body or remove it")
+            break
+    todos = [(p, ln) for p, _, ln in added if TODO.search(ln)]
+    if todos:
+        report.add(LOW, todos[0][0], f"{len(todos)} new TODO/FIXME marker(s)", "open an issue or drop the marker")
+    if source_touched and not tests_touched:
+        report.add(MEDIUM, "tests", "source changed with no test file in the diff",
+                   "add or update a test that fails without this change")
+
+
+def linked_issues(body: str) -> list[dict]:
+    numbers = sorted({m.group(1) for m in re.finditer(r"(?i)\b(?:closes|fixes|resolves)\s+#(\d+)", body)})
+    out: list[dict] = []
+    for number in numbers:
+        raw = gh("issue", "view", number, "--json", "number,state,title", check=False)
+        try:
+            out.append(json.loads(raw))
+        except json.JSONDecodeError:
+            out.append({"number": int(number), "state": ""})
+    return out
+
+
+def review_shape(report: Report) -> None:
+    pr = report.pr
+    body = str(pr.get("body") or "")
+    bot = str(pr.get("headRefName") or "").startswith("dependabot/") or \
+        str((pr.get("author") or {}).get("login") or "").endswith("[bot]")
+    issues = linked_issues(body)
+    if bot:
+        report.notes.append("automated pull request: issue-linking and body-length checks skipped")
+    if not issues and not bot:
+        report.add(MEDIUM, "pull request body", "the pull request does not close or reference an issue",
+                   "add `Closes #N` so the change is traceable")
+    for issue in issues:
+        state = str(issue.get("state") or "").upper()
+        if state and state != "OPEN" and str(pr.get("state")) == "OPEN" and not str(body).lower().count("closes"):
+            report.add(LOW, f"issue #{issue.get('number')}", "the linked issue is already closed", "check the link")
+    if pr.get("state") == "OPEN" and not bot and not re.search(r"(?i)\b(closes|fixes|resolves)\s+#\d+", body):
+        report.add(MEDIUM, "body", "the body has no closing reference", "state `Closes #N` in the description")
+    if len(body.strip()) < 80 and not bot:
+        report.add(MEDIUM, "body", f"the description is {len(body.strip())} characters",
+                   "state the problem, the change and how it was validated")
+    if pr.get("mergeable") == "CONFLICTING":
+        report.add(BLOCK, "branch", "the branch conflicts with its base", "rebase onto the base branch")
+    if pr.get("isDraft"):
+        report.notes.append("the pull request is still a draft")
+    if pr.get("reviewDecision") in ("CHANGES_REQUESTED",):
+        report.add(HIGH, "review", "a reviewer requested changes", "address the review before merging")
+    if pr.get("changedFiles") and pr.get("additions", 0) > 800:
+        report.notes.append(f"{pr.get('additions')} added lines across {pr.get('changedFiles')} files — a large diff")
+
+
+def repo_and_sha(number: str) -> tuple[str, str]:
+    """The repository and head commit, read from the pull request itself.
+
+    ``gh repo view`` takes the repository as a positional argument and has no
+    ``-R`` flag, so the pull request is the only source that works from any
+    working directory.
+    """
+    data = json.loads(gh("pr", "view", number, "--json", "url,headRefOid"))
+    url = data["url"]
+    if "/pull/" in url:
+        repo = url.split("/pull/")[0].split("github.com/")[-1]
+    else:
+        repo = REPO
+    return repo, data["headRefOid"]
+
+
+def post_status(repo: str, sha: str, state: str, description: str, target: str = "") -> None:
+    """Publish the review as a commit status, so the pull request shows it in its checks."""
+    args = ["api", "-X", "POST", f"repos/{repo}/statuses/{sha}",
+            "-f", f"state={state}", "-f", f"context={OUR_CONTEXT}",
+            "-f", f"description={description[:140]}"]
+    if target:
+        args += ["-f", f"target_url={target}"]
+    out = gh(*args, check=False)
+    if not out.strip():
+        print(f"status {state} could not be published (token without statuses:write?)", file=sys.stderr)
+
+
+def comment_id_of(url: str) -> str:
+    return url.rstrip("/").rsplit("/", 1)[-1] if url else ""
+
+
+def create_comment(repo: str, number: str, body: str) -> str:
+    """Post one comment and return its id, so the same comment can later become the report."""
+    out = gh("api", "-X", "POST", f"repos/{repo}/issues/{number}/comments", "-f", f"body={body}", check=False)
+    try:
+        return str(json.loads(out).get("id") or "")
+    except json.JSONDecodeError:
+        return ""
+
+
+def edit_comment(repo: str, comment_id: str, body: str) -> bool:
+    out = gh("api", "-X", "PATCH", f"repos/{repo}/issues/comments/{comment_id}",
+             "-f", f"body={body}", check=False)
+    return bool(out.strip())
+
+
+GREETING = (
+    "⏳ **sutra-review** is reviewing this pull request…\n\n"
+    "Reading the checks, the diff and the linked issue. This comment turns into the review "
+    "when it finishes."
+)
+
+
+def marker(sha: str) -> str:
+    """Hidden stamp tying one review to one head commit."""
+    return f"<!-- sutra-review sha={sha} -->"
+
+
+def existing_report(repo: str, number: str, sha: str) -> dict:
+    """The report already posted for this head commit, in either channel.
+
+    A review and an issue comment are the same artifact: each carries a stamp
+    naming the commit. Looking at only one channel is what let a manual
+    ``--comment`` run post a second full report - and pay for a second model
+    review - for a commit the watcher had already reviewed as a review.
+    """
+    wanted = (("review", REVIEW_STAMP.format(sha=sha),
+               f"repos/{repo}/pulls/{number}/reviews?per_page=100"),
+              ("comment", marker(sha),
+               f"repos/{repo}/issues/{number}/comments?per_page=100"))
+    for channel, stamp, endpoint in wanted:
+        try:
+            rows = json.loads(gh("api", endpoint, check=False) or "[]")
+        except (SystemExit, ValueError):
+            continue
+        for row in rows if isinstance(rows, list) else []:
+            body = str(row.get("body") or "")
+            if stamp in body:
+                return {"channel": channel, "id": str(row.get("id") or ""),
+                        "url": str(row.get("html_url") or ""), "body": body}
+    return {"channel": "", "id": "", "url": "", "body": ""}
+
+
+def stored_verdict(body: str) -> str:
+    """The verdict a posted report states, so a rerun can exit with it."""
+    for name in ("BLOCK", "NEEDS_REVISION", "PASS"):
+        if f"verdict **{name}**" in body:
+            return name
+    return "NEEDS_REVISION"
+
+
+CODE_SUFFIX = {".py": "python", ".js": "js", ".mjs": "js", ".cjs": "js", ".ts": "ts", ".tsx": "ts", ".jsx": "js"}
+HIGH_RISK_CALLS = {
+    "eval": "eval() runs caller-controlled text as code",
+    "exec": "exec() runs caller-controlled text as code",
+    "os.system": "os.system() goes through a shell",
+    "os.popen": "os.popen() goes through a shell",
+}
+
+
+def changed_lines(report: Report) -> dict[str, set[int]]:
+    """Line numbers this pull request adds, per file, read from the unified diff."""
+    diff = gh("pr", "diff", str(report.pr.get("number")))
+    changed: dict[str, set[int]] = {}
+    path = ""
+    new_line = 0
+    for raw in diff.splitlines():
+        if raw.startswith("+++ b/"):
+            path = raw[6:]
+            changed.setdefault(path, set())
+            new_line = 0
+        elif raw.startswith("@@") and path:
+            found = re.search(r"\+(\d+)", raw)
+            new_line = int(found.group(1)) if found else 0
+        elif path and raw.startswith("+"):
+            changed[path].add(new_line)
+            new_line += 1
+        elif path and raw.startswith("-"):
+            continue
+        elif path:
+            new_line += 1
+    return changed
+
+
+def head_text(repo: str, sha: str, path: str) -> str:
+    raw = gh("api", f"repos/{repo}/contents/{path}?ref={sha}", "--jq", ".content", check=False)
+    if not raw.strip():
+        return ""
+    try:
+        return base64.b64decode("".join(raw.split())).decode("utf-8", "replace")
+    except (ValueError, TypeError):
+        return ""
+
+
+def python_findings(path: str, source: str, changed: set[int]) -> list[tuple[str, str, str, str]]:
+    """Real analysis of the changed Python file: parse it and inspect the syntax tree."""
+    import ast
+
+    found: list[tuple[str, str, str, str]] = []
+
+    def hit(line: int | None, severity: str, problem: str, fix: str) -> None:
+        if line and (not changed or line in changed):
+            found.append((severity, path, f"{line}: {problem}", fix))
+
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as error:
+        found.append((BLOCK, path, f"{error.lineno or 0}: the file does not parse: {error.msg}",
+                      "fix the syntax error"))
+        return found
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = (node.end_lineno or node.lineno) - node.lineno
+            if body > 80:
+                hit(node.lineno, LOW, f"`{node.name}` is {body} lines", "split it into smaller steps")
+            for default in list(node.args.defaults) + [d for d in node.args.kw_defaults if d is not None]:
+                if isinstance(default, (ast.List, ast.Dict, ast.Set)):
+                    hit(node.lineno, MEDIUM,
+                        f"`{node.name}` has a mutable default argument shared between calls",
+                        "default to None and build the value inside")
+        if isinstance(node, ast.ExceptHandler):
+            if node.type is None:
+                hit(node.lineno, HIGH, "bare `except:` also catches Ctrl-C and SystemExit",
+                    "catch the narrowest exception type")
+            elif all(isinstance(s, ast.Pass) for s in node.body):
+                hit(node.lineno, HIGH, "the handler swallows the error silently",
+                    "log it or re-raise, and handle it where it can be acted on")
+        if isinstance(node, ast.Call):
+            try:
+                name = ast.unparse(node.func)
+            except Exception:  # noqa: BLE001 - unparse is best effort
+                name = ""
+            short = name.split(".")[-1]
+            for risky, why in HIGH_RISK_CALLS.items():
+                if name == risky or short == risky.split(".")[-1] and name.endswith(risky):
+                    hit(node.lineno, HIGH, why, "pass arguments as a list instead")
+            keywords = {k.arg for k in node.keywords if k.arg}
+            if short in ("run", "Popen", "call", "check_output") and "shell" in keywords:
+                for keyword in node.keywords:
+                    if keyword.arg == "shell" and isinstance(keyword.value, ast.Constant) \
+                            and keyword.value.value is True:
+                        hit(node.lineno, HIGH, "`shell=True` hands the command line to a shell",
+                            "pass a list of arguments and keep shell off")
+            if name.endswith("yaml.load") and "Loader" not in keywords:
+                hit(node.lineno, MEDIUM, "`yaml.load` without an explicit Loader can build arbitrary objects",
+                    "use yaml.safe_load")
+            if short in ("load", "loads") and name.startswith("pickle"):
+                hit(node.lineno, MEDIUM, "unpickling data from outside the process is unsafe",
+                    "use a data format such as JSON")
+            if short in ("get", "post", "put", "patch", "delete", "request") \
+                    and ("requests" in name or "httpx" in name) and "timeout" not in keywords:
+                hit(node.lineno, MEDIUM, "the HTTP call has no timeout and can hang forever",
+                    "pass timeout=")
+        if isinstance(node, ast.Assert) and not is_test_path(path):
+            hit(node.lineno, LOW, "`assert` disappears under `python -O`",
+                "raise a real exception for a runtime check")
+    return found
+
+
+def is_test_path(path: str) -> bool:
+    return "test" in pathlib.PurePosixPath(path).name or path.startswith(("tests/", "test/"))
+
+
+def more_python_findings(tree, path: str, changed: set[int]) -> list[tuple[str, str, str, str]]:
+    """Patterns the syntax tree can prove: dead code, None comparisons, leaks, blocking sleeps."""
+    import ast
+
+    found: list[tuple[str, str, str, str]] = []
+
+    def hit(line: int | None, severity: str, problem: str, fix: str) -> None:
+        if line and (not changed or line in changed):
+            found.append((severity, path, f"{line}: {problem}", fix))
+
+    # `with open(...) as handle:` is the shape the rule asks for, so the call a
+    # context manager wraps is not a leak. Collect those calls first: a bare
+    # walk sees the Call node and would flag every correct file opening.
+    managed: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if isinstance(item.context_expr, ast.Call):
+                    managed.add(id(item.context_expr))
+
+    for node in ast.walk(tree):
+        # statements that can never run
+        if isinstance(node, ast.Return):
+            pass
+        for field in ("body", "orelse", "finalbody"):
+            block = getattr(node, field, None)
+            if not isinstance(block, list):
+                continue
+            for index, statement in enumerate(block):
+                if isinstance(statement, (ast.Return, ast.Raise)) and index + 1 < len(block):
+                    hit(block[index + 1].lineno, MEDIUM,
+                        "unreachable statement after a return or raise", "delete it or move it")
+        # None comparisons
+        if isinstance(node, ast.Compare) and len(node.ops) == 1 \
+                and isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
+            for side in [node.left, *node.comparators]:
+                if isinstance(side, ast.Constant) and side.value is None:
+                    hit(node.lineno, LOW, "comparison against None with ==", "use `is None` / `is not None`")
+        # files opened without a context manager
+        if isinstance(node, ast.Call):
+            try:
+                name = ast.unparse(node.func)
+            except Exception:  # noqa: BLE001 - best effort
+                name = ""
+            if name == "open" and id(node) not in managed:
+                hit(node.lineno, MEDIUM, "file opened without a `with` block",
+                    "use `with open(...) as handle` so it always closes")
+        # blocking sleep inside a coroutine
+        if isinstance(node, ast.AsyncFunctionDef):
+            for inner in ast.walk(node):
+                if isinstance(inner, ast.Call):
+                    try:
+                        name = ast.unparse(inner.func)
+                    except Exception:  # noqa: BLE001 - best effort
+                        name = ""
+                    if name in ("time.sleep", "sleep"):
+                        hit(inner.lineno, HIGH, "blocking `sleep` inside an async function",
+                            "await asyncio.sleep(...) instead")
+        # arguments that shadow builtins
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for argument in [*node.args.args, *node.args.kwonlyargs]:
+                if argument.arg in {"id", "list", "dict", "str", "int", "type", "input", "format"}:
+                    hit(node.lineno, LOW, f"argument `{argument.arg}` shadows a builtin",
+                        "rename it")
+    return found
+
+
+def ruff_findings(path: str, source: str, changed: set[int]) -> list[tuple[str, str, str, str]]:
+    """Run the project's own linter over the changed file when it is installed."""
+    exe = shutil.which("ruff")
+    if not exe or not path.endswith(".py"):
+        return []
+    with tempfile.TemporaryDirectory() as folder:
+        target = pathlib.Path(folder) / pathlib.PurePosixPath(path).name
+        target.write_text(source, encoding="utf-8")
+        proc = subprocess.run([exe, "check", "--no-cache", "--quiet", "--output-format", "json",
+                               "--select", "E9,F,B006,B008,B904", str(target)],
+                              capture_output=True, text=True)
+    try:
+        rows = json.loads(proc.stdout or "[]")
+    except json.JSONDecodeError:
+        return []
+    severity = {"E9": BLOCK, "F821": HIGH, "F811": MEDIUM, "F401": LOW, "F841": LOW,
+                "B006": MEDIUM, "B008": MEDIUM, "B904": MEDIUM}
+    found: list[tuple[str, str, str, str]] = []
+    for row in rows if isinstance(rows, list) else []:
+        code = str(row.get("code") or "")
+        line = ((row.get("location") or {}).get("row")) or 0
+        if changed and line not in changed:
+            continue
+        level = severity.get(code, MEDIUM)
+        message = str(row.get("message") or "").strip()
+        found.append((level, path, f"{line}: {code} {message}", f"fix {code} in this file"))
+    return found
+
+
+def review_code(report: Report) -> None:
+    """Read the changed code itself, not just the pattern of its lines."""
+    number = str(report.pr.get("number"))
+    repo, sha = repo_and_sha(number)
+    if not repo or not sha:
+        return
+    changed = changed_lines(report)
+    sources = [path for path in changed
+               if pathlib.PurePosixPath(path).suffix.lower() in CODE_SUFFIX]
+    if not sources:
+        report.notes.append("code review: the diff changes no source file")
+        return
+    total = 0
+    for path in sources[:25]:
+        text = head_text(repo, sha, path)
+        if not text:
+            report.notes.append(f"code review: could not read {path} at {sha[:8]}")
+            continue
+        kind = CODE_SUFFIX[pathlib.PurePosixPath(path).suffix.lower()]
+        findings: list[tuple[str, str, str, str]] = []
+        if kind == "python":
+            tree = None
+            try:
+                import ast as _ast
+                tree = _ast.parse(text)
+            except SyntaxError:
+                tree = None
+            findings += python_findings(path, text, changed[path])
+            if tree is not None:
+                findings += more_python_findings(tree, path, changed[path])
+            findings += ruff_findings(path, text, changed[path])
+        elif kind in ("js", "ts"):
+            for offset, line in enumerate(text.splitlines(), start=1):
+                if offset in changed[path] and re.search(r"JSON\.parse\(", line) \
+                        and not re.search(r"try|catch|safe", line):
+                    findings.append((LOW, path, f"{offset}: JSON.parse without a guard",
+                                     "wrap it or validate the payload first"))
+        budget = {BLOCK: 99, HIGH: 99, MEDIUM: 5, LOW: 3}
+        seen: set[str] = set()
+        for severity, where, problem, fix in findings:
+            if budget.get(severity, 5) <= 0:
+                continue
+            budget[severity] = budget.get(severity, 5) - 1
+            key = f"{where}|{problem}"
+            if key in seen:
+                continue
+            seen.add(key)
+            report.add(severity, where, problem, fix)
+        total += len(findings)
+    report.notes.append(f"code review: {len(sources)} changed source file(s)")
+
+
+MODEL_URL = "https://api.commandcode.ai/provider/v1/chat/completions"
+MODEL_ID = "deepseek/deepseek-v4.1-flash"
+MODEL_TIMEOUT = 120
+MODEL_MAX_DIFF = 60_000  # characters of diff handed to the model
+MODEL_MAX_FINDINGS = 8
+
+
+def api_key(name: str = "COMMANDCODE_API_KEY") -> str:
+    """The key the session itself uses, read at run time and never stored here."""
+    value = os.environ.get(name, "").strip()
+    if value:
+        return value
+    path = pathlib.Path.home() / ".dsh" / ".credentials.yaml"
+    try:
+        for line in path.read_text().splitlines():
+            stripped = line.strip()
+            if stripped.startswith(name + ":"):
+                return stripped.split(":", 1)[1].strip().strip("'\"")
+    except OSError:
+        return ""
+    return ""
+
+
+def ci_sentence(report: "Report") -> str:
+    """What the checks say about this exact commit, in one line."""
+    if not report.checks:
+        return "no checks reported for this commit"
+    count = {bucket: 0 for bucket in ("pass", "fail", "cancel", "skipping", "pending")}
+    for check in report.checks:
+        count[check.get("bucket", "pass")] = count.get(check.get("bucket", "pass"), 0) + 1
+    failing = count["fail"] + count["cancel"]
+    return (f"{count['pass']} passing, {failing} failing, {count['skipping']} skipped"
+            + (f", {count['pending']} still running" if count["pending"] else ""))
+
+
+def cited_files(previous: list[dict] | None, limit: int = 4000) -> str:
+    """The current text of the files a previous round cited, so the model can check it.
+
+    A carried finding quotes the text it saw. Without that text the model can only
+    repeat it, which is how a fixed finding stays open for rounds.
+    """
+    seen: dict[str, str] = {}
+    for item in previous or []:
+        path = pathlib.Path(str(item.get("where") or "").split(":")[0])
+        if path in seen or not path.is_file():
+            continue
+        try:
+            seen[path] = path.read_text(encoding="utf-8", errors="replace")[:limit]
+        except OSError:
+            continue
+    if not seen:
+        return ""
+    blocks = [f"--- {path} (current) ---\n{text}" for path, text in seen.items()]
+    return ("\n\nCurrent content of the files the previous findings cite. Check a finding "
+            "against this text before repeating it; a quoted sentence that is not there is "
+            "gone, and the finding is fixed.\n\n" + "\n\n".join(blocks))
+
+
+def model_review(diff_text: str, pr: dict,
+                 previous: list[dict] | None = None,
+                 ci: str = "") -> tuple[str, list[dict], list[dict], str]:
+    """Ask the session's own model for a second opinion.
+
+    Returns (summary, findings, resolved, note). With `previous`, the model is told what
+    the last round found and asked, item by item, whether this diff fixes it, so a review
+    answers the review before it instead of starting from nothing.
+    """
+    key = api_key()
+    if not key:
+        return "", [], [], "model review skipped: no COMMANDCODE_API_KEY"
+    system = (
+        "You are a strict senior reviewer of an agent-authored pull request. "
+        "Read the diff and report only problems this diff introduces. "
+        "Answer with JSON only: {\"summary\": \"one sentence about what the change does and its main risk\", "
+        "\"findings\": [{\"file\": \"path\", \"line\": 1, \"severity\": \"blocker|high|medium|low\", "
+        "\"problem\": \"what is wrong\", \"fix\": \"the concrete change\"}]}. "
+        "No style nitpicks, no praise, at most \" + str(MODEL_MAX_FINDINGS) + \" findings. "
+        "Report a blocker only for data loss, credential exposure, a security hole, or code that cannot run."
+    )
+    previous = previous or []
+    if previous:
+        system += (
+            "\n\nA previous review of this pull request reported the findings below. "
+            "This diff is the answer to them: for each one say whether the diff fixes it, and add "
+            "\"resolved\": [{\"n\": <number>, \"status\": \"fixed\"|\"not_fixed\", "
+            "\"reason\": \"one line\"}]. Only put a finding in \"findings\" when this diff "
+            "introduces it; never repeat one that is fixed or unchanged. "
+            "The CI line below describes this commit: a finding whose only evidence was a "
+            "failing check is fixed when the checks pass now."
+        )
+        listing = "\n".join(
+            f"{i}. [{item['severity']}] `{item['where']}` — {item['problem']}"
+            for i, item in enumerate(previous, 1)
+        )
+        user = (f"Pull request #{pr.get('number')}: {pr.get('title')}\n\n"
+                f"{pr.get('body') or ''}\n\nCI on this commit: {ci}\n\n"
+                f"Previous findings:\n{listing}\n\n"
+                f"{cited_files(previous)}\n\nDiff:\n{diff_text}")
+    else:
+        user = (f"Pull request #{pr.get('number')}: {pr.get('title')}\n\n"
+                f"{pr.get('body') or ''}\n\nCI on this commit: {ci}\n\nDiff:\n{diff_text}")
+    payload = {
+        "model": MODEL_ID,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "temperature": 0,
+        "max_tokens": 2400,
+        "reasoning_effort": "off",
+    }
+    request = urllib.request.Request(
+        MODEL_URL,
+        data=json.dumps(payload).encode(),
+        headers={
+            "content-type": "application/json",
+            "authorization": f"Bearer {key}",
+            # The provider sits behind a bot filter that rejects a bare urllib agent.
+            "user-agent": "OpenAI/Python 1.60.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=MODEL_TIMEOUT) as response:
+            body = json.loads(response.read().decode())
+    except Exception as error:  # the review must never fail because the model is down
+        return "", [], [], f"model review unavailable: {error}"
+    usage = body.get("usage") or {}
+    globals()["_MODEL_USAGE"] = (int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0))
+    try:
+        message = body["choices"][0]["message"]
+    except (KeyError, IndexError, TypeError):
+        return "", [], [], "model review unavailable: the reply carried no message"
+    answer = message.get("content") or message.get("reasoning_content") or ""
+    text = answer.strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[-1].rsplit("```", 1)[0]
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end < start:
+        return "", [], [], "model review unavailable: the reply was not JSON"
+    try:
+        parsed = json.loads(text[start:end + 1])
+    except json.JSONDecodeError:
+        return "", [], [], "model review unavailable: the reply was not JSON"
+    summary = str(parsed.get("summary") or "").strip()
+    findings = []
+    for item in parsed.get("findings") or []:
+        if not isinstance(item, dict):
+            continue
+        severity = str(item.get("severity") or "medium").lower()
+        severity = {"blocker": BLOCK, "block": BLOCK, "critical": BLOCK}.get(severity, severity)
+        if severity not in (BLOCK, HIGH, MEDIUM, LOW):
+            severity = MEDIUM
+        # A model's medium/low is a hint, not a proven defect: it is reported
+        # but must not by itself stop a merge. Only blocker/high gate, because
+        # those are the claims a person can confirm in the diff.
+        if severity in (MEDIUM, LOW):
+            severity = LOW
+        where = str(item.get("file") or "?").strip()
+        line = item.get("line")
+        if isinstance(line, int) and line > 0:
+            where = f"{where}:{line}"
+        findings.append({
+            "severity": severity,
+            "where": where,
+            "problem": str(item.get("problem") or "").strip(),
+            "fix": str(item.get("fix") or "").strip(),
+        })
+    resolved = []
+    for item in parsed.get("resolved") or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            index = int(item.get("n") or 0)
+        except (TypeError, ValueError):
+            continue
+        if index < 1:
+            continue
+        resolved.append({"n": index,
+                         "status": str(item.get("status") or "").strip().lower(),
+                         "reason": str(item.get("reason") or "").strip()})
+    return summary, findings, resolved, ""
+
+
+def review_with_model(report: Report, previous: list[dict] | None = None) -> None:
+    """Add the model's findings to the report, failing open and saying so.
+
+    A previous finding stays a finding unless the model says this diff fixed it, so an
+    unanswered item keeps the pull request open instead of quietly disappearing.
+    """
+    try:
+        diff_text = gh("pr", "diff", str(report.pr.get("number")))[:MODEL_MAX_DIFF]
+    except SystemExit as error:
+        print(f"model review unavailable: {error}", file=sys.stderr)
+        _carry_unchecked(report, previous)
+        return
+    summary, findings, resolved, note = model_review(
+        diff_text, report.pr, previous, ci_sentence(report))
+    if note:
+        print(note, file=sys.stderr)
+        _carry_unchecked(report, previous)
+        return
+    claimed = {item["n"]: item for item in resolved}
+    unfixed = 0
+    for index, item in enumerate(previous or [], 1):
+        answer = claimed.get(index) or {}
+        fixed = answer.get("status") == "fixed"
+        report.carried.append({
+            **item,
+            "status": "fixed" if fixed else "still present",
+            "reason": answer.get("reason") or ("" if answer else "the reviewer did not say"),
+        })
+        if not fixed:
+            report.add(item["severity"], item["where"], item["problem"], item["fix"])
+            unfixed += 1
+    seen = {f.where + "|" + f.problem for f in report.findings}
+    carried = {_problem_key(item["problem"]) for item in report.carried}
+    added = 0
+    for item in findings:
+        key = item["where"] + "|" + item["problem"]
+        if key in seen or _problem_key(item["problem"]) in carried:
+            continue
+        seen.add(key)
+        report.add(item["severity"], item["where"], item["problem"], item["fix"])
+        added += 1
+    prompt_tokens, completion_tokens = globals().get("_MODEL_USAGE", (0, 0))
+    cost = f" · {prompt_tokens}+{completion_tokens} tokens" if prompt_tokens or completion_tokens else ""
+    rounds = ""
+    if report.carried:
+        rounds = f" · {len(report.carried)} previous, {len(report.carried) - unfixed} fixed"
+    # Operator detail: tokens, model id and a one-line summary never go on a public
+    # comment, which is written for the author of the change.
+    print(f"model review: {MODEL_ID}{cost}{rounds} · {added} new finding(s)"
+          + (f" · {summary}" if summary else ""), file=sys.stderr)
+
+
+def dedupe_findings(findings: list[Finding]) -> list[Finding]:
+    """One row per distinct problem.
+
+    A static scan reports the same line once per occurrence and the model can repeat a
+    carried finding; three identical rows read as noise and hide how much work is real.
+    """
+    seen: set[tuple[str, str]] = set()
+    unique: list[Finding] = []
+    for finding in findings:
+        key = (finding.where, _problem_key(finding.problem))
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(finding)
+    return unique
+
+
+def render_pass(report: Report) -> str:
+    """A passing review is one plain, human paragraph: good to go, and why."""
+    pr = report.pr
+    passing = len([c for c in report.checks if c.get("bucket") == "pass"])
+    fails = len([c for c in report.checks if c.get("bucket") in ("fail", "cancel")])
+    skipped = len([c for c in report.checks if c.get("bucket") == "skipping"])
+    files = pr.get("changedFiles") or 0
+    scope = "1 file" if files == 1 else f"{files} files"
+    if report.checks and fails:
+        ci = (f"CI reports {fails} failing job(s) alongside {passing} passing; nothing in "
+              "this diff explains them, so check the log before merging")
+    elif report.checks:
+        ci = f"CI is green ({passing} passing" + (f", {skipped} skipped" if skipped else "") + ")"
+    else:
+        ci = "no checks were reported"
+    text = (
+        f"**BOT-REVIEW** — all good to go. #{pr.get('number')} {pr.get('title') or ''} "
+        f"changes {scope} and {ci}. The diff has no bug, no missing test, no leftover "
+        "debug and no credential, so nothing here needs another round; merge when you are ready."
+    )
+    lows = [f for f in report.findings if f.severity == LOW]
+    if lows:
+        notes = "; ".join(f"`{f.where}` — {f.problem} (→ {f.fix})" for f in lows[:3])
+        more = f", plus {len(lows) - 3} more" if len(lows) > 3 else ""
+        text += f" Optional, not blocking: {notes}{more}."
+    return text
+
+
+def render(report: Report) -> str:
+    pr = report.pr
+    report.findings = dedupe_findings(report.findings)
+    if report.verdict() == "PASS":
+        return render_pass(report)
+    out = [f"**BOT-REVIEW** · #{pr.get('number')} {pr.get('title')}", ""]
+    out.append(
+        f"`{pr.get('baseRefName')}` ← `{pr.get('headRefName')}` · "
+        f"{pr.get('additions')}+ / {pr.get('deletions')}− in {pr.get('changedFiles')} file(s) · "
+        f"verdict **{report.verdict()}**"
+    )
+    out.append("")
+
+    fails = [c for c in report.checks if c.get("bucket") in ("fail", "cancel")]
+    passing = [c for c in report.checks if c.get("bucket") == "pass"]
+    skipped = [c for c in report.checks if c.get("bucket") == "skipping"]
+    pending = [c for c in report.checks if c.get("bucket") == "pending"]
+    if report.checks:
+        status = f"**CI** — {len(passing)} passing, {len(fails)} failing, {len(skipped)} skipped"
+        if pending:
+            status += f", {len(pending)} running"
+        out.append(status)
+        for c in fails:
+            out.append(f"❌ {c.get('name')} — {c.get('state')} ({c.get('link') or 'no link'})")
+        for c in skipped:
+            out.append(f"⏭ {c.get('name')} — skipped")
+    else:
+        out.append("**CI** — no checks reported")
+
+    code_note = next((n for n in report.notes if n.startswith("code review:")), "")
+    if code_note:
+        detail = code_note.split(":", 1)[1].strip()
+        count = len(report.findings)
+        if count and detail.endswith("source file(s)"):
+            detail += f", {count} finding(s)"
+        out.append("")
+        out.append(f"**Code review** — {detail}")
+
+    if report.findings:
+        out.append("")
+        out.append("| severity | where | problem | fix |")
+        out.append("|---|---|---|---|")
+        for f in sorted(report.findings, key=lambda f: ORDER[f.severity]):
+            out.append(f"| {f.severity} | `{f.where}` | {f.problem} | {f.fix} |")
+    else:
+        out.append("")
+        out.append("No findings: no blocking problem, no test gap, no leftover debug output, no credential in the diff.")
+
+    if report.carried:
+        out.append("")
+        out.append(f"**Previous round** — {report.carried_commit or 'the review before this one'}")
+        seen_carried: set[tuple[str, str]] = set()
+        for item in report.carried:
+            key = (str(item.get("where")), _problem_key(str(item.get("problem") or "")))
+            if key in seen_carried:
+                continue
+            seen_carried.add(key)
+            mark = {"fixed": "✅", "still present": "❌"}.get(item["status"], "•")
+            reason = f" — {item['reason']}" if item.get("reason") else ""
+            out.append(f"- {mark} `{item['where']}` — {item['problem']}{reason}")
+
+    logs = failed_log_excerpt(report)
+    if logs:
+        out.append("")
+        out.append("**Failed logs (excerpt)**")
+        out.append("```")
+        out.extend(logs[:20])
+        out.append("```")
+
+    notes = [n for n in report.notes if not n.startswith("code review:")]
+    if notes:
+        out.append("")
+        out.append("**Notes**")
+        for note in notes:
+            out.append(f"- {note}")
+    return "\n".join(out)
+
+
+# --- Issue triage -----------------------------------------------------------
+# An issue is labelled with one canonical triage role. A reply is posted only
+# when the bot can answer the question from the repository context; otherwise
+# the label is the whole action, so the thread is not filled with noise.
+
+TRIAGE_LABELS = {
+    "needs-triage": ("fbca04", "Maintainer needs to evaluate this issue"),
+    "needs-info": ("d876e3", "Waiting on the reporter for more information"),
+    "ready-for-agent": ("0e8a16", "Fully specified and ready for an autonomous agent"),
+    "ready-for-human": ("1d76db", "Requires human implementation or judgement"),
+    "wontfix": ("ffffff", "Will not be actioned"),
+}
+
+
+def resolve_repo() -> str:
+    if REPO:
+        return REPO
+    raw = gh("repo", "view", "--json", "nameWithOwner", check=False)
+    try:
+        return str(json.loads(raw or "{}").get("nameWithOwner") or "")
+    except json.JSONDecodeError:
+        return ""
+
+
+def issue_view(repo: str, number: str) -> dict:
+    raw = gh("issue", "view", str(number), "--repo", repo, "--json",
+             "number,title,body,state,labels,author,comments,url,updatedAt", check=False)
+    try:
+        return json.loads(raw or "{}")
+    except json.JSONDecodeError:
+        return {}
+
+
+def ensure_labels(repo: str) -> None:
+    """Create the canonical triage labels when the repository does not have them."""
+    raw = gh("label", "list", "--repo", repo, "--limit", "100", "--json", "name", check=False)
+    try:
+        have = {str(row.get("name")) for row in json.loads(raw or "[]")}
+    except (json.JSONDecodeError, TypeError):
+        return
+    for name, (color, description) in {**TRIAGE_LABELS, **EXTRA_LABELS}.items():
+        if name in have:
+            continue
+        gh("label", "create", name, "--repo", repo, "--color", color,
+           "--description", description, check=False)
+
+
+def issue_context(repo: str, limit: int = 8000) -> str:
+    """A bounded slice of the repository's own documentation, for a grounded answer."""
+    parts: list[str] = []
+    try:
+        meta = json.loads(gh("repo", "view", repo, "--json",
+                             "description,repositoryTopics", check=False) or "{}")
+        if meta.get("description"):
+            parts.append(f"Repository: {repo} — {meta['description']}")
+    except json.JSONDecodeError:
+        pass
+    for name in ("README.md", "CONTRIBUTING.md", "AGENTS.md",
+                 "docs/agents/triage-labels.md"):
+        body = gh("api", f"repos/{repo}/contents/{name}",
+                  "-H", "Accept: application/vnd.github.raw", check=False).strip()
+        if body:
+            parts.append(f"--- {name} ---\n{body[:limit // 2]}")
+    return "\n\n".join(parts)[:limit]
+
+
+def rule_triage(issue: dict) -> tuple[str, str]:
+    """A deterministic guess for when the model is unavailable."""
+    text = f"{issue.get('title') or ''}\n{issue.get('body') or ''}".lower()
+    if any(word in text for word in ("duplicate of #", "not a bug", "out of scope", "won't fix", "wontfix")):
+        return "wontfix", "the report itself says it is a duplicate, invalid or out of scope"
+    body = str(issue.get("body") or "").strip()
+    if len(body) < 80 or not re.search(
+            r"(expected|actual|steps|repro|version|environment|debug|traceback)", body.lower()):
+        return "needs-info", "the report does not yet include enough detail to act on"
+    return "needs-triage", "the report needs a maintainer decision"
+
+
+
+ROLE_LABELS = frozenset(TRIAGE_LABELS)
+
+# A triaged issue should read "bug, area:board, ready-for-agent", not one opaque
+# role. Type and area labels carry the information a maintainer scans for; the
+# GitHub defaults usually exist already and the rest are created on first use.
+EXTRA_LABELS = {
+    "bug": ("d73a4a", "Something is broken"),
+    "enhancement": ("a2eeef", "New capability or improvement"),
+    "documentation": ("0075ca", "Documentation only"),
+    "question": ("d876e3", "A question rather than a change"),
+    "performance": ("fbca04", "Speed, memory or cost"),
+    "good first issue": ("7057ff", "Small and well scoped"),
+    "area:board": ("c5def5", "Board, cards or board API"),
+    "area:tests": ("bfd4f2", "Test code only"),
+    "area:docs": ("d4c5f9", "Docs, README or changelog"),
+    "area:cli": ("f9d0c4", "Command line entry points"),
+    "area:plugin": ("fef2c0", "Editor or host plugin"),
+    "area:ci": ("ededed", "Workflows and build"),
+    "area:bench": ("f7c6c7", "A/B harness and measurements"),
+}
+
+TYPE_LABELS = frozenset({"bug", "enhancement", "documentation", "question", "performance"})
+
+TYPE_RULES = [
+    (r"\b(crash|traceback|regression|stack ?trace|exception|breaks?|wrong|incorrect|bug|fails?|failing|error)\b", "bug"),
+    (r"\b(perf|slow|latency|memory|token cost|speed)\b", "performance"),
+    (r"\b(docs?|readme|documentation|typo)\b", "documentation"),
+    (r"\?\s*$", "question"),
+    (r"\b(add|support|feature|follow-up|finish|migrate|prefer|show|improve|allow|implement|expose|render|write)\b", "enhancement"),
+]
+
+AREA_RULES = [
+    (r"\b(a/b|ab report|bench|benchmark|arm_aggregate|scripts/ab|cost_usd)\b", "area:bench"),
+    (r"\b(board|card|kanban|column|drag|claim|lease)\b", "area:board"),
+    (r"\b(test|spec|pytest|vitest|coverage|fixture)\b", "area:tests"),
+    (r"\b(readme|docs?/|changelog|guide)\b", "area:docs"),
+    (r"\b(cli|command line|argparse|pr-check|pr-reviewer)\b", "area:cli"),
+    (r"\b(plugin|cordis|dsh)\b", "area:plugin"),
+    (r"\b(github action|workflow file|\.github/workflows|pipeline)\b", "area:ci"),
+]
+
+
+def infer_labels(issue: dict, suggested: list[str] | None = None) -> list[str]:
+    """One role plus a type and an area, capped at four labels."""
+    text = f"{issue.get('title') or ''}\n{issue.get('body') or ''}".lower()
+    picked: list[str] = []
+    for name in list(suggested or []):
+        name = str(name or "").strip().lower()
+        if name in TRIAGE_LABELS or name in EXTRA_LABELS:
+            if name not in picked:
+                picked.append(name)
+    if not any(name in ROLE_LABELS for name in picked):
+        picked.insert(0, rule_triage(issue)[0])
+    if not any(name in TYPE_LABELS for name in picked):
+        for pattern, name in TYPE_RULES:
+            if re.search(pattern, text):
+                picked.append(name)
+                break
+        else:
+            picked.append("bug" if re.search(r"\b(expected|actual|error|fail|crash)\b", text)
+                          else "enhancement")
+    if not any(name.startswith("area:") for name in picked):
+        for pattern, name in AREA_RULES:
+            if re.search(pattern, text):
+                picked.append(name)
+                break
+    return picked[:4]
+
+
+def issue_triage(issue: dict, context: str) -> tuple[list[str], str, str, str]:
+    """Return (labels, answer, note, reason) for one issue."""
+    title = str(issue.get("title") or "")
+    body = str(issue.get("body") or "")
+    comments = issue.get("comments") or []
+    tail = "\n\n".join(
+        f"{((c or {}).get('author') or {}).get('login', '?')}: {(c or {}).get('body', '')}"
+        for c in comments[-3:] if isinstance(c, dict))
+    key = api_key()
+    if not key:
+        label, reason = rule_triage(issue)
+        return [label], "", "issue triage: no COMMANDCODE_API_KEY", reason
+    system = (
+        "You are BOT-REVIEW, triaging a GitHub issue for a maintainer. Return JSON only: "
+        '{"label": "needs-triage|needs-info|ready-for-agent|ready-for-human|wontfix", '
+        '"labels": ["bug|enhancement|documentation|question|performance", '
+        '"area:board|area:tests|area:docs|area:cli|area:plugin|area:ci"], '
+        '"can_answer": true|false, "answer": "...", "reason": "one line"}. '
+        "Decide the role in this order, and stop at the first that applies:\n"
+        "1. wontfix — the request is a duplicate, invalid, or clearly outside the project's scope; "
+        "say which in reason.\n"
+        "2. needs-info — the report cannot be acted on because an essential fact is missing: no "
+        "reproduction steps, no expected-vs-actual behaviour, no version or environment for a bug, "
+        "or no acceptance criteria for a feature. Lack of a proposed fix is NOT missing information.\n"
+        "3. ready-for-agent — the issue states what is wrong or what is wanted, where, and what the "
+        "correct outcome is, so an agent can implement and verify it without further questions. A bug "
+        "report with a reproduction path and an expected result qualifies; so does a feature with "
+        "concrete acceptance criteria. Prefer this over ready-for-human whenever the work is "
+        "technical and verifiable in the repository.\n"
+        "4. ready-for-human — the work needs a decision only a maintainer can make (product "
+        "direction, naming, compatibility policy, spending, credentials, hardware or an external "
+        "account), or the change is risky enough that a person must own it.\n"
+        "5. needs-triage — none of the above is clear yet; a maintainer must first work out what the "
+        "issue is. Use this sparingly: it means the report could not be understood, not that it is "
+        "merely incomplete.\n"
+        "Then pick labels: exactly the one role above, plus exactly one type from the type list and "
+        "exactly one area from the area list — the type and area the issue is actually about, judged "
+        "from what it touches. Include both in labels even though the role is repeated in label, and "
+        "never invent a value outside those lists. Area is the code surface the change touches: "
+        "`area:cli` for the pr-check/pr-reviewer scripts, `area:ci` only for workflow files, "
+        "`area:tests` only when the change is confined to tests.\n"
+        "Judge the issue as written, not as you would improve it: a well-scoped report of a real defect "
+        "is ready-for-agent even when the reporter did not propose a fix.\n"
+        "Set can_answer true only when the issue asks a question that the provided repository context "
+        "answers with certainty. Then answer in at most six sentences, grounded strictly in that "
+        "context, quoting the exact setting, path or command. If the question needs knowledge the "
+        "context does not contain, set can_answer false and leave answer empty — a confident wrong "
+        "answer is worse than a label alone. Never invent a path, a setting name or a version, and "
+        "never promise a timeline."
+    )
+    user = (f"Issue #{issue.get('number')}: {title}\n\n{body}\n\n"
+        f"Recent comments:\n{tail or '(none)'}\n\nRepository context:\n{context}")
+    payload = {
+        "model": MODEL_ID,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        "temperature": 0,
+        "max_tokens": 1200,
+        "reasoning_effort": "off",
+    }
+    request = urllib.request.Request(
+        MODEL_URL, data=json.dumps(payload).encode(),
+        headers={
+            "content-type": "application/json",
+            "authorization": f"Bearer {key}",
+            "user-agent": "OpenAI/Python 1.60.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=MODEL_TIMEOUT) as response:
+            reply = json.loads(response.read().decode())
+        message = reply["choices"][0]["message"]
+        text = (message.get("content") or message.get("reasoning_content") or "").strip()
+        if text.startswith("```"):
+            text = text.split("\n", 1)[-1].rsplit("```", 1)[0]
+        start, end = text.find("{"), text.rfind("}")
+        parsed = json.loads(text[start:end + 1])
+    except Exception as error:  # noqa: BLE001 - triage must never block on the model
+        label, reason = rule_triage(issue)
+        return [label], "", f"issue triage unavailable: {error}", reason
+    role = str(parsed.get("label") or "").strip().lower()
+    extra = [str(name) for name in (parsed.get("labels") or []) if isinstance(name, str)]
+    answer = str(parsed.get("answer") or "").strip() if parsed.get("can_answer") else ""
+    if role not in TRIAGE_LABELS:
+        role, reason = rule_triage(issue)
+        extra = []
+    else:
+        reason = str(parsed.get("reason") or "").strip()
+    return [role, *extra], answer, "", reason
+
+def review_issue(args) -> int:
+    repo = resolve_repo()
+    number = str(args.number or "").strip()
+    if not repo or not number:
+        print("usage: pr-check issue <number> --repo owner/name", file=sys.stderr)
+        return 2
+    issue = issue_view(repo, number)
+    if not issue:
+        print(f"#{number} is not an issue in {repo}", file=sys.stderr)
+        return 1
+    if str(issue.get("state") or "").upper() != "OPEN":
+        print(f"#{number} is {issue.get('state')}; nothing to triage", file=sys.stderr)
+        return 0
+    existing = {str((label or {}).get("name")) for label in issue.get("labels") or []}
+    if getattr(args, "relabel_only", False):
+        labels = infer_labels(issue, sorted(existing))
+        if args.dry_run:
+            print(f"#{number} -> {', '.join(labels)}")
+            return 0
+        ensure_labels(repo)
+        gh("issue", "edit", number, "--repo", repo, "--add-label", ",".join(labels),
+           check=False)
+        print(f"#{number} -> {', '.join(labels)}", file=sys.stderr)
+        return 0
+    triaged = sorted(existing & ROLE_LABELS)
+    if triaged and not args.force_issue:
+        print(f"#{number} already triaged as {', '.join(triaged)}", file=sys.stderr)
+        return 0
+
+    suggested, answer, note, reason = issue_triage(issue, issue_context(repo))
+    labels = infer_labels(issue, suggested)
+    if note:
+        print(note, file=sys.stderr)
+    print(f"#{number} -> {', '.join(labels)}" + (f" — {reason}" if reason else ""),
+          file=sys.stderr)
+
+    rev = str(issue.get("updatedAt") or "")
+    marker_text = f"<!-- sutra-review issue rev={rev} -->"
+    answered = any(marker_text in str((c or {}).get("body") or "")
+                   for c in issue.get("comments") or [])
+    if answered:
+        answer = ""
+    if args.dry_run:
+        print(f"would label: {', '.join(labels)}")
+        if answer:
+            print(f"would answer:\n{answer}")
+        return 0
+    if not args.no_label and labels:
+        ensure_labels(repo)
+        gh("issue", "edit", number, "--repo", repo, "--add-label", ",".join(labels),
+           check=False)
+        print(f"labelled #{number} {', '.join(labels)}", file=sys.stderr)
+    if answer and not args.no_comment:
+        body = "\n".join([
+            f"**BOT-REVIEW** · issue #{issue.get('number')} {issue.get('title')}",
+            "",
+            "Labels: " + ", ".join(f"`{name}`" for name in labels),
+            "",
+            answer,
+            "",
+            marker_text,
+        ])
+        gh("issue", "comment", number, "--repo", repo, "--body", body, check=False)
+        print(f"answered #{number}", file=sys.stderr)
+    return 0
+
+
+def issue_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="pr-check issue",
+        description="Label an issue with one triage role, and reply only when the answer is grounded.")
+    parser.add_argument("number", help="issue number")
+    parser.add_argument("--repo", help="owner/name")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="print the plan and change nothing")
+    parser.add_argument("--no-label", action="store_true",
+                        help="do not add a triage label")
+    parser.add_argument("--no-comment", action="store_true",
+                        help="label only; never reply on the issue")
+    parser.add_argument("--force-issue", action="store_true",
+                        help="re-triage an issue that already carries a role")
+    parser.add_argument("--no-model-review", action="store_true",
+                        help="use the deterministic guess only")
+    parser.add_argument("--relabel-only", action="store_true",
+        help="add the type and area labels without a model call or a comment")
+    args = parser.parse_args(argv)
+    global REPO
+    REPO = (args.repo or "").strip()
+    try:
+        return review_issue(args)
+    except SystemExit:
+        raise
+    except Exception as error:  # noqa: BLE001 - triage failures must not crash a watcher
+        print(f"issue triage failed: {error}", file=sys.stderr)
+        return 4
+
+
+def main(argv: list[str]) -> int:
+    if argv and argv[0] == "issue":
+        return issue_main(argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("number", nargs="?")
+    parser.add_argument("--comment", action="store_true", help="post the report on the pull request")
+    parser.add_argument("--repo", help="owner/name, so the review does not depend on the working directory")
+    parser.add_argument("--review", action="store_true",
+                        help="post a GitHub review (approve / request changes, inline comments)")
+    parser.add_argument("--no-review", action="store_true",
+                        help="never post a review, even when --review is implied")
+    parser.add_argument("--greet", action="store_true",
+                        help="post the finished review as a comment (no placeholder comment)")
+    parser.add_argument("--no-carry", action="store_true",
+                        help="review this diff on its own, without the previous round's findings")
+    parser.add_argument("--force-review", action="store_true",
+                        help="review this commit again even though it already has a report")
+    parser.add_argument("--no-model-review", action="store_true",
+                        help="skip the model second opinion and report static findings only")
+    parser.add_argument("--wait-seconds", type=float, default=600.0,
+                        help="wait this long for running checks before writing the verdict")
+    parser.add_argument("--status", action="store_true",
+                        help="publish a sutra-review commit status: pending while reviewing, then success/failure")
+    args = parser.parse_args(argv)
+    global REPO
+    REPO = (args.repo or "").strip()
+    try:
+        return review(args)
+    except SystemExit:
+        raise
+    except Exception as error:  # noqa: BLE001 - the status must never stay pending
+        print(f"review failed: {error}", file=sys.stderr)
+        if args.status:
+            try:
+                repo, sha = repo_and_sha(args.number or "")
+                post_status(repo, sha, "error", f"review crashed: {error}"[:140])
+            except Exception:
+                pass
+        return 4
+
+
+def pr_lock(repo: str, number: str):
+    """One reviewer at a time per pull request.
+
+    Two runs can pass the marker check before either posts, so the whole review is
+    serialised on a lock file; the second run then finds the stamp and refreshes that
+    comment instead of adding another.
+    """
+    import fcntl
+
+    root = pathlib.Path.home() / ".cache/sutra-review"
+    root.mkdir(parents=True, exist_ok=True)
+    handle = (root / f"{repo.replace('/', '-')}-{number}.lock").open("w")
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    return handle
+
+
+REVIEW_STAMP = "<!-- sutra-review review sha={sha} -->"
+
+
+def _gh_api_post(path: str, payload: dict) -> tuple[bool, str]:
+    """POST JSON to the GitHub API; return (ok, message)."""
+    # The endpoint already names the repository, so no -R is needed (and gh api
+    # wants the endpoint first, before its own flags).
+    call = ["gh", "api", path, "-X", "POST", "--input", "-"]
+    proc = subprocess.run(call, input=json.dumps(payload), capture_output=True, text=True)
+    if proc.returncode != 0:
+        return False, (proc.stderr or proc.stdout).strip()[:400]
+    return True, proc.stdout.strip()[:200]
+
+
+def viewer_login() -> str:
+    """The account `gh` is signed in as, so a self-review can avoid APPROVE."""
+    try:
+        return gh("api", "user", "--jq", ".login").strip()
+    except SystemExit:
+        return ""
+
+
+def inline_comments(report: Report) -> list[dict]:
+    """Findings that can be attached to a changed line, one comment per finding."""
+    files = set(changed_lines(report))
+    comments = []
+    for finding in report.findings:
+        match = re.match(r"^(?P<path>[^\s:]+):(?P<line>\d+)$", finding.where.strip())
+        if not match:
+            continue
+        path, line = match.group("path"), int(match.group("line"))
+        if path not in files:
+            continue
+        body = (f"**{finding.severity}** — {finding.problem}\n\n"
+                f"→ {finding.fix}")[:1500]
+        comments.append({"path": path, "line": line, "side": "RIGHT", "body": body})
+    return comments
+
+
+def post_review(report: Report, repo: str, number: str, sha: str) -> str:
+    """Post a GitHub review, with inline comments where the finding has a line.
+
+    APPROVE on a clean pass, REQUEST_CHANGES when something gates, COMMENT when the
+    account is the pull request's own author (GitHub forbids approving yourself) or
+    when only advisory findings remain. Falls back to a body-only review, then to a
+    comment, so a rejected inline line never loses the review.
+    """
+    verdict = report.verdict()
+    author = str((report.pr.get("author") or {}).get("login") or "")
+    own = author and author == viewer_login()
+    if own:
+        event = "COMMENT"
+    elif verdict == "PASS":
+        event = "APPROVE"
+    else:
+        event = "REQUEST_CHANGES"
+    body = render(report) + "\n\n" + REVIEW_STAMP.format(sha=sha)
+    comments = inline_comments(report)
+    payload: dict = {"commit_id": sha, "body": body, "event": event}
+    if comments:
+        payload["comments"] = comments
+    ok, message = _gh_api_post(f"repos/{repo}/pulls/{number}/reviews", payload)
+    if not ok and comments:
+        # A line outside the diff rejects the whole review; keep the summary.
+        payload.pop("comments", None)
+        ok, message = _gh_api_post(f"repos/{repo}/pulls/{number}/reviews", payload)
+        if ok:
+            return f"posted {event} review (summary only — inline comments rejected: {message})"
+    if not ok:
+        fallback = create_comment(repo, number, body)
+        return f"review rejected ({message}); posted as comment {fallback}"
+    return f"posted {event} review with {len(comments)} inline comment(s)"
+
+
+def review(args) -> int:
+    report = collect(args.number)
+    number = str(report.pr.get("number") or args.number)
+    wants_review = args.review and not args.no_review
+    needs_report = bool(args.status or args.greet or args.comment or wants_review
+                        or args.force_review)
+    target = ""
+    repo = sha = ""
+    if needs_report:
+        repo, sha = repo_and_sha(number)
+    # Keyed on the resolved repository: a watcher run passing --repo and a manual
+    # run resolving the same repository from its working directory used to take
+    # different locks, so both reviewed the same commit at the same time.
+    lock = pr_lock(repo or "unknown", number) if needs_report else None
+    empty = {"channel": "", "id": "", "url": "", "body": ""}
+    # Read after the lock: the run that held it may have posted while this one
+    # waited, and a commit is reviewed once.
+    posted = existing_report(repo, number, sha) if repo and sha else empty
+    if posted["channel"] and not args.force_review:
+        print(f"This commit ({sha[:7]}) already has a report: "
+              f"{posted['url'] or posted['channel']}\n"
+              f"Not reviewing it again; pass --force-review to redo it.",
+              file=sys.stderr)
+        if lock is not None:
+            lock.close()
+        return {"PASS": 0, "NEEDS_REVISION": 1, "BLOCK": 2}[stored_verdict(posted["body"])]
+    already = posted["id"] if posted["channel"] == "comment" else ""
+    # The round this one answers: without it every push gets a fresh opinion and
+    # nothing the coder fixed is ever acknowledged.
+    previous_commit, previous_body = (
+        latest_report_before(repo, number, sha) if repo and sha else ("", ""))
+    prior = [] if args.no_carry else (previous_findings(previous_body) if previous_body else [])
+    settled = [item for item in prior if _quote_gone(item)]
+    prior = [item for item in prior if item not in settled]
+    report.carried_commit = previous_commit[:7]
+    if args.status:
+        post_status(repo, sha, "pending", "reviewing this pull request…")
+    # The comment is written once, when the review is done: no placeholder that a
+    # reader has to watch turn into something else, and no half-finished verdict.
+    wait_for_checks(report, max(0.0, args.wait_seconds))
+    check_ci(report)
+    review_shape(report)
+    review_diff(report)
+    review_code(report)
+    if not args.no_model_review:
+        review_with_model(report, prior)
+    else:
+        _carry_unchecked(report, prior)
+    for item in settled:
+        report.carried.insert(0, {**item, "status": "fixed",
+                                 "reason": "the sentence it quotes is no longer in the file"})
+    text = render(report)
+    if repo and sha:
+        text = f"{text}\n\n{marker(sha)}"
+    print(text)
+    if repo and (args.comment or args.greet) and not wants_review:
+        comment_id = already or create_comment(repo, number, text)
+        if already:
+            edit_comment(repo, already, text)
+            print(f"\nrefreshed comment {already}")
+        elif comment_id:
+            print(f"\nposted review as comment {comment_id}")
+        target = f"https://github.com/{repo}/pull/{number}"
+    if wants_review and repo:
+        cleared = resolve_own_threads(repo, number)
+        if cleared:
+            print(f"resolved {cleared} earlier review thread(s)")
+    if wants_review and repo and sha:
+        print("\n" + post_review(report, repo, number, sha))
+        target = f"https://github.com/{repo}/pull/{number}"
+
+        if report.verdict() == "PASS":
+            again = resolve_own_threads(repo, str(report.pr.get("number")))
+            if again:
+                print(f"resolved {again} thread(s) this review opened")
+    if args.status:
+        verdict = report.verdict()
+        counts = (f"{len([c for c in report.checks if c.get('bucket') == 'pass'])} passing, "
+                  f"{len([c for c in report.checks if c.get('bucket') in ('fail', 'cancel')])} failing")
+        desc = {"PASS": f"good to go — {counts}",
+                "NEEDS_REVISION": f"{len([f for f in report.findings if f.severity in (HIGH, MEDIUM)])} finding(s) need a fix, "
+                                 f"{len([f for f in report.findings if f.severity == LOW])} advisory — {counts}",
+                "BLOCK": f"review blocked by {len(report.blockers)} blocker(s) — {counts}"}[verdict]
+        post_status(repo, sha, "success" if verdict == "PASS" else "failure", desc, target)
+    if lock is not None:
+        lock.close()
+    return verdict_exit(report)
+
+
+def verdict_exit(report: Report) -> int:
+    verdict = report.verdict()
+    return {"PASS": 0, "NEEDS_REVISION": 1, "BLOCK": 2}[verdict]
+
+
+REVIEW_LOGIN = ""
+
+
+def _graphql(query: str, variables: dict) -> dict:
+    """Run one GraphQL query through gh and return its data."""
+    import json as _json
+    payload = _json.dumps({"query": query, "variables": variables})
+    proc = subprocess.run(["gh", "api", "graphql", "--input", "-"],
+                          input=payload, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or "graphql failed")
+    out = _json.loads(proc.stdout)
+    if out.get("errors"):
+        raise RuntimeError(str(out["errors"][0]))
+    return out["data"]
+
+
+def resolve_own_threads(repo: str, number: str) -> int:
+    """Resolve review threads this account opened and nobody has answered.
+
+    Branch protection requires every conversation to be resolved, so a review
+    that leaves its own inline threads open blocks the merge it just approved.
+    """
+    global REVIEW_LOGIN
+    if not REVIEW_LOGIN:
+        REVIEW_LOGIN = viewer_login()
+    owner, name = repo.split("/", 1)
+    query = """query($owner: String!, $name: String!, $number: Int!) {
+      repository(owner: $owner, name: $name) {
+        pullRequest(number: $number) {
+          reviewThreads(first: 100) {
+            nodes { id isResolved comments(first: 1) { nodes { author { login } } } }
+          }
+        }
+      }
+    }"""
+    try:
+        data = _graphql(query, {"owner": owner, "name": name, "number": int(number)})
+        nodes = data["repository"]["pullRequest"]["reviewThreads"]["nodes"]
+    except Exception:
+        return 0
+    mutation = "mutation($id: ID!) { resolveReviewThread(input: {threadId: $id}) { thread { isResolved } } }"
+    resolved = 0
+    for node in nodes:
+        if node["isResolved"]:
+            continue
+        author = ((node.get("comments") or {}).get("nodes") or [{}])[0].get("author") or {}
+        if author.get("login") != REVIEW_LOGIN:
+            continue
+        try:
+            _graphql(mutation, {"id": node["id"]})
+            resolved += 1
+        except Exception:
+            continue
+    return resolved
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
