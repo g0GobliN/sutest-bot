@@ -300,8 +300,12 @@ def check_ci(report: Report) -> None:
             f"{len(pending)} check(s) still running: " + ", ".join(str(c.get("name")) for c in pending)
         )
     if not report.checks:
-        report.add(HIGH, "CI", "the pull request has no status checks at all",
-                   "confirm the repository runs tests on pull requests before merging")
+        # A review that starts on the push often reads the checks before they
+        # register; the pass render already says merge eligibility is
+        # unverified, so this is a note, not a finding about the code.
+        report.notes.append(
+            "no status checks were reported for this commit yet; run "
+            "`gh pr checks <number>` before merging")
 
 
 def failed_log_excerpt(report: Report, limit: int = 40) -> list[str]:
