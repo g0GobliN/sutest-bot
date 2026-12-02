@@ -810,23 +810,26 @@ def current_files(previous: list[dict] | None, limit: int = 40000) -> dict[str, 
 
 
 def carried_is_open(answer: dict, item: dict,
-                    texts: dict[str, str]) -> tuple[bool, str]:
-    """Whether a carried finding is still open, and why.
+                    texts: dict[str, str]) -> tuple[bool, str, bool]:
+    """Whether a carried finding is still open, why, and whether it was verified.
 
-    The model may keep a finding open only by quoting a line that is in the
-    current file. Without that quote the finding is closed: a reviewer that
-    repeats its own earlier text cannot notice a fix that landed after it.
+    A finding closes only on an explicit ``fixed`` verdict. When the model says
+    it is not fixed but quotes no line of the current file, the finding stays
+    open and visible, and is marked unverified so the caller can stop it from
+    blocking at a severity the evidence does not support. Dropping it would let
+    a real defect disappear behind a stale reading; blocking on it would let a
+    stale reading outvote a fix that landed after it.
     """
     status = str(answer.get("status") or "").strip().lower()
     if status == "fixed":
-        return False, str(answer.get("reason") or "")
+        return False, str(answer.get("reason") or ""), True
     reason = str(answer.get("reason") or "")
     quote = str(answer.get("quote") or "").strip()
     path = str(item.get("where") or "").split(":")[0]
-    text = texts.get(path, "")
-    if not quote or quote not in text:
-        return False, "closed: the reply quoted no line of the current file that shows it"
-    return True, reason
+    if quote and quote in texts.get(path, ""):
+        return True, reason, True
+    return True, ("unverified: the reply quoted no line of the current file "
+                  "that shows it"), False
 
 
 def cited_files(previous: list[dict] | None, limit: int = 40000) -> str:
@@ -999,10 +1002,11 @@ def review_with_model(report: Report, previous: list[dict] | None = None) -> Non
     unfixed = 0
     for index, item in enumerate(previous or [], 1):
         answer = claimed.get(index) or {}
-        open_, why = carried_is_open(answer, item, texts)
+        open_, why, verified = carried_is_open(answer, item, texts)
         fixed = not open_
         if not answer:
-            why = "the reviewer did not say"
+            open_, verified = True, False
+            why = "unverified: the reviewer did not answer"
         report.carried.append({
             **item,
             "status": "fixed" if fixed else "still present",
@@ -1013,7 +1017,10 @@ def review_with_model(report: Report, previous: list[dict] | None = None) -> Non
                 print(f"dropped a carried finding whose fix asks for nothing: "
                       f"{item['where']}", file=sys.stderr)
                 continue
-            report.add(item["severity"], item["where"], item["problem"], item["fix"])
+            severity = item["severity"]
+            if not verified and severity in (BLOCK, HIGH, MEDIUM):
+                severity = LOW
+            report.add(severity, item["where"], item["problem"], item["fix"])
             unfixed += 1
     seen = {f.where + "|" + f.problem for f in report.findings}
     carried = {_problem_key(item["problem"]) for item in report.carried}
