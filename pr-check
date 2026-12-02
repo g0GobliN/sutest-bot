@@ -1029,7 +1029,7 @@ def render_pass(report: Report) -> str:
         lines.append("- No missing tests, debug artifacts, or exposed credentials detected.")
     lines.append(f"- CI: {ci}.")
     lines.append(f"- Changes reviewed across {scope}.")
-    lows = [f for f in report.findings if f.severity == LOW]
+    lows = dedupe_findings([f for f in report.findings if f.severity == LOW])
     if lows:
         lines += ["", "**Non-blocking observations**", ""]
         for n, f in enumerate(lows, 1):
