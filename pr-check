@@ -1584,23 +1584,14 @@ def review(args) -> int:
     # Read after the lock: the run that held it may have posted while this one
     # waited, and a commit is reviewed once.
     posted = existing_report(repo, number, sha) if repo and sha else empty
-    if posted["channel"] and not args.force_review:
+    if posted["channel"] and not args.force_review and not args.status:
         print(f"This commit ({sha[:7]}) already has a report: "
               f"{posted['url'] or posted['channel']}\n"
               f"Not reviewing it again; pass --force-review to redo it.",
               file=sys.stderr)
-        verdict = stored_verdict(posted["body"])
-        if args.status and repo and sha:
-            # The posted report is the authority here: editing a pull request body
-            # changes no commit, so the status of that commit would otherwise keep
-            # stating the verdict of the review the edit answered.
-            desc = ("good to go — the report is already posted" if verdict == "PASS"
-                    else f"{verdict.lower()} — see the review")
-            post_status(repo, sha, "success" if verdict == "PASS" else "failure",
-                        desc, posted["url"])
         if lock is not None:
             lock.close()
-        return {"PASS": 0, "NEEDS_REVISION": 1, "BLOCK": 2}[verdict]
+        return {"PASS": 0, "NEEDS_REVISION": 1, "BLOCK": 2}[stored_verdict(posted["body"])]
     already = posted["id"] if posted["channel"] == "comment" else ""
     # The round this one answers: without it every push gets a fresh opinion and
     # nothing the coder fixed is ever acknowledged.
