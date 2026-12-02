@@ -989,10 +989,13 @@ def review_with_model(report: Report, previous: list[dict] | None = None) -> Non
 
 
 NO_DEFECT = re.compile(
-    r"\bno (?:bug|defect)\b"
-    r"|\bno (?:change|fix|action)\b[^.]*\b(?:needed|required|necessary)\b"
-    r"|\bnothing to (?:fix|change)\b"
-    r"|\bno action (?:needed|required)\b",
+    r"^\W*(?:"
+    r"no (?:change|fix|action) (?:is )?(?:needed|required|necessary)"
+    r"|no (?:bug|defect)(?: here)?"
+    r"|nothing to (?:fix|change)"
+    r")"
+    r"(?:[.;,]\s*(?:re-?verify|confirm|double-check)\b[^.;]*)?"
+    r"[.\s]*$",
     re.IGNORECASE)
 
 

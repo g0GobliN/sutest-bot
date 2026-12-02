@@ -106,11 +106,22 @@ class Dedupe(unittest.TestCase):
 class NoDefect(unittest.TestCase):
     def test_a_fix_that_asks_for_nothing_is_not_a_finding(self):
         self.assertTrue(prcheck._states_no_defect(
-            "the guard reads wrong", "No change needed; re-verify the filter is intentional."))
+            "the guard reads wrong", "No change needed."))
         self.assertTrue(prcheck._states_no_defect(
             "argued in circles", "No bug here."))
         self.assertTrue(prcheck._states_no_defect(
-            "argued in circles", "Nothing to fix; the guard is adequate."))
+            "argued in circles",
+            "No change needed; re-verify the zero-delta filtering is intentional."))
+
+    def test_a_fix_that_also_prescribes_something_is_kept(self):
+        self.assertFalse(prcheck._states_no_defect(
+            "the parser skips the check",
+            "No change to the parser is needed, but add a null check before the loop."))
+        self.assertFalse(prcheck._states_no_defect(
+            "the callee trusts its input",
+            "No fix is required in the caller; guard the callee."))
+        self.assertFalse(prcheck._states_no_defect(
+            "a real defect", "No change needed there, but the loop must run twice."))
 
     def test_a_real_fix_is_a_finding(self):
         self.assertFalse(prcheck._states_no_defect(
