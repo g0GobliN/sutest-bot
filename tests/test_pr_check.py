@@ -130,8 +130,6 @@ class NoDefect(unittest.TestCase):
             "the tag is missing", "Add the tag before the CLI parses the prompt."))
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class CancelledCheck(unittest.TestCase):
