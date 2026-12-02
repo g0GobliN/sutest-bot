@@ -1013,7 +1013,8 @@ def render_pass(report: Report) -> str:
     else:
         ci = "no checks reported"
     number = pr.get("number")
-    title = (pr.get("title") or "").strip().replace("`", "'")
+    title = " ".join((pr.get("title") or "").split()).replace("`", "'")
+    title = title or "(untitled)"
     lines = [
         "**BOT-REVIEW — PASS**",
         "",
@@ -1022,10 +1023,7 @@ def render_pass(report: Report) -> str:
         "**Review summary**",
         "- No blocking correctness issues identified.",
     ]
-    missing_test = any("test" in f.problem.lower() and
-                       any(w in f.problem.lower() for w in ("no test", "missing test", "no coverage"))
-                       for f in report.findings)
-    if not missing_test:
+    if not report.findings:
         lines.append("- No missing tests, debug artifacts, or exposed credentials detected.")
     lines.append(f"- CI: {ci}.")
     lines.append(f"- Changes reviewed across {scope}.")
@@ -1037,7 +1035,10 @@ def render_pass(report: Report) -> str:
             lines.append(f"   **Recommendation:** {f.fix}")
             lines.append("")
         lines.pop()
-    if fails:
+    if not report.checks:
+        assessment = ("**Final assessment:** No CI checks were reported, so merge "
+                      "eligibility is unverified. Merge once the checks you rely on pass.")
+    elif fails:
         assessment = ("**Final assessment:** CI has failing checks; this report does not "
                       "certify the pull request. Resolve them and push again.")
     else:

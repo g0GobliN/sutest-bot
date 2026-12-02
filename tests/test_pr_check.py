@@ -73,6 +73,12 @@ class PassReport(unittest.TestCase):
         text = prcheck.render_pass(r)
         self.assertNotIn("No missing tests", text)
 
+    def test_no_checks_does_not_claim_merge_eligibility(self):
+        r = report(number=7, title="fix: x", changedFiles=1, checks=[])
+        text = prcheck.render_pass(r)
+        self.assertIn("No CI checks were reported", text)
+        self.assertNotIn("eligible for merge", text)
+
 
 class Shape(unittest.TestCase):
     def test_missing_issue_reference_is_one_finding(self):
