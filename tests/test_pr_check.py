@@ -176,31 +176,59 @@ class CarriedFinding(unittest.TestCase):
         item = {"where": "tests/test_x.py:3", "problem": "x", "fix": "y"}
         answer = {"status": "not_fixed", "reason": "still there",
                   "quote": "if __name__ == \"__main__\":"}
-        is_open, _, verified = prcheck.carried_is_open(answer, item, self.TEXTS)
+        is_open, _, verified, _ = prcheck.carried_is_open(answer, item, self.TEXTS)
         self.assertTrue(is_open)
+        self.assertTrue(verified)
+
+    def test_indentation_does_not_hide_the_quote(self):
+        item = {"where": "tests/test_x.py:3", "problem": "x", "fix": "y"}
+        answer = {"status": "not_fixed",
+                  "quote": "if __name__ == \"__main__\":   unittest.main()"}
+        _, _, verified, _ = prcheck.carried_is_open(answer, item, self.TEXTS)
         self.assertTrue(verified)
 
     def test_a_quote_that_is_gone_leaves_it_open_but_unverified(self):
         item = {"where": "tests/test_x.py:3", "problem": "x", "fix": "y"}
         answer = {"status": "not_fixed", "reason": "still there",
                   "quote": "class New\n    pass"}
-        is_open, why, verified = prcheck.carried_is_open(answer, item, self.TEXTS)
+        is_open, why, verified, explicit = prcheck.carried_is_open(
+            answer, item, self.TEXTS)
         self.assertTrue(is_open)
         self.assertFalse(verified)
+        self.assertTrue(explicit)
         self.assertIn("unverified", why)
 
-    def test_no_quote_leaves_it_open_but_unverified(self):
+    def test_an_unanswered_finding_is_not_demoted(self):
         item = {"where": "tests/test_x.py:3", "problem": "x", "fix": "y"}
-        is_open, _, verified = prcheck.carried_is_open({"status": "not_fixed"},
-                                                       item, self.TEXTS)
+        is_open, why, verified, explicit = prcheck.carried_is_open({}, item, self.TEXTS)
         self.assertTrue(is_open)
         self.assertFalse(verified)
+        self.assertFalse(explicit)
+        self.assertIn("unanswered", why)
 
     def test_a_fixed_verdict_closes_it(self):
         item = {"where": "tests/test_x.py:3", "problem": "x", "fix": "y"}
-        is_open, _, _ = prcheck.carried_is_open({"status": "fixed", "reason": "done"},
-                                                item, self.TEXTS)
+        is_open, _, _, _ = prcheck.carried_is_open({"status": "fixed", "reason": "done"},
+                                                   item, self.TEXTS)
         self.assertFalse(is_open)
+
+
+class CitedFiles(unittest.TestCase):
+    def test_a_long_file_is_cut_with_a_marker(self, tmp_path=None):
+        import tempfile
+        handle = tempfile.NamedTemporaryFile("w", suffix=".py", delete=False)
+        handle.write("x = 1\n" * 50)
+        handle.close()
+        path = handle.name
+        try:
+            texts = prcheck.current_files(
+                [{"where": f"{path}:1", "problem": "p", "fix": "f"}], limit=20)
+            text = texts[path]
+            self.assertIn("x = 1", text)
+            self.assertIn("longer than 20 characters", text)
+        finally:
+            import os
+            os.unlink(path)
 
 
 if __name__ == "__main__":

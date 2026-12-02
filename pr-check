@@ -801,7 +801,8 @@ def current_files(previous: list[dict] | None, limit: int = 40000) -> dict[str, 
         if not path or path in seen or not pathlib.Path(path).is_file():
             continue
         try:
-            text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+            with pathlib.Path(path).open(encoding="utf-8", errors="replace") as handle:
+                text = handle.read(limit + 1)
         except OSError:
             continue
         seen[path] = text if len(text) <= limit else text[:limit] + (
@@ -810,7 +811,7 @@ def current_files(previous: list[dict] | None, limit: int = 40000) -> dict[str, 
 
 
 def carried_is_open(answer: dict, item: dict,
-                    texts: dict[str, str]) -> tuple[bool, str, bool]:
+                    texts: dict[str, str]) -> tuple[bool, str, bool, bool]:
     """Whether a carried finding is still open, why, and whether it was verified.
 
     A finding closes only on an explicit ``fixed`` verdict. When the model says
@@ -822,14 +823,20 @@ def carried_is_open(answer: dict, item: dict,
     """
     status = str(answer.get("status") or "").strip().lower()
     if status == "fixed":
-        return False, str(answer.get("reason") or ""), True
+        return False, str(answer.get("reason") or ""), True, True
     reason = str(answer.get("reason") or "")
-    quote = str(answer.get("quote") or "").strip()
+    quote = " ".join(str(answer.get("quote") or "").split())
     path = str(item.get("where") or "").split(":")[0]
-    if quote and quote in texts.get(path, ""):
-        return True, reason, True
-    return True, ("unverified: the reply quoted no line of the current file "
-                  "that shows it"), False
+    text = " ".join(texts.get(path, "").split())
+    if quote and quote in text:
+        return True, reason, True, True
+    # Only a stated "not fixed" is evidence about the finding. A missing or
+    # unrecognised answer says nothing, so it keeps its full severity.
+    explicit = status == "not_fixed"
+    return (True,
+            ("unverified: the reply quoted no line of the current file that "
+             "shows it") if explicit else "unanswered: the reviewer did not say",
+            False, explicit)
 
 
 def cited_files(previous: list[dict] | None, limit: int = 40000) -> str:
@@ -1002,11 +1009,8 @@ def review_with_model(report: Report, previous: list[dict] | None = None) -> Non
     unfixed = 0
     for index, item in enumerate(previous or [], 1):
         answer = claimed.get(index) or {}
-        open_, why, verified = carried_is_open(answer, item, texts)
+        open_, why, verified, explicit = carried_is_open(answer, item, texts)
         fixed = not open_
-        if not answer:
-            open_, verified = True, False
-            why = "unverified: the reviewer did not answer"
         report.carried.append({
             **item,
             "status": "fixed" if fixed else "still present",
@@ -1018,7 +1022,7 @@ def review_with_model(report: Report, previous: list[dict] | None = None) -> Non
                       f"{item['where']}", file=sys.stderr)
                 continue
             severity = item["severity"]
-            if not verified and severity in (BLOCK, HIGH, MEDIUM):
+            if explicit and not verified and severity in (BLOCK, HIGH, MEDIUM):
                 severity = LOW
             report.add(severity, item["where"], item["problem"], item["fix"])
             unfixed += 1
@@ -1189,8 +1193,16 @@ def render(report: Report) -> str:
     if report.carried:
         out.append("")
         fixed = sum(1 for item in report.carried if item.get("status") == "fixed")
+        open_items = [item for item in report.carried if item.get("status") != "fixed"]
+        quoted = len({(str(item.get("where")), _problem_key(str(item.get("problem") or "")))
+                      for item in open_items})
+        detail = f"{fixed} of {len(report.carried)} fixed"
+        if open_items:
+            detail += f" · {quoted} open"
+            if len(open_items) != quoted:
+                detail += f" ({len(open_items)} reported, duplicates merged)"
         out.append(f"**Previous round** — {report.carried_commit or 'the review before this one'}"
-                   f" · {fixed} of {len(report.carried)} fixed")
+                   f" · {detail}")
         seen_carried: set[tuple[str, str]] = set()
         for item in report.carried:
             if item.get("status") == "fixed":
