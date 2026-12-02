@@ -167,5 +167,37 @@ class PreviousRound(unittest.TestCase):
         self.assertIn("the reuse baseline differs", body)
 
 
+
+class CarriedFinding(unittest.TestCase):
+    TEXTS = {"tests/test_x.py": "def test_a():\n    pass\n\n"
+                               "if __name__ == \"__main__\":\n    unittest.main()\n"}
+
+    def test_a_quoted_line_that_is_there_keeps_it_open(self):
+        item = {"where": "tests/test_x.py:3", "problem": "x", "fix": "y"}
+        answer = {"status": "not_fixed", "reason": "still there",
+                  "quote": "if __name__ == \"__main__\":"}
+        is_open, _ = prcheck.carried_is_open(answer, item, self.TEXTS)
+        self.assertTrue(is_open)
+
+    def test_a_quote_that_is_gone_closes_it(self):
+        item = {"where": "tests/test_x.py:3", "problem": "x", "fix": "y"}
+        answer = {"status": "not_fixed", "reason": "still there",
+                  "quote": "if __name__ == \"__main__\":\n    unittest.main()\n\nclass New"}
+        is_open, why = prcheck.carried_is_open(answer, item, self.TEXTS)
+        self.assertFalse(is_open)
+        self.assertIn("quoted no line", why)
+
+    def test_no_quote_closes_it(self):
+        item = {"where": "tests/test_x.py:3", "problem": "x", "fix": "y"}
+        is_open, _ = prcheck.carried_is_open({"status": "not_fixed"}, item, self.TEXTS)
+        self.assertFalse(is_open)
+
+    def test_a_fixed_verdict_closes_it(self):
+        item = {"where": "tests/test_x.py:3", "problem": "x", "fix": "y"}
+        is_open, _ = prcheck.carried_is_open({"status": "fixed", "reason": "done"},
+                                             item, self.TEXTS)
+        self.assertFalse(is_open)
+
+
 if __name__ == "__main__":
     unittest.main()

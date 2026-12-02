@@ -793,6 +793,42 @@ def ci_sentence(report: "Report") -> str:
             + (f", {count['pending']} still running" if count["pending"] else ""))
 
 
+def current_files(previous: list[dict] | None, limit: int = 40000) -> dict[str, str]:
+    """The current text of every file a previous round cited, keyed by path."""
+    seen: dict[str, str] = {}
+    for item in previous or []:
+        path = str(item.get("where") or "").split(":")[0]
+        if not path or path in seen or not pathlib.Path(path).is_file():
+            continue
+        try:
+            text = pathlib.Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        seen[path] = text if len(text) <= limit else text[:limit] + (
+            f"\n… {path} is longer than {limit} characters and was cut here.")
+    return seen
+
+
+def carried_is_open(answer: dict, item: dict,
+                    texts: dict[str, str]) -> tuple[bool, str]:
+    """Whether a carried finding is still open, and why.
+
+    The model may keep a finding open only by quoting a line that is in the
+    current file. Without that quote the finding is closed: a reviewer that
+    repeats its own earlier text cannot notice a fix that landed after it.
+    """
+    status = str(answer.get("status") or "").strip().lower()
+    if status == "fixed":
+        return False, str(answer.get("reason") or "")
+    reason = str(answer.get("reason") or "")
+    quote = str(answer.get("quote") or "").strip()
+    path = str(item.get("where") or "").split(":")[0]
+    text = texts.get(path, "")
+    if not quote or quote not in text:
+        return False, "closed: the reply quoted no line of the current file that shows it"
+    return True, reason
+
+
 def cited_files(previous: list[dict] | None, limit: int = 40000) -> str:
     """The current text of the files a previous round cited, so the model can check it.
 
@@ -801,17 +837,7 @@ def cited_files(previous: list[dict] | None, limit: int = 40000) -> str:
     generous on purpose: a fix often lands at the end of a file, and a truncated
     window there reads as "still present" no matter what the diff did.
     """
-    seen: dict[str, str] = {}
-    for item in previous or []:
-        path = pathlib.Path(str(item.get("where") or "").split(":")[0])
-        if path in seen or not path.is_file():
-            continue
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        seen[path] = text if len(text) <= limit else text[:limit] + (
-            f"\n… {path} is longer than {limit} characters and was cut here.")
+    seen = current_files(previous, limit)
     if not seen:
         return ""
     blocks = [f"--- {path} (current) ---\n{text}" for path, text in seen.items()]
@@ -853,7 +879,8 @@ def model_review(diff_text: str, pr: dict,
             "\n\nA previous review of this pull request reported the findings below. "
             "This diff is the answer to them: for each one say whether the diff fixes it, and add "
             "\"resolved\": [{\"n\": <number>, \"status\": \"fixed\"|\"not_fixed\", "
-            "\"reason\": \"one line\"}]. Only put a finding in \"findings\" when this diff "
+            "\"reason\": \"one line\", \"quote\": \"for not_fixed, a line copied exactly "
+            "from the current file content below that still shows the problem\"}]. Only put a finding in \"findings\" when this diff "
             "introduces it; never repeat one that is fixed or unchanged. "
             "The CI line below describes this commit: a finding whose only evidence was a "
             "failing check is fixed when the checks pass now."
@@ -968,14 +995,18 @@ def review_with_model(report: Report, previous: list[dict] | None = None) -> Non
         _carry_unchecked(report, previous)
         return
     claimed = {item["n"]: item for item in resolved}
+    texts = current_files(previous)
     unfixed = 0
     for index, item in enumerate(previous or [], 1):
         answer = claimed.get(index) or {}
-        fixed = answer.get("status") == "fixed"
+        open_, why = carried_is_open(answer, item, texts)
+        fixed = not open_
+        if not answer:
+            why = "the reviewer did not say"
         report.carried.append({
             **item,
             "status": "fixed" if fixed else "still present",
-            "reason": answer.get("reason") or ("" if answer else "the reviewer did not say"),
+            "reason": why,
         })
         if not fixed:
             if _states_no_defect(item["problem"], item["fix"]):
