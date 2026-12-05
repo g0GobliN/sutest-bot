@@ -11,6 +11,11 @@ pushed commit.
   to read the changed lines, and posts one report: `BLOCK`, `NEEDS_REVISION` or `PASS`.
   A failing check, a credential, a conflict marker or a source change without a test
   blocks; real findings are listed by severity with a fix each.
+- **Answers the previous round.** A review that follows a push reads the commits
+  added since the review before it, so a fix is judged from the lines that changed
+  rather than searched for in the whole diff. It also reads the comments other
+  reviewers left, checks their claims against the code, and reports only those the
+  merged code still has, naming the author; the report says how many were considered.
 - **Says good to go in one paragraph.** When nothing blocks, the report is a single
   sentence-style paragraph instead of a table — the point of a passing review is that
   there is nothing to work through.
