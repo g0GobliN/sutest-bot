@@ -136,14 +136,15 @@ class NoDefect(unittest.TestCase):
 class OwnArtifacts(unittest.TestCase):
     def test_own_output_is_not_a_third_party_comment(self):
         for body in ("**BOT-REVIEW** · #1 x", "⏳ **sutra-review** is reviewing…",
-                     "verdict **PASS**\n<!-- sutra-review sha=abc -->",
+                     "**BOT-REVIEW — PASS**\n\nall good\n\n<!-- sutra-review sha=abc -->",
                      "**high** — the parser skips a check\n\n→ add the check"):
             self.assertTrue(prcheck._own_artifact(body), body)
 
     def test_human_and_other_bot_comments_are_third_party(self):
         for body in ("Please add a test.", "**Actionable comments posted: 2**",
                      "**high** on this one",
-                     "**high** — a human note\n\nno generated arrow"):
+                     "**high** — a human note\n\nno generated arrow",
+                     "Quoting the report:\n<!-- sutra-review sha=abc -->"):
             self.assertFalse(prcheck._own_artifact(body), body)
 
 

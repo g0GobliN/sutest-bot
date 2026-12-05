@@ -849,10 +849,12 @@ def cited_files(previous: list[dict] | None, limit: int = 4000) -> str:
             except OSError:
                 continue
             lines = text.splitlines()
-            target = int(line_hint) if line_hint else 0
-            if not target:
-                target = next((number for number, row in enumerate(lines, 1)
-                               if path.stem in row), 1)
+            if not line_hint:
+                # Without a line hint the only honest window is the whole file;
+                # guessing by stem spends the budget on the wrong part of it.
+                seen[path] = text[:limit] + "\n[file truncated]"
+                continue
+            target = int(line_hint)
             start = max(0, target - 1 - limit // 200)
             end = min(len(lines), target - 1 + limit // 200)
             seen[path] = (f"[lines {start + 1}-{end} of {len(lines)}; "
@@ -879,7 +881,7 @@ def _own_artifact(body: str) -> bool:
     """
     head = body.lstrip()
     return (
-        "<!-- sutra-review" in body
+        head.startswith("<!-- sutra-review")
         or head.startswith(("**BOT-REVIEW", "⏳ **sutra-review**"))
         or (any(head.startswith(f"{severity} — ") for severity in OWN_INLINE_HEADS)
             and "\n\n→ " in body)
@@ -1167,7 +1169,7 @@ def trim_diff(diff_text: str, previous: list[dict] | None,
         note = ("\n\n[diff truncated: " + ", ".join(dropped[:20])
                 + (" …" if len(dropped) > 20 else "")
                 + " omitted to fit the review budget]")
-    return (header + "".join(kept) + note)[:budget + 200]
+    return (header + "".join(kept) + note)[:budget]
 
 def review_with_model(report: Report, previous: list[dict] | None = None,
                       repo: str = "", number: str = "", sha: str = "",
@@ -1181,7 +1183,7 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
     is answered instead of ignored.
     """
     comments = other_review_comments(repo, number) if repo and number else []
-    increment = changes_since(repo, previous_commit, sha) if previous else ""
+    increment = changes_since(repo, previous_commit, sha) if previous_commit else ""
     if previous_commit and not increment:
         report.notes.append(f"changes since {previous_commit[:7]}: no diff returned")
     try:
