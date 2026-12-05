@@ -854,7 +854,10 @@ def cited_files(previous: list[dict] | None, limit: int = 4000) -> str:
                 # guessing by stem spends the budget on the wrong part of it.
                 seen[path] = text[:limit] + "\n[file truncated]"
                 continue
-            target = int(line_hint)
+            try:
+                target = int(line_hint)
+            except ValueError:
+                target = 1
             start = max(0, target - 1 - limit // 200)
             end = min(len(lines), target - 1 + limit // 200)
             seen[path] = (f"[lines {start + 1}-{end} of {len(lines)}; "
@@ -881,8 +884,7 @@ def _own_artifact(body: str) -> bool:
     """
     head = body.lstrip()
     return (
-        head.startswith("<!-- sutra-review")
-        or head.startswith(("**BOT-REVIEW", "⏳ **sutra-review**"))
+        head.startswith(("**BOT-REVIEW", "⏳ **sutra-review**", "<!-- sutra-review"))
         or (any(head.startswith(f"{severity} — ") for severity in OWN_INLINE_HEADS)
             and "\n\n→ " in body)
     )
@@ -961,8 +963,8 @@ def changes_since(repo: str, previous: str, sha: str) -> str:
         proc = subprocess.run(
             ["gh", "api", "-H", "Accept: application/vnd.github.v3.diff",
              f"repos/{repo}/compare/{previous}...{sha}"],
-            capture_output=True, text=True)
-    except OSError:
+            capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
         return ""
     if proc.returncode != 0:
         return ""
@@ -1183,13 +1185,11 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
     is answered instead of ignored.
     """
     comments = other_review_comments(repo, number) if repo and number else []
-    increment = changes_since(repo, previous_commit, sha) if previous_commit else ""
-    if previous_commit and not increment:
-        report.notes.append(f"changes since {previous_commit[:7]}: no diff returned")
+    increment = ""
     try:
         diff_text = gh("pr", "diff", str(report.pr.get("number")))
-        budget = max(MODEL_MAX_DIFF - len(increment), 0)
-        diff_text = trim_diff(diff_text, previous, budget)
+        increment = changes_since(repo, previous_commit, sha) if previous_commit else ""
+        diff_text = trim_diff(diff_text, previous, MODEL_MAX_DIFF)
     except SystemExit as error:
         print(f"model review unavailable: {error}", file=sys.stderr)
         _carry_unchecked(report, previous)
@@ -1206,6 +1206,8 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
             report.notes.append(
                 f"other reviewers: {len(comments)} comment(s) were not checked ({note})")
         return
+    if previous_commit and not increment:
+        report.notes.append(f"changes since {previous_commit[:7]}: no diff returned")
     if comments:
         report.notes.append(f"other reviewers: {len(comments)} comment(s) were checked")
     claimed = {item["n"]: item for item in resolved}

@@ -137,7 +137,8 @@ class OwnArtifacts(unittest.TestCase):
     def test_own_output_is_not_a_third_party_comment(self):
         for body in ("**BOT-REVIEW** · #1 x", "⏳ **sutra-review** is reviewing…",
                      "**BOT-REVIEW — PASS**\n\nall good\n\n<!-- sutra-review sha=abc -->",
-                     "**high** — the parser skips a check\n\n→ add the check"):
+                     "**high** — the parser skips a check\n\n→ add the check",
+                     "<!-- sutra-review sha=abc -->\nbody"):
             self.assertTrue(prcheck._own_artifact(body), body)
 
     def test_human_and_other_bot_comments_are_third_party(self):
