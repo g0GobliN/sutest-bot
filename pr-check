@@ -186,92 +186,6 @@ def _quote_gone(item: dict) -> bool:
     return bool(spans) and spans[0] not in current
 
 
-SYMBOL = re.compile(r"`([A-Za-z_][A-Za-z0-9_]{7,})(?:\(\))?`")
-
-
-def _symbol_gone(item: dict) -> bool:
-    """True when every symbol a finding names is absent from the file it cites.
-
-    A carried finding describes the code it saw. When the identifiers it names
-    (backticked and at least eight characters long) no longer appear anywhere in
-    the cited file, the finding describes a symbol this head does not have, and
-    carrying it forward would make a renamed or deleted symbol permanent. Names
-    from the suggested fix are ignored: a fix may legitimately name something
-    new.
-    """
-    where = str(item.get("where") or "")
-    path = pathlib.Path(where.split(":")[0])
-    if not where or not path.is_file():
-        return False
-    try:
-        current = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return False
-    problem = str(item.get("problem") or "")
-    names = set(SYMBOL.findall(problem))
-    # A finding often names its symbol without backticks ("save() still calls
-    # sweepRetention"). Only names that are unmistakably code count: a call, a
-    # snake_case name, or a camelCase name. Prose capitals are left alone.
-    for token in re.findall(r"\b([A-Za-z_][A-Za-z0-9_]{7,})\b", problem):
-        after = problem[problem.find(token) + len(token):][:1]
-        code_like = ("_" in token or after == "("
-                     or any(ch.isupper() for ch in token[1:]))
-        if code_like:
-            names.add(token)
-    return bool(names) and not any(name in current for name in names)
-
-
-ENCLOSING = re.compile(r"^\s*(?:const|let|var|function|async function|export function)\s+"
-                         r"([A-Za-z_$][A-Za-z0-9_$]*)")
-
-
-def _enclosing_function_refutes(item: dict) -> bool:
-    """True when the cited line's own function never touches what the finding names.
-
-    A finding says "this function does X with Y". The line it cites tells us which
-    function that is; its body tells us whether it touches Y at all. When a symbol
-    the finding names does not appear anywhere in that body, the claim describes
-    code this head does not have — the name may survive elsewhere in the file, so
-    a whole-file search is not enough.
-    """
-    where = str(item.get("where") or "")
-    if ":" not in where:
-        return False
-    name, _, line_text = where.partition(":")
-    path = pathlib.Path(name)
-    if not name or not path.is_file() or not line_text.strip().isdigit():
-        return False
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        cited = int(line_text.split(":")[0])
-    except (OSError, ValueError):
-        return False
-    cited = max(1, min(cited, len(lines)))
-    owner = None
-    for index in range(cited - 1, -1, -1):
-        match = ENCLOSING.match(lines[index])
-        if match:
-            owner = (index, match.group(1))
-            break
-    if owner is None:
-        return False
-    start, own_name = owner
-    indent = len(lines[start]) - len(lines[start].lstrip())
-    end = len(lines)
-    for index in range(start + 1, len(lines)):
-        line = lines[index]
-        if not line.strip():
-            continue
-        if len(line) - len(line.lstrip()) <= indent:
-            end = index
-            break
-    body = "\n".join(lines[start:end])
-    names = [token for token in re.findall(r"\b([A-Za-z_][A-Za-z0-9_]{7,})\b",
-                                          str(item.get("problem") or ""))
-             if token != own_name and ("_" in token or token[1:] != token[1:].lower())]
-    return bool(names) and not any(token in body for token in names)
-
-
 def _problem_key(problem: str) -> str:
     return re.sub(r"\W+", " ", problem).strip().lower()[:80]
 
@@ -871,6 +785,10 @@ def ci_sentence(report: "Report") -> str:
             + (f", {count['pending']} still running" if count["pending"] else ""))
 
 
+CITED_MAX_FILES = 8
+CITED_MAX_CHARS = 60_000
+
+
 def cited_files(previous: list[dict] | None, limit: int = 4000) -> str:
     """The current text of the files a previous round cited, so the model can check it.
 
@@ -878,10 +796,14 @@ def cited_files(previous: list[dict] | None, limit: int = 4000) -> str:
     repeat it, which is how a fixed finding stays open for rounds. A finding that
     names a line needs the code *there*: slicing the first ``limit`` characters
     of a 700-line file hides the very signature the finding is about, so a long
-    file is shown as a window around the cited line instead.
+    file is shown as a window around the cited line instead. The output is capped:
+    a previous round can cite many files, and every extra file spends the model's
+    attention on code the finding may not be about.
     """
     seen: dict[str, str] = {}
     for item in previous or []:
+        if len(seen) >= CITED_MAX_FILES:
+            break
         where = str(item.get("where") or "")
         name, _, line_text = where.partition(":")
         path = pathlib.Path(name)
@@ -912,9 +834,13 @@ def cited_files(previous: list[dict] | None, limit: int = 4000) -> str:
     # cited line is how such a finding survives a round that fixed it: add a
     # window around every backticked symbol in the file it names.
     for item in previous or []:
+        if len(seen) >= CITED_MAX_FILES:
+            break
         words = re.findall(r"`([A-Za-z_][\w.]*)(?::(\d+))?`", " ".join(
             str(item.get(key) or "") for key in ("problem", "fix")))
         for word, line_hint in words:
+            if len(seen) >= CITED_MAX_FILES:
+                break
             path = pathlib.Path(word) if word.endswith(".py") else None
             if path is None or path in seen or not path.is_file():
                 continue
@@ -926,8 +852,7 @@ def cited_files(previous: list[dict] | None, limit: int = 4000) -> str:
             target = int(line_hint) if line_hint else 0
             if not target:
                 target = next((number for number, row in enumerate(lines, 1)
-                               if path.stem.replace("_", "") in row.lower()
-                               or word in row), 1)
+                               if path.stem in row), 1)
             start = max(0, target - 1 - limit // 200)
             end = min(len(lines), target - 1 + limit // 200)
             seen[path] = (f"[lines {start + 1}-{end} of {len(lines)}; "
@@ -935,9 +860,12 @@ def cited_files(previous: list[dict] | None, limit: int = 4000) -> str:
     if not seen:
         return ""
     blocks = [f"--- {path} (current) ---\n{text}" for path, text in seen.items()]
-    return ("\n\nCurrent content of the files the previous findings cite. Check a finding "
-            "against this text before repeating it; a quoted sentence that is not there is "
-            "gone, and the finding is fixed.\n\n" + "\n\n".join(blocks))
+    out = ("\n\nCurrent content of the files the previous findings cite. Check a finding "
+           "against this text before repeating it; a quoted sentence that is not there is "
+           "gone, and the finding is fixed.\n\n" + "\n\n".join(blocks))
+    if len(out) > CITED_MAX_CHARS:
+        out = out[:CITED_MAX_CHARS] + "\n[files truncated]"
+    return out
 
 
 def _own_artifact(body: str) -> bool:
@@ -952,8 +880,9 @@ def _own_artifact(body: str) -> bool:
     head = body.lstrip()
     return (
         "<!-- sutra-review" in body
-        or head.startswith(("**BOT-REVIEW**", "⏳ **sutra-review**"))
-        or any(head.startswith(f"{severity} — ") for severity in OWN_INLINE_HEADS)
+        or head.startswith(("**BOT-REVIEW", "⏳ **sutra-review**"))
+        or (any(head.startswith(f"{severity} — ") for severity in OWN_INLINE_HEADS)
+            and "\n\n→ " in body)
     )
 
 
@@ -1253,9 +1182,11 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
     """
     comments = other_review_comments(repo, number) if repo and number else []
     increment = changes_since(repo, previous_commit, sha) if previous else ""
+    if previous_commit and not increment:
+        report.notes.append(f"changes since {previous_commit[:7]}: no diff returned")
     try:
         diff_text = gh("pr", "diff", str(report.pr.get("number")))
-        budget = max(MODEL_MAX_DIFF - len(increment), 60_000)
+        budget = max(MODEL_MAX_DIFF - len(increment), 0)
         diff_text = trim_diff(diff_text, previous, budget)
     except SystemExit as error:
         print(f"model review unavailable: {error}", file=sys.stderr)
@@ -1290,12 +1221,6 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
                 print(f"dropped a carried finding whose fix asks for nothing: "
                       f"{item['where']}", file=sys.stderr)
                 continue
-            if _symbol_gone(item) or _enclosing_function_refutes(item):
-                print(f"dropped a carried finding whose symbol is absent from "
-                      f"{item['where']}: {item['problem'][:60]}", file=sys.stderr)
-                report.carried[-1]["status"] = "fixed"
-                report.carried[-1]["reason"] = "the symbol it names is not in the cited file"
-                continue
             report.add(item["severity"], item["where"], item["problem"], item["fix"])
             unfixed += 1
     seen = {f.where + "|" + f.problem for f in report.findings}
@@ -1308,10 +1233,6 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
         if _states_no_defect(item["problem"], item["fix"]):
             print(f"dropped a finding whose fix asks for nothing: {item['where']}",
                   file=sys.stderr)
-            continue
-        if _symbol_gone(item) or _enclosing_function_refutes(item):
-            print(f"dropped a finding whose symbol is absent from {item['where']}: "
-                  f"{item['problem'][:60]}", file=sys.stderr)
             continue
         seen.add(key)
         report.add(item["severity"], item["where"], item["problem"], item["fix"])
@@ -1996,9 +1917,7 @@ def review(args) -> int:
     previous_commit, previous_body = (
         latest_report_before(repo, number, sha) if repo and sha else ("", ""))
     prior = [] if args.no_carry else (previous_findings(previous_body) if previous_body else [])
-    settled = [item for item in prior
-               if _quote_gone(item) or _symbol_gone(item)
-               or _enclosing_function_refutes(item)]
+    settled = [item for item in prior if _quote_gone(item)]
     prior = [item for item in prior if item not in settled]
     report.carried_commit = previous_commit[:7]
     if args.status:

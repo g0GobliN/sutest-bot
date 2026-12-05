@@ -3,6 +3,8 @@
 import importlib.machinery
 import importlib.util
 import sys
+import contextlib
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -140,8 +142,21 @@ class OwnArtifacts(unittest.TestCase):
 
     def test_human_and_other_bot_comments_are_third_party(self):
         for body in ("Please add a test.", "**Actionable comments posted: 2**",
-                     "**high** on this one"):
+                     "**high** on this one",
+                     "**high** — a human note\n\nno generated arrow"):
             self.assertFalse(prcheck._own_artifact(body), body)
+
+
+class CitedFiles(unittest.TestCase):
+    def test_output_is_capped(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            for index in range(12):
+                Path(f"file{index}.py").write_text("x = 1\n" * 3000, encoding="utf-8")
+            previous = [{"where": f"file{index}.py:1", "problem": "p", "fix": "f"}
+                        for index in range(12)]
+            text = prcheck.cited_files(previous)
+            self.assertLessEqual(len(text), prcheck.CITED_MAX_CHARS + 200)
+            self.assertLessEqual(text.count("--- "), prcheck.CITED_MAX_FILES)
 
 
 class OtherComments(unittest.TestCase):
