@@ -17,7 +17,8 @@ pushed commit.
   reviewers left, checks their claims against the code, and reports only those the
   merged code still has, naming the author; the report says how many were considered.
 - **Opens one thread per finding, once.** A finding the previous round already filed
-  keeps the thread it opened and appears in the table without a second comment; only
+  keeps the thread it opened and appears in the table without a second comment — a
+  finding that never got a thread still gets one. Only
   a finding this round files for the first time is attached to a line, on a line the
   diff adds, at most six per round. A body the bot already posted is never posted
   again, so a long-lived pull request does not collect the same sentence on every push.

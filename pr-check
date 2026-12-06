@@ -55,7 +55,11 @@ class Finding:
     where: str
     problem: str
     fix: str
-    carried: bool = False  # filed by an earlier round, already has a thread
+    # An earlier round already opened this finding's thread, so this round reports
+    # it in the table and opens no second comment. A carried finding that never got
+    # a thread (its line was not added, or the post was rejected) keeps this false
+    # and is allowed to open one.
+    threaded: bool = False
 
 
 @dataclass
@@ -69,8 +73,8 @@ class Report:
     carried_commit: str = ""
 
     def add(self, severity: str, where: str, problem: str, fix: str,
-            carried: bool = False) -> None:
-        self.findings.append(Finding(severity, where, problem, fix, carried))
+            threaded: bool = False) -> None:
+        self.findings.append(Finding(severity, where, problem, fix, threaded))
 
     @property
     def blockers(self) -> list[Finding]:
@@ -1250,8 +1254,10 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
                 print(f"dropped a carried finding whose fix asks for nothing: "
                       f"{item['where']}", file=sys.stderr)
                 continue
-            report.add(item["severity"], item["where"], item["problem"], item["fix"],
-                       carried=True)
+            # Whether it already has a thread is decided by the posting step from
+            # what is actually on the pull request, not assumed here: the previous
+            # round may never have posted this one.
+            report.add(item["severity"], item["where"], item["problem"], item["fix"])
             unfixed += 1
     seen = {f.where + "|" + f.problem for f in report.findings}
     carried = {_problem_key(item["problem"]) for item in report.carried}
@@ -1868,35 +1874,84 @@ def _body_key(body: str) -> str:
     return " ".join(body.split()).lower()
 
 
-def own_inline_bodies(repo: str, number: str) -> set[str]:
-    """Bodies this account already posted as inline comments on the pull request.
+def _comment_key(path: str, line: object, body: str) -> str:
+    """What makes two inline comments the same thread, not just the same sentence.
 
-    A push re-runs the review, and the model can restate a finding it filed on an
-    earlier round. Posting that sentence again opens a second thread for it, which
-    is what buried one pull request under more than a hundred comments.
+    A restated finding is not always word for word: the model rewords a sentence it
+    filed before. The file, the line and the first part of the problem identify the
+    thread, so a reworded repeat is still recognised as the one already posted.
+    """
+    head = _body_key(body)[:160]
+    return f"{path}:{line}:{head}"
+
+
+_POSTED_CACHE: dict[tuple[str, str], list[dict]] = {}
+
+
+def own_inline_comments(repo: str, number: str) -> list[dict]:
+    """The inline comments this account already posted on the pull request.
+
+    The result is cached for the run: a review fetches it once, and the same
+    paginated call used to be made for every round on a thread with a hundred
+    comments. The author is compared in Python rather than inside jq, so a login
+    with a quote in it cannot break the filter, and an unknown login means nothing
+    is known to be posted rather than everything.
     """
     if not repo or not number:
-        return set()
+        return []
+    key = (repo, number)
+    if key in _POSTED_CACHE:
+        return _POSTED_CACHE[key]
     login = REVIEW_LOGIN or viewer_login()
+    if not login:
+        return []
+    # The login is compared here, not inside the jq program: gh api has no --arg,
+    # and interpolating it into jq breaks on a quote and matches nothing on an
+    # empty string, which would silently disable the check this cache feeds.
     raw = gh("api", f"repos/{repo}/pulls/{number}/comments", "--paginate",
-             "--jq", f'.[] | select(.user.login == "{login}") | .body', check=False)
-    return {_body_key(line) for line in raw.splitlines() if line.strip()}
+             "--jq", '.[] | [.user.login, .path, (.line // .original_line // 0),'
+                     ' .body] | @json', check=False)
+    found: list[dict] = []
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        try:
+            author, path, number_at, body = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if str(author) != login:
+            continue
+        found.append({"path": str(path), "line": number_at, "body": str(body)})
+    _POSTED_CACHE[key] = found
+    return found
+
+
+def own_inline_bodies(repo: str, number: str) -> set[str]:
+    """Bodies this account already posted as inline comments on the pull request."""
+    return {_body_key(item["body"]) for item in own_inline_comments(repo, number)}
 
 
 def inline_comments(report: Report, repo: str = "", number: str = "") -> list[dict]:
     """New findings, each on a line this pull request actually adds.
 
-    A carried finding already has the thread the earlier round opened, so it is
-    reported in the table and not posted again. A line outside the added set makes
-    GitHub reject the whole review, so such a finding stays in the table instead of
-    failing the post. A body this account posted before is never posted twice.
+    A finding the earlier round already opened a thread for is reported in the
+    table and not posted again: a push must not add a second comment for the same
+    problem, which is what buried one pull request under more than a hundred
+    comments. A finding that never got a thread still can get one here. A line
+    outside the added set makes GitHub reject the whole review, so such a finding
+    stays in the table instead of failing the post. A body this account already
+    posted is never posted twice.
     """
     changed = changed_lines(report)
-    posted = own_inline_bodies(repo, number)
+    posted_bodies = own_inline_bodies(repo, number)
+    posted_keys = {_comment_key(item["path"], item["line"], item["body"])
+                   for item in own_inline_comments(repo, number)}
     comments: list[dict] = []
     seen: set[str] = set()
     for finding in report.findings:
-        if finding.carried or len(comments) >= MAX_INLINE:
+        if len(comments) >= MAX_INLINE:
+            continue
+        if finding.threaded:
             continue
         match = re.match(r"^(?P<path>[^\s:]+):(?P<line>\d+)$", finding.where.strip())
         if not match:
@@ -1907,7 +1962,9 @@ def inline_comments(report: Report, repo: str = "", number: str = "") -> list[di
         body = (f"**{finding.severity}** — {finding.problem}\n\n"
                 f"→ {finding.fix}")[:1500]
         key = _body_key(body)
-        if key in posted or key in seen:
+        if key in posted_bodies or key in seen:
+            continue
+        if _comment_key(path, line, body) in posted_keys:
             continue
         seen.add(key)
         comments.append({"path": path, "line": line, "side": "RIGHT", "body": body})
@@ -1932,7 +1989,15 @@ def post_review(report: Report, repo: str, number: str, sha: str) -> str:
     else:
         event = "REQUEST_CHANGES"
     body = render(report) + "\n\n" + REVIEW_STAMP.format(sha=sha)
+    # The cache is per run: this review just posted threads, and the next one must
+    # see them rather than a stale copy from before.
+    _POSTED_CACHE.clear()
     comments = inline_comments(report, repo, number)
+    threaded = {(item["path"], item["line"]) for item in comments}
+    for finding in report.findings:
+        match = re.match(r"^(?P<path>[^\s:]+):(?P<line>\d+)$", finding.where.strip())
+        if match and (match.group("path"), int(match.group("line"))) in threaded:
+            finding.threaded = True
     payload: dict = {"commit_id": sha, "body": body, "event": event}
     if comments:
         payload["comments"] = comments

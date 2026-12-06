@@ -218,12 +218,26 @@ class InlineComments(unittest.TestCase):
         for patch in self.patches:
             patch.stop()
 
-    def finding(self, where, problem="a defect", carried=False):
-        return prcheck.Finding("high", where, problem, "fix it", carried)
+    def finding(self, where, problem="a defect", threaded=False):
+        return prcheck.Finding("high", where, problem, "fix it", threaded)
 
-    def test_a_carried_finding_is_not_a_new_thread(self):
-        r = report(number=9, findings=[self.finding("a.py:10", carried=True)])
+    def test_a_finding_with_a_thread_is_not_a_new_thread(self):
+        r = report(number=9, findings=[self.finding("a.py:10", threaded=True)])
         self.assertEqual(prcheck.inline_comments(r, "o/r", "9"), [])
+
+    def test_a_reworded_repeat_at_the_same_place_is_not_posted_again(self):
+        earlier = "**high** — a defect\n\n→ fix it"
+        with mock.patch.object(
+                prcheck, "own_inline_comments",
+                lambda repo, number: [{"path": "a.py", "line": 10,
+                                       "body": earlier}]):
+            r = report(number=9, findings=[self.finding("a.py:10")])
+            self.assertEqual(prcheck.inline_comments(r, "o/r", "9"), [])
+
+    def test_an_unknown_login_means_nothing_is_known_to_be_posted(self):
+        with mock.patch.object(prcheck, "REVIEW_LOGIN", ""), \
+                mock.patch.object(prcheck, "viewer_login", lambda: ""):
+            self.assertEqual(prcheck.own_inline_comments("o/r", "9"), [])
 
     def test_only_an_added_line_gets_a_comment(self):
         r = report(number=9, findings=[self.finding("a.py:99")])
