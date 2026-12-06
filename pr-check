@@ -1877,12 +1877,13 @@ def _body_key(body: str) -> str:
 def _comment_key(path: str, line: object, body: str) -> str:
     """What makes two inline comments the same thread, not just the same sentence.
 
-    A restated finding is not always word for word: the model rewords a sentence it
-    filed before. The file, the line and the first part of the problem identify the
-    thread, so a reworded repeat is still recognised as the one already posted.
+    The whole normalised body is part of the identity. Cutting it short made two
+    different findings that open with the same sentence look like one thread, so
+    the second one was never posted. A reworded repeat is not matched here: the
+    carried-finding path knows that the finding persisted and keeps it in the
+    table instead of opening a second thread for it.
     """
-    head = _body_key(body)[:160]
-    return f"{path}:{line}:{head}"
+    return f"{path}:{line}:{_body_key(body)}"
 
 
 _POSTED_CACHE: dict[tuple[str, str], list[dict]] = {}
@@ -1891,11 +1892,11 @@ _POSTED_CACHE: dict[tuple[str, str], list[dict]] = {}
 def own_inline_comments(repo: str, number: str) -> list[dict]:
     """The inline comments this account already posted on the pull request.
 
-    The result is cached for the run: a review fetches it once, and the same
-    paginated call used to be made for every round on a thread with a hundred
-    comments. The author is compared in Python rather than inside jq, so a login
-    with a quote in it cannot break the filter, and an unknown login means nothing
-    is known to be posted rather than everything.
+    The result is cached for the run: a review fetches it once, and the paginated
+    call used to be repeated for every round on a thread with a hundred comments.
+    With no known login every comment counts, whatever its author: the check then
+    errs towards not repeating a sentence that is already on the pull request,
+    instead of switching itself off exactly when it cannot tell whose it is.
     """
     if not repo or not number:
         return []
@@ -1903,8 +1904,6 @@ def own_inline_comments(repo: str, number: str) -> list[dict]:
     if key in _POSTED_CACHE:
         return _POSTED_CACHE[key]
     login = REVIEW_LOGIN or viewer_login()
-    if not login:
-        return []
     # The login is compared here, not inside the jq program: gh api has no --arg,
     # and interpolating it into jq breaks on a quote and matches nothing on an
     # empty string, which would silently disable the check this cache feeds.
@@ -1919,19 +1918,16 @@ def own_inline_comments(repo: str, number: str) -> list[dict]:
             author, path, number_at, body = json.loads(line)
         except (ValueError, TypeError):
             continue
-        if str(author) != login:
+        if login and str(author) != login:
             continue
         found.append({"path": str(path), "line": number_at, "body": str(body)})
     _POSTED_CACHE[key] = found
     return found
 
 
-def own_inline_bodies(repo: str, number: str) -> set[str]:
-    """Bodies this account already posted as inline comments on the pull request."""
-    return {_body_key(item["body"]) for item in own_inline_comments(repo, number)}
-
-
-def inline_comments(report: Report, repo: str = "", number: str = "") -> list[dict]:
+def inline_comments(
+    report: Report, repo: str = "", number: str = ""
+) -> list[tuple[Finding, dict]]:
     """New findings, each on a line this pull request actually adds.
 
     A finding the earlier round already opened a thread for is reported in the
@@ -1940,13 +1936,15 @@ def inline_comments(report: Report, repo: str = "", number: str = "") -> list[di
     comments. A finding that never got a thread still can get one here. A line
     outside the added set makes GitHub reject the whole review, so such a finding
     stays in the table instead of failing the post. A body this account already
-    posted is never posted twice.
+    posted is never posted twice. Each comment is returned with the finding it
+    answers, so the caller marks exactly the findings that opened a thread.
     """
     changed = changed_lines(report)
-    posted_bodies = own_inline_bodies(repo, number)
+    posted = own_inline_comments(repo, number)
+    posted_bodies = {_body_key(item["body"]) for item in posted}
     posted_keys = {_comment_key(item["path"], item["line"], item["body"])
-                   for item in own_inline_comments(repo, number)}
-    comments: list[dict] = []
+                   for item in posted}
+    comments: list[tuple[Finding, dict]] = []
     seen: set[str] = set()
     for finding in report.findings:
         if len(comments) >= MAX_INLINE:
@@ -1967,7 +1965,10 @@ def inline_comments(report: Report, repo: str = "", number: str = "") -> list[di
         if _comment_key(path, line, body) in posted_keys:
             continue
         seen.add(key)
-        comments.append({"path": path, "line": line, "side": "RIGHT", "body": body})
+        # The finding travels with its thread: two findings on one line open two
+        # comments, and only the ones that really went out may be marked.
+        comments.append((finding, {"path": path, "line": line, "side": "RIGHT",
+                                   "body": body}))
     return comments
 
 
@@ -1989,15 +1990,13 @@ def post_review(report: Report, repo: str, number: str, sha: str) -> str:
     else:
         event = "REQUEST_CHANGES"
     body = render(report) + "\n\n" + REVIEW_STAMP.format(sha=sha)
-    # The cache is per run: this review just posted threads, and the next one must
-    # see them rather than a stale copy from before.
+    pairs = inline_comments(report, repo, number)
+    comments = [comment for _, comment in pairs]
+    for finding, _comment in pairs:
+        finding.threaded = True
+    # The snapshot was read before this review posted, so forget it: a later round
+    # in the same process must see the threads this one just opened.
     _POSTED_CACHE.clear()
-    comments = inline_comments(report, repo, number)
-    threaded = {(item["path"], item["line"]) for item in comments}
-    for finding in report.findings:
-        match = re.match(r"^(?P<path>[^\s:]+):(?P<line>\d+)$", finding.where.strip())
-        if match and (match.group("path"), int(match.group("line"))) in threaded:
-            finding.threaded = True
     payload: dict = {"commit_id": sha, "body": body, "event": event}
     if comments:
         payload["comments"] = comments

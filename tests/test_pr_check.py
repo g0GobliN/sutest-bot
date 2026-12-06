@@ -1,6 +1,7 @@
 """Tests for the parts of pr-check that decide what a reader sees."""
 
 import importlib.machinery
+import json
 import importlib.util
 import sys
 import contextlib
@@ -209,7 +210,8 @@ class InlineComments(unittest.TestCase):
         self.added = {"a.py": {10, 11}}
         self.patches = [
             mock.patch.object(prcheck, "changed_lines", lambda r: self.added),
-            mock.patch.object(prcheck, "own_inline_bodies", lambda repo, number: set()),
+            mock.patch.object(
+                prcheck, "own_inline_comments", lambda repo, number: []),
         ]
         for patch in self.patches:
             patch.start()
@@ -218,6 +220,11 @@ class InlineComments(unittest.TestCase):
         for patch in self.patches:
             patch.stop()
 
+    def real_own_comments(self):
+        """Drop the stub: the test exercises the fetch itself."""
+        self.patches[1].stop()
+        prcheck._POSTED_CACHE.clear()
+
     def finding(self, where, problem="a defect", threaded=False):
         return prcheck.Finding("high", where, problem, "fix it", threaded)
 
@@ -225,7 +232,7 @@ class InlineComments(unittest.TestCase):
         r = report(number=9, findings=[self.finding("a.py:10", threaded=True)])
         self.assertEqual(prcheck.inline_comments(r, "o/r", "9"), [])
 
-    def test_a_reworded_repeat_at_the_same_place_is_not_posted_again(self):
+    def test_a_body_already_on_the_pull_request_is_not_posted_again(self):
         earlier = "**high** — a defect\n\n→ fix it"
         with mock.patch.object(
                 prcheck, "own_inline_comments",
@@ -234,10 +241,32 @@ class InlineComments(unittest.TestCase):
             r = report(number=9, findings=[self.finding("a.py:10")])
             self.assertEqual(prcheck.inline_comments(r, "o/r", "9"), [])
 
-    def test_an_unknown_login_means_nothing_is_known_to_be_posted(self):
+    def test_two_findings_on_one_line_are_two_threads(self):
+        findings = [self.finding("a.py:10", "first defect"),
+                    self.finding("a.py:10", "second defect")]
+        r = report(number=9, findings=findings)
+        pairs = prcheck.inline_comments(r, "o/r", "9")
+        self.assertEqual([finding.problem for finding, _ in pairs],
+                         ["first defect", "second defect"])
+
+    def test_two_findings_sharing_an_opening_sentence_are_two_threads(self):
+        opening = "the loop reads the journal without a size bound and "
+        findings = [self.finding("a.py:10", opening + "hides the first error"),
+                    self.finding("a.py:10", opening + "skips the empty file")]
+        r = report(number=9, findings=findings)
+        self.assertEqual(len(prcheck.inline_comments(r, "o/r", "9")), 2)
+
+    def test_an_unknown_login_still_compares_against_every_comment(self):
+        rows = "\n".join(
+            json.dumps(list(row)) for row in (
+                ("someone", "a.py", 10, "**high** — a defect"),
+                ("other", "a.py", 10, "**high** — another")))
         with mock.patch.object(prcheck, "REVIEW_LOGIN", ""), \
-                mock.patch.object(prcheck, "viewer_login", lambda: ""):
-            self.assertEqual(prcheck.own_inline_comments("o/r", "9"), [])
+                mock.patch.object(prcheck, "viewer_login", lambda: ""), \
+                mock.patch.object(prcheck, "gh", lambda *args, **kwargs: rows):
+            self.real_own_comments()
+            self.assertEqual(len(prcheck.own_inline_comments("o/r", "9")), 2)
+            prcheck._POSTED_CACHE.clear()
 
     def test_only_an_added_line_gets_a_comment(self):
         r = report(number=9, findings=[self.finding("a.py:99")])
@@ -246,14 +275,30 @@ class InlineComments(unittest.TestCase):
     def test_one_round_opens_at_most_six_threads(self):
         findings = [self.finding("a.py:10", f"defect {index}") for index in range(9)]
         r = report(number=9, findings=findings)
-        self.assertEqual(len(prcheck.inline_comments(r, "o/r", "9")), prcheck.MAX_INLINE)
+        self.assertEqual(len(prcheck.inline_comments(r, "o/r", "9")),
+                         prcheck.MAX_INLINE)
 
     def test_a_body_already_posted_is_not_posted_again(self):
         body = "**high** — a defect\n\n→ fix it"
-        with mock.patch.object(prcheck, "own_inline_bodies",
-                               lambda repo, number: {prcheck._body_key(body)}):
+        with mock.patch.object(
+                prcheck, "own_inline_comments",
+                lambda repo, number: [{"path": "b.py", "line": 3, "body": body}]):
             r = report(number=9, findings=[self.finding("a.py:10")])
             self.assertEqual(prcheck.inline_comments(r, "o/r", "9"), [])
+
+    def test_a_snapshot_taken_before_posting_is_not_reused(self):
+        self.real_own_comments()
+        with mock.patch.object(prcheck, "REVIEW_LOGIN", "me"), \
+                mock.patch.object(prcheck, "viewer_login", lambda: "me"), \
+                mock.patch.object(prcheck, "gh", lambda *args, **kwargs: ""):
+            self.assertEqual(prcheck.own_inline_comments("o/r", "1"), [])
+            with mock.patch.object(
+                    prcheck, "gh",
+                    lambda *args, **kwargs: json.dumps(
+                        ["me", "a.py", 10, "**high** — a defect"])):
+                prcheck._POSTED_CACHE.clear()
+                self.assertEqual(len(prcheck.own_inline_comments("o/r", "1")), 1)
+        prcheck._POSTED_CACHE.clear()
 
 
 class Reuse(unittest.TestCase):
