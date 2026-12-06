@@ -578,6 +578,19 @@ class OutsideTheChange(unittest.TestCase):
         self.assertIn("`pr-check:900`", note)
 
 
+class CappedFindings(unittest.TestCase):
+    def test_a_flood_is_capped_worst_first(self):
+        findings = [prcheck.Finding("LOW", f"a.py:{n}", "p", "f") for n in range(20)]
+        findings.append(prcheck.Finding("HIGH", "a.py:1", "p", "f"))
+        capped = prcheck._capped(findings)
+        self.assertEqual(len(capped), prcheck.MODEL_MAX_FINDINGS)
+        self.assertEqual(capped[0].severity, "HIGH")
+
+    def test_a_short_round_is_untouched(self):
+        findings = [prcheck.Finding("LOW", "a.py:1", "p", "f")]
+        self.assertEqual(prcheck._capped(findings), findings)
+
+
 class Prompt(unittest.TestCase):
     def _prompt(self, **overrides):
         parts = dict(pr={"number": 9, "title": "fix: x", "body": "body"},

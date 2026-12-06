@@ -1828,9 +1828,32 @@ def _thread_note(report: Report) -> str:
             "in the table.")
 
 
+SEVERITY_ORDER = {"BLOCK": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+
+
+def _capped(findings: list[Finding]) -> list[Finding]:
+    """The findings worth one round's attention, worst first.
+
+    The prompt asks for at most eight and the model sometimes returns eighteen.
+    A table that long is not a review, it is a wall: the two or three that matter
+    are buried between restatements of the same point. The cap keeps the worst
+    and says below how many were left out, so nothing is lost silently.
+    """
+    if len(findings) <= MODEL_MAX_FINDINGS:
+        return findings
+    ranked = sorted(findings,
+                    key=lambda f: (SEVERITY_ORDER.get(f.severity, 3), f.where))
+    return ranked[:MODEL_MAX_FINDINGS]
+
+
 def render(report: Report) -> str:
     pr = report.pr
-    report.findings = dedupe_findings(report.findings)
+    before = len(dedupe_findings(report.findings))
+    report.findings = _capped(dedupe_findings(report.findings))
+    if len(report.findings) < before:
+        report.notes.append(
+            f"{before - len(report.findings)} further finding(s) fell outside this "
+            f"round's {MODEL_MAX_FINDINGS}; the worst are listed above")
     if report.verdict() == "PASS":
         return render_pass(report)
     out = [f"**BOT-REVIEW** · #{pr.get('number')} {pr.get('title')}", ""]
