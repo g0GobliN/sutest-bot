@@ -542,8 +542,14 @@ def changed_lines(report: Report) -> dict[str, set[int]]:
 
 
 def head_text(repo: str, sha: str, path: str) -> str:
+    """The text of one file at one commit, or "" when it cannot be read.
+
+    An unknown ref answers with a JSON error whose ``.content`` is null, not with
+    empty output, so the literal null has to be refused: decoding it produced
+    mojibake that read as a file and let a settle check compare nonsense.
+    """
     raw = gh("api", f"repos/{repo}/contents/{path}?ref={sha}", "--jq", ".content", check=False)
-    if not raw.strip():
+    if not raw.strip() or raw.strip() == "null":
         return ""
     try:
         return base64.b64decode("".join(raw.split())).decode("utf-8", "replace")

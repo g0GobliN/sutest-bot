@@ -546,3 +546,19 @@ class NewFindingsAreSettledToo(unittest.TestCase):
             prcheck.review_with_model(report, [], "o/r", "12", "head", "prev",
                                       [], "", "")
         self.assertEqual(report.findings, [])
+
+
+class UnreadableRef(unittest.TestCase):
+    """A ref GitHub cannot resolve must not read as a file full of mojibake."""
+
+    def test_a_null_content_is_not_a_file(self):
+        with mock.patch.object(prcheck, "gh", return_value="null"):
+            self.assertEqual(prcheck.head_text("o/r", "deadbeef", "pr-check"), "")
+
+    def test_empty_output_is_not_a_file(self):
+        with mock.patch.object(prcheck, "gh", return_value="\n"):
+            self.assertEqual(prcheck.head_text("o/r", "deadbeef", "pr-check"), "")
+
+    def test_a_real_blob_is_decoded(self):
+        with mock.patch.object(prcheck, "gh", return_value="aGVsbG8="):
+            self.assertEqual(prcheck.head_text("o/r", "sha", "a.py"), "hello")
