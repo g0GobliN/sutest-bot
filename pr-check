@@ -318,11 +318,19 @@ def review_diff(report: Report) -> None:
     diff = gh("pr", "diff", str(report.pr.get("number")))
     added: list[tuple[str, int, str]] = []
     path = ""
+    line = 0
     for raw in diff.splitlines():
         if raw.startswith("+++ b/"):
             path = raw[6:]
+            line = 0
+        elif raw.startswith("@@"):
+            match = HUNK_RE.match(raw)
+            line = int(match.group(3)) if match else 0
         elif raw.startswith("+") and not raw.startswith("+++"):
-            added.append((path, 0, raw[1:]))
+            added.append((path, line, raw[1:]))
+            line += 1
+        elif line and not raw.startswith(("-", "\\")):
+            line += 1
 
     tests_touched = any("test" in p for p, _, _ in added)
     source_touched = [p for p, _, _ in added if not any(k in p for k in ("test", ".md", ".yml", ".yaml", "docs/"))]
@@ -343,9 +351,12 @@ def review_diff(report: Report) -> None:
         if ARTIFACT.search(path):
             report.add(HIGH, path, "build output or dependency directory added", "untrack it and ignore it")
             break
-    for path, _, line in added:
-        if ESCAPE.search(line) and not path.startswith(("docs/", "tests/")):
-            report.add(MEDIUM, path, f"escape hatch in added code: {line.strip()[:80]}",
+    for path, offset, text in added:
+        if path.startswith(("docs/", "tests/")) or text.lstrip().startswith(("#", "//", "*")):
+            continue
+        if ESCAPE.search(text):
+            report.add(MEDIUM, f"{path}:{offset}",
+                       f"escape hatch in added code: {text.strip()[:80]}",
                        "justify it in the PR body or remove it")
             break
     todos = [(p, ln) for p, _, ln in added if TODO.search(ln)]

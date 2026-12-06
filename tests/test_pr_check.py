@@ -417,6 +417,41 @@ class EscapeHatch(unittest.TestCase):
         self.assertTrue(prcheck.ESCAPE.search("push " + "--" + "force origin main"))
 
 
+class EscapeHatchLocation(unittest.TestCase):
+    """An escape-hatch finding names the line a reviewer can open, and prose is not code."""
+
+    DIFF = ("diff --git a/pr-check b/pr-check\n"
+            "--- a/pr-check\n"
+            "+++ b/pr-check\n"
+            "@@ -2324,0 +2325,3 @@\n"
+            "+# `--force` bare is an escape hatch; `--force-review` is not.\n"
+            "+PUSH = \"git push\"\n"
+            "+HARD = PUSH + \" \" + \"--\" + \"force origin main\"\n")
+
+    def review(self, diff=DIFF):
+        report = prcheck.Report({"number": "1", "title": "t", "body": "Closes #1"})
+        with mock.patch.object(prcheck, "gh", lambda *a, **k: diff), \
+                mock.patch.object(prcheck, "repo_and_sha", lambda n: ("", "")), \
+                mock.patch.object(prcheck, "changed_lines", lambda r: {}), \
+                mock.patch.object(prcheck, "head_text", lambda *a: ""), \
+                mock.patch.object(prcheck, "python_findings", lambda *a: []), \
+                mock.patch.object(prcheck, "more_python_findings", lambda *a: []), \
+                mock.patch.object(prcheck, "ruff_findings", lambda *a: []):
+            prcheck.review_diff(report)
+        return report
+
+    def test_a_comment_naming_a_flag_is_not_a_finding(self):
+        report = self.review()
+        self.assertFalse([f for f in report.findings if "escape hatch" in f.problem])
+
+    def test_a_code_line_carrying_the_flag_is_reported_where_it_is(self):
+        diff = self.DIFF.replace("+PUSH = ", '+run = ["git", "commit", "--no-verify"]\n+PUSH = ')
+        report = self.review(diff)
+        found = [f for f in report.findings if "escape hatch" in f.problem]
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].where, "pr-check:2326")
+
+
 class AnswerReopens(unittest.TestCase):
     def _report(self):
         return {"channel": "review", "id": "1", "url": "u", "created": "2026-01-01T00:00:00Z",
