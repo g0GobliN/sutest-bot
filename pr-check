@@ -46,7 +46,8 @@ MARKER = re.compile(r"^(<<<<<<<|=======|>>>>>>>)", re.M)
 FORBIDDEN = re.compile(r"(^|/)(\.env(\.|$)|[^/]+\.pem$|[^/]+\.key$|id_rsa|\.npmrc$|\.pypirc$)")
 ARTIFACT = re.compile(r"(^|/)(node_modules|dist|build|\.venv|__pycache__)/")
 TODO = re.compile(r"\b(TODO|FIXME|XXX)\b")
-ESCAPE = re.compile(r"(--no-verify|--force\b|git push -f|danger-full-access|--skip-git-repo-check)")
+# `--force` bare is an escape hatch; `--force-review`/`--force-with-lease` are not.
+ESCAPE = re.compile(r"(--no-verify|--force(?![\w-])|git push -f|danger-full-access|--skip-git-repo-check)")
 
 
 @dataclass
@@ -471,12 +472,17 @@ def existing_report(repo: str, number: str, sha: str) -> dict:
             rows = json.loads(gh("api", endpoint, check=False) or "[]")
         except (SystemExit, ValueError):
             continue
-        for row in rows if isinstance(rows, list) else []:
-            body = str(row.get("body") or "")
-            if stamp in body:
-                return {"channel": channel, "id": str(row.get("id") or ""),
-                        "url": str(row.get("html_url") or ""), "body": body,
-                        "created": str(row.get("submitted_at") or row.get("created_at") or "")}
+        found = [row for row in (rows if isinstance(rows, list) else [])
+                 if stamp in str(row.get("body") or "")]
+        # A head can collect more than one report when a reply reopens the pass, and
+        # the newest one is the round that answered. Taking the oldest would keep an
+        # answered report looking fresh and reopen the pass on every watcher run.
+        if found:
+            row = max(found, key=lambda r: str(r.get("submitted_at") or r.get("created_at") or ""))
+            return {"channel": channel, "id": str(row.get("id") or ""),
+                    "url": str(row.get("html_url") or ""),
+                    "body": str(row.get("body") or ""),
+                    "created": str(row.get("submitted_at") or row.get("created_at") or "")}
     return {"channel": "", "id": "", "url": "", "body": "", "created": ""}
 
 

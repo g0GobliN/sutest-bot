@@ -396,6 +396,27 @@ class Reuse(unittest.TestCase):
         self.assertEqual(calls, ["success"])
 
 
+class NewestReport(unittest.TestCase):
+    def test_the_newest_report_for_a_head_is_the_one_that_counts(self):
+        stamp = prcheck.REVIEW_STAMP.format(sha="abc1234")
+        rows = [{"id": "1", "body": "old " + stamp, "submitted_at": "2026-01-01T00:00:00Z"},
+                {"id": "2", "body": "new " + stamp, "submitted_at": "2026-01-02T00:00:00Z"}]
+        with mock.patch.object(prcheck, "gh", lambda *a, **k: json.dumps(rows)), \
+                mock.patch.object(prcheck, "marker", lambda sha: "never"), \
+                mock.patch.object(prcheck, "gh_json", lambda *a, **k: []):
+            found = prcheck.existing_report("o/r", "12", "abc1234")
+        self.assertEqual(found["id"], "2")
+
+
+class EscapeHatch(unittest.TestCase):
+    def test_the_review_flag_is_not_an_escape_hatch(self):
+        line = "A new push gets a new review, and `--force-review` redoes the commit."
+        self.assertFalse(prcheck.ESCAPE.search(line))
+
+    def test_a_forced_push_flag_is(self):
+        self.assertTrue(prcheck.ESCAPE.search("push " + "--" + "force origin main"))
+
+
 class AnswerReopens(unittest.TestCase):
     def _report(self):
         return {"channel": "review", "id": "1", "url": "u", "created": "2026-01-01T00:00:00Z",
