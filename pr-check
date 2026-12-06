@@ -475,8 +475,9 @@ def existing_report(repo: str, number: str, sha: str) -> dict:
             body = str(row.get("body") or "")
             if stamp in body:
                 return {"channel": channel, "id": str(row.get("id") or ""),
-                        "url": str(row.get("html_url") or ""), "body": body}
-    return {"channel": "", "id": "", "url": "", "body": ""}
+                        "url": str(row.get("html_url") or ""), "body": body,
+                        "created": str(row.get("submitted_at") or row.get("created_at") or "")}
+    return {"channel": "", "id": "", "url": "", "body": "", "created": ""}
 
 
 def stored_verdict(body: str) -> str:
@@ -492,6 +493,32 @@ def stored_verdict(body: str) -> str:
         if f"verdict **{name}**" in body:
             return name
     return "NEEDS_REVISION"
+
+
+def _answered_since(repo: str, number: str, created: str) -> bool:
+    """Whether a person answered the report after it was posted.
+
+    A reply is evidence the round could not weigh: somebody read the findings and
+    said something about them. Reusing the stored report would ignore that answer,
+    so a head that was reviewed before the reply gets one more pass. The pass that
+    follows is newer than the reply, which bounds the loop to one review per answer.
+    """
+    if not repo or not number or not created:
+        return False
+    out = gh("api", f"repos/{repo}/issues/{number}/comments?per_page=100", check=False)
+    try:
+        rows = json.loads(out or "[]")
+    except ValueError:
+        return False
+    for row in rows if isinstance(rows, list) else []:
+        body = str(row.get("body") or "")
+        if _own_artifact(body):
+            continue
+        if str(row.get("author_association") or "").upper() not in TRUSTED_ASSOCIATIONS:
+            continue
+        if str(row.get("created_at") or "") > created:
+            return True
+    return False
 
 
 def republish_report(repo: str, sha: str, body: str, with_status: bool) -> int:
@@ -2328,7 +2355,12 @@ def review(args) -> int:
     # Read after the lock: the run that held it may have posted while this one
     # waited, and a commit is reviewed once.
     posted = existing_report(repo, number, sha) if repo and sha else empty
-    if posted["channel"] and not args.force_review:
+    answered = bool(posted["channel"]) and _answered_since(
+        repo, number, posted.get("created", "") or "")
+    if answered:
+        print(f"A person answered the report on {sha[:7]}; this pass answers it.",
+              file=sys.stderr)
+    if posted["channel"] and not args.force_review and not answered:
         print(f"This commit ({sha[:7]}) already has a report: "
               f"{posted['url'] or posted['channel']}\n"
               f"Not reviewing it again; pass --force-review to redo it.",

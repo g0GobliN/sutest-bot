@@ -396,6 +396,40 @@ class Reuse(unittest.TestCase):
         self.assertEqual(calls, ["success"])
 
 
+class AnswerReopens(unittest.TestCase):
+    def _report(self):
+        return {"channel": "review", "id": "1", "url": "u", "created": "2026-01-01T00:00:00Z",
+                "body": "**BOT-REVIEW** — verdict **NEEDS_REVISION**"}
+
+    def test_a_person_answering_the_report_reopens_the_pass(self):
+        rows = [{"body": "here is why that is wrong", "author_association": "OWNER",
+                 "created_at": "2026-01-02T00:00:00Z"}]
+        with mock.patch.object(prcheck, "gh", lambda *a, **k: json.dumps(rows)):
+            self.assertTrue(prcheck._answered_since("o/r", "12", "2026-01-01T00:00:00Z"))
+
+    def test_our_own_report_is_not_an_answer(self):
+        rows = [{"body": "**BOT-REVIEW** — verdict **PASS**", "author_association": "OWNER",
+                 "created_at": "2026-01-02T00:00:00Z"}]
+        with mock.patch.object(prcheck, "gh", lambda *a, **k: json.dumps(rows)):
+            self.assertFalse(prcheck._answered_since("o/r", "12", "2026-01-01T00:00:00Z"))
+
+    def test_a_stranger_comment_is_not_an_answer(self):
+        rows = [{"body": "lgtm", "author_association": "NONE",
+                 "created_at": "2026-01-02T00:00:00Z"}]
+        with mock.patch.object(prcheck, "gh", lambda *a, **k: json.dumps(rows)):
+            self.assertFalse(prcheck._answered_since("o/r", "12", "2026-01-01T00:00:00Z"))
+
+    def test_an_old_comment_is_not_an_answer(self):
+        rows = [{"body": "earlier note", "author_association": "MEMBER",
+                 "created_at": "2025-12-31T00:00:00Z"}]
+        with mock.patch.object(prcheck, "gh", lambda *a, **k: json.dumps(rows)):
+            self.assertFalse(prcheck._answered_since("o/r", "12", "2026-01-01T00:00:00Z"))
+
+    def test_a_failed_read_reuses_the_report(self):
+        with mock.patch.object(prcheck, "gh", lambda *a, **k: "not json"):
+            self.assertFalse(prcheck._answered_since("o/r", "12", "2026-01-01T00:00:00Z"))
+
+
 class Prompt(unittest.TestCase):
     def _prompt(self, **overrides):
         parts = dict(pr={"number": 9, "title": "fix: x", "body": "body"},
