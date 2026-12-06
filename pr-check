@@ -357,7 +357,7 @@ def review_diff(report: Report) -> None:
             continue
         # The line that defines the pattern names every flag it looks for, so the
         # check would report itself on the one change that maintains it.
-        if text.lstrip().startswith("ESCAPE") and "re.compile" in text:
+        if text.lstrip().startswith("ESCAPE = re.compile("):
             continue
         if ESCAPE.search(text):
             where = f"{path}:{offset}" if offset else path
@@ -1187,27 +1187,31 @@ def _repeats_settled(item: dict, carried: list[dict]) -> bool:
     return False
 
 
-def _changed_paths(repo: str, earlier: str, sha: str) -> list[str]:
-    """Paths the commits between two refs touch.
+def _changed_paths(repo: str, earlier: str, sha: str) -> list[str] | None:
+    """Paths the commits between two refs touch, or None when they cannot be read.
 
     Used to ask whether a name still exists anywhere in the head: a definition
     that moved to another file is not deleted, and only a name that is gone from
-    the whole change can answer a finding.
+    the whole change can answer a finding. None is not an empty list: it says the
+    question could not be asked, and a caller must not read that as "moved
+    nowhere". The call is made once per run because the answer does not depend on
+    the finding.
     """
     if not repo or not earlier or not sha:
-        return []
+        return None
     out = gh("api", f"repos/{repo}/compare/{earlier}...{sha}", check=False)
     try:
         rows = json.loads(out or "{}")
     except ValueError:
-        return []
+        return None
     if not isinstance(rows, dict):
-        return []
+        return None
     return [str(row.get("filename") or "") for row in rows.get("files") or []
             if row.get("filename")]
 
 
-def _removed_since(item: dict, repo: str, earlier: str, sha: str) -> str:
+def _removed_since(item: dict, repo: str, earlier: str, sha: str,
+                   moved: list[str] | None = None) -> str:
     """The reason a finding describes a name the previous round deleted.
 
     The whole-pull-request diff shows the net change, so a function that one round
@@ -1230,9 +1234,11 @@ def _removed_since(item: dict, repo: str, earlier: str, sha: str) -> str:
             continue
         # A rename or a move to another file keeps the code, so the finding still
         # has something to answer for; only a name that exists nowhere in the head
-        # is gone. Scanning every changed file keeps the check local to one call.
-        elsewhere = " ".join(head_text(repo, sha, other)
-                             for other in _changed_paths(repo, earlier, sha))
+        # is gone. When the changed paths cannot be read the question is open, and
+        # an open question must not settle a finding.
+        if moved is None:
+            return ""
+        elsewhere = " ".join(head_text(repo, sha, other) for other in moved)
         if re.search(r"\b" + re.escape(name) + r"\b", elsewhere):
             continue
         # A rename keeps the body and only changes the name, so the finding still
@@ -1265,7 +1271,7 @@ def _named_removed(item: dict, diff_text: str, head: str) -> str:
     removed = defs
     added = [code for hunks in diff_hunks(diff_text).values()
              for hunk in hunks for code in hunk["added"]]
-    if not removed:
+    if not removed or not head:
         return ""
     gone = "\n".join(removed)
     stays = "\n".join(added + remainder) + "\n" + head
@@ -1322,7 +1328,7 @@ def _refuted(item: dict, comments: list[dict], diff_text: str) -> str:
             if code not in body:
                 continue
             for stem in stems:
-                if code.startswith(stem):
+                if code.strip().startswith(stem.strip()):
                     return ("the author quoted the line this pull request removes: "
                             + code[:80])
     return ""
@@ -2414,6 +2420,9 @@ def post_review(report: Report, repo: str, number: str, sha: str) -> str:
         event = "REQUEST_CHANGES"
     body = render(report) + "\n\n" + REVIEW_STAMP.format(sha=sha)
     pairs = inline_comments(report, repo, number)
+    # A post that was refused still changed what the pull request holds as soon as
+    # the fallback lands, so the snapshot is dropped after any attempt, not only
+    # after a clean one.
     comments = [comment for _, comment in pairs]
     payload: dict = {"commit_id": sha, "body": body, "event": event}
     if comments:
@@ -2438,6 +2447,9 @@ def post_review(report: Report, repo: str, number: str, sha: str) -> str:
             return f"posted {event} review (summary only — inline comments rejected: {message})"
     if not ok:
         fallback = create_comment(repo, number, body)
+        # The summary landed as a comment even though the review did not, so the
+        # snapshot of what the pull request holds is stale from here on.
+        _POSTED_CACHE.clear()
         return f"review rejected ({message}); posted as comment {fallback}"
     return f"posted {event} review with {len(comments)} inline comment(s)"
 
@@ -2496,6 +2508,10 @@ def review(args) -> int:
     # base: if the sentence the finding quotes is gone from the base copy of the file,
     # the finding describes text that this change removes.
     base_sha = str((report.pr.get("base") or {}).get("sha") or "")
+    # Asked once per run: whether a name still exists at the head is a property of
+    # the change, not of the finding, and None means the question could not be
+    # asked, which no settle rule may read as "it moved nowhere".
+    moved = _changed_paths(repo, previous_commit, sha) if previous_commit else None
     settled = []
     kept = []
     for item in prior:
@@ -2510,7 +2526,7 @@ def review(args) -> int:
             cited = str(item["where"]).rpartition(":")[0] or str(item["where"])
             reason = _named_removed(item, whole, head_text(repo, sha, cited))
         if not reason:
-            reason = _removed_since(item, repo, previous_commit, sha)
+            reason = _removed_since(item, repo, previous_commit, sha, moved)
         if reason:
             settled.append({**item, "reason": reason})
         else:

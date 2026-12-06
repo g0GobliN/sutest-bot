@@ -722,8 +722,10 @@ class RemovedByTheLastRound(unittest.TestCase):
         after = "def helper():\n    pass\n"
         item = {"where": "pr-check:1884",
                 "problem": "`own_inline_bodies` fetches every comment.", "fix": "cache it"}
-        with mock.patch.object(prcheck, "head_text", side_effect=[before, after]):
-            reason = prcheck._removed_since(item, "o/r", "previous", "head")
+        # The head had to be read for the changed paths: a definition that moved
+        # elsewhere keeps the finding open, so the check needs an answer.
+        with mock.patch.object(prcheck, "head_text", side_effect=[before, after, ""]):
+            reason = prcheck._removed_since(item, "o/r", "previous", "head", ["pr-check"])
         self.assertIn("own_inline_bodies", reason)
 
     def test_a_name_that_survives_is_not_settled(self):
