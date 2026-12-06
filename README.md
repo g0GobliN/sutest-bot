@@ -111,6 +111,12 @@ is never reviewed twice — a re-run posts nothing. A new push gets a new review
 finds its own previous review, so it can refresh that comment instead of stacking new
 ones.
 
+A carried finding is settled by evidence, not by asking again. When the author of the
+pull request — or another collaborator — quotes a line the pull request deletes, and a
+carried finding argues about that same line, the finding is answered as fixed and its
+reason names the removed line. A comment from anyone else settles nothing. Read this
+before answering a round: the same wrong finding can otherwise come back every push.
+
 ## Labels
 
 The five triage roles are the ones used by the reviewed repository, and the bot reads

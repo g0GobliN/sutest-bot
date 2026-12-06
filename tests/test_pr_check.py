@@ -374,3 +374,57 @@ class PassMentionsComments(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+DIFF_WITH_DELETION = """diff --git a/pr-check b/pr-check
+index 1111111..2222222 100644
+--- a/pr-check
++++ b/pr-check
+@@ -2030,7 +2030,7 @@ def review(args):
+     posted = existing_report(repo, number, sha)
+-    if posted["channel"] and not args.force_review and not args.status:
++    if posted["channel"] and not args.force_review:
+         code = republish_report(repo, sha, posted["body"], bool(args.status))
+         return verdict_exit(code)
+"""
+
+
+class RefutedByTheAuthor(unittest.TestCase):
+    def comment(self, body, trusted=True):
+        return {"author": "someone", "kind": "comment", "trusted": trusted, "body": body}
+
+    def finding(self):
+        return {"where": "pr-check:2035",
+                "problem": 'The guard `if posted["channel"] and not args.force_review:` '
+                           'now fires on plain reruns.',
+                "fix": "restore the condition"}
+
+    def test_a_trusted_comment_quoting_the_removed_line_settles_it(self):
+        body = ("On main the guard read `if posted[\"channel\"] and not args.force_review "
+                "and not args.status:` — a plain rerun already skipped then.")
+        reason = prcheck._refuted(self.finding(), [self.comment(body)], DIFF_WITH_DELETION)
+        self.assertIn("if posted", reason)
+        self.assertIn("removes", reason)
+
+    def test_an_untrusted_author_does_not_settle_a_finding(self):
+        body = "`if posted[\"channel\"] and not args.force_review and not args.status:`"
+        self.assertEqual(
+            prcheck._refuted(self.finding(), [self.comment(body, trusted=False)],
+                             DIFF_WITH_DELETION), "")
+
+    def test_a_comment_that_quotes_added_code_settles_nothing(self):
+        body = "`    if posted[\"channel\"] and not args.force_review:`"
+        self.assertEqual(
+            prcheck._refuted(self.finding(), [self.comment(body)], DIFF_WITH_DELETION), "")
+
+    def test_a_finding_about_another_line_is_not_settled(self):
+        item = {"where": "pr-check:1904",
+                "problem": "`_comment_key(path, line, body)` truncates the body.",
+                "fix": "keep the whole body"}
+        body = "`if posted[\"channel\"] and not args.force_review and not args.status:`"
+        self.assertEqual(prcheck._refuted(item, [self.comment(body)], DIFF_WITH_DELETION), "")
+
+    def test_the_whole_diff_reaches_the_settle_rule(self):
+        """The guard change lives in an earlier commit, so the increment cannot prove it."""
+        body = "`if posted[\"channel\"] and not args.force_review and not args.status:`"
+        self.assertEqual(prcheck._refuted(self.finding(), [self.comment(body)], ""), "")

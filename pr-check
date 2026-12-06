@@ -932,7 +932,85 @@ def _comment_row(item: dict, kind: str) -> dict | None:
         "state": str(item.get("state") or "").upper(),
         "when": str(item.get("submitted_at") or item.get("created_at") or ""),
         "body": body,
+        "trusted": str(item.get("author_association") or "").upper() in TRUSTED_ASSOCIATIONS,
     }
+
+
+TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
+HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def diff_hunks(diff_text: str) -> dict[str, list[dict]]:
+    """Per file, the line ranges a diff replaces and the code it removes.
+
+    A carried finding names the lines it judged. When the fix commit rewrites one of
+    them, the claim is about code that is no longer there, and answering it needs the
+    removed lines rather than the model's memory of them.
+    """
+    files: dict[str, list[dict]] = {}
+    path = ""
+    hunk: dict | None = None
+    for line in (diff_text or "").splitlines():
+        if line.startswith("diff --git "):
+            parts = line.split(" b/")
+            path = parts[1].strip() if len(parts) == 2 else ""
+            hunk = None
+            continue
+        match = HUNK_RE.match(line)
+        if match:
+            start = int(match.group(1))
+            count = int(match.group(2) or 1)
+            hunk = {"start": start, "end": start + max(count, 1) - 1,
+                    "removed": [], "added": []}
+            files.setdefault(path, []).append(hunk)
+            continue
+        if hunk is None:
+            continue
+        if line.startswith("-") and not line.startswith("---"):
+            hunk["removed"].append(re.sub(r"\s+", " ", line[1:]).strip())
+        elif line.startswith("+") and not line.startswith("+++"):
+            hunk["added"].append(re.sub(r"\s+", " ", line[1:]).strip())
+    return files
+
+
+def _code_spans(text: str) -> list[str]:
+    """Backticked code in a comment, long enough to be a whole statement."""
+    return [re.sub(r"\s+", " ", span).strip()
+            for span in re.findall(r"`([^`]{20,})`", text or "")]
+
+
+def _flat(text: object) -> str:
+    """Text on one line, so a wrapped quote still matches the code it quotes."""
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def _refuted(item: dict, comments: list[dict], diff_text: str) -> str:
+    """The reason a carried finding is settled by an answer that quotes this diff.
+
+    A reviewer can be wrong, and repeating a wrong claim every round makes it
+    permanent. The author of the change is the authority on what the diff does: when
+    a comment quotes a line the pull request deletes, and the finding argues about
+    that line up to the point the author quotes, the finding describes the code as it
+    was before the change and there is nothing left for the pull request to fix.
+    """
+    removed = [code for hunks in diff_hunks(diff_text).values()
+               for hunk in hunks for code in hunk["removed"]]
+    if not removed:
+        return ""
+    snippet = max(_code_spans(" ".join(str(item.get(k) or "")
+                                    for k in ("problem", "fix"))), key=len, default="")
+    stem = snippet.rstrip(":… ").strip()
+    if len(stem) < 20:
+        return ""
+    for row in comments:
+        if not row.get("trusted"):
+            continue
+        body = _flat(row.get("body"))
+        for code in removed:
+            if (code.startswith(stem) or snippet in code) and code in body:
+                return ("the author quoted the line this pull request removes: "
+                        + code[:80])
+    return ""
 
 
 def other_review_comments(repo: str, number: str) -> list[dict]:
@@ -1204,7 +1282,8 @@ def trim_diff(diff_text: str, previous: list[dict] | None,
 
 def review_with_model(report: Report, previous: list[dict] | None = None,
                       repo: str = "", number: str = "", sha: str = "",
-                      previous_commit: str = "") -> None:
+                      previous_commit: str = "", comments: list[dict] | None = None,
+                      increment: str = "", diff_text: str = "") -> None:
     """Add the model's findings to the report, failing open and saying so.
 
     A previous finding stays a finding unless the model says this diff fixed it, so an
@@ -1213,11 +1292,12 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
     last review, so a fix is judged from the lines it changed and a third-party comment
     is answered instead of ignored.
     """
-    comments = other_review_comments(repo, number) if repo and number else []
-    increment = ""
+    comments = comments if comments is not None else (
+        other_review_comments(repo, number) if repo and number else [])
     try:
-        diff_text = gh("pr", "diff", str(report.pr.get("number")))
-        increment = changes_since(repo, previous_commit, sha) if previous_commit else ""
+        diff_text = diff_text or gh("pr", "diff", str(report.pr.get("number")))
+        if not increment and previous_commit:
+            increment = changes_since(repo, previous_commit, sha)
         diff_text = trim_diff(diff_text, previous, MODEL_MAX_DIFF)
     except SystemExit as error:
         print(f"model review unavailable: {error}", file=sys.stderr)
@@ -2046,8 +2126,31 @@ def review(args) -> int:
     previous_commit, previous_body = (
         latest_report_before(repo, number, sha) if repo and sha else ("", ""))
     prior = [] if args.no_carry else (previous_findings(previous_body) if previous_body else [])
-    settled = [item for item in prior if _quote_gone(item)]
-    prior = [item for item in prior if item not in settled]
+    # Two ways a carried finding stops being carried: the sentence it quotes is gone
+    # from the file, or the author answered it by quoting the line this diff removes.
+    # The second needs the comments and the diff, so both are read here once and
+    # handed to the model as well instead of being fetched twice.
+    comments = other_review_comments(repo, number) if repo and number else []
+    increment = changes_since(repo, previous_commit, sha) if previous_commit else ""
+    whole = ""
+    if comments:
+        try:
+            whole = gh("pr", "diff", str(report.pr.get("number")))
+        except SystemExit:
+            whole = ""
+    settled = []
+    kept = []
+    for item in prior:
+        if _quote_gone(item):
+            settled.append({**item, "reason":
+                            "the sentence it quotes is no longer in the file"})
+            continue
+        reason = _refuted(item, comments, whole) if comments else ""
+        if reason:
+            settled.append({**item, "reason": reason})
+        else:
+            kept.append(item)
+    prior = kept
     report.carried_commit = previous_commit[:7]
     if args.status:
         post_status(repo, sha, "pending", "reviewing this pull request…")
@@ -2059,12 +2162,12 @@ def review(args) -> int:
     review_diff(report)
     review_code(report)
     if not args.no_model_review:
-        review_with_model(report, prior, repo, number, sha, previous_commit)
+        review_with_model(report, prior, repo, number, sha, previous_commit,
+                          comments, increment, whole)
     else:
         _carry_unchecked(report, prior)
     for item in settled:
-        report.carried.insert(0, {**item, "status": "fixed",
-                                 "reason": "the sentence it quotes is no longer in the file"})
+        report.carried.insert(0, {**item, "status": "fixed"})
     text = render(report)
     if repo and sha:
         text = f"{text}\n\n{marker(sha)}"
