@@ -428,3 +428,75 @@ class RefutedByTheAuthor(unittest.TestCase):
         """The guard change lives in an earlier commit, so the increment cannot prove it."""
         body = "`if posted[\"channel\"] and not args.force_review and not args.status:`"
         self.assertEqual(prcheck._refuted(self.finding(), [self.comment(body)], ""), "")
+
+
+class DeletedByTheChange(unittest.TestCase):
+    """A finding about code the pull request deletes cannot come back."""
+
+    OLD = ("def review(args):\n"
+           "    posted = existing_report(repo, number, sha)\n"
+           '    if posted["channel"] and not args.force_review and not args.status:\n'
+           '        return verdict_exit({"PASS": 0}["PASS"])\n'
+           "    return 0\n")
+    NEW = ("def review(args):\n"
+           "    posted = existing_report(repo, number, sha)\n"
+           '    if posted["channel"] and not args.force_review:\n'
+           '        return verdict_exit({"PASS": 0}["PASS"])\n'
+           "    return 0\n")
+
+    def run_with(self, item, old=OLD, new=NEW):
+        with mock.patch.object(prcheck, "head_text", side_effect=[old, new]):
+            return prcheck._deleted_here(item, "o/r", "base", "head")
+
+    def test_a_quoted_sentence_that_the_change_deletes_is_settled(self):
+        item = {"where": "pr-check:2035",
+                "problem": ('The guard `if posted["channel"] and not args.force_review '
+                            'and not args.status:` now fires on plain reruns.'),
+                "fix": "restore"}
+        self.assertIn("deleted by this pull request", self.run_with(item))
+
+    def test_a_sentence_that_survives_is_not_settled(self):
+        item = {"where": "pr-check:10", "problem": "`def review(args)` is too long.",
+                "fix": "split it"}
+        self.assertEqual(self.run_with(item), "")
+
+    def test_a_removed_symbol_is_settled(self):
+        item = {"where": "pr-check:1884",
+                "problem": "`own_inline_bodies` fetches every comment.",
+                "fix": "cache it"}
+        old = self.OLD + "def own_inline_bodies(repo, number):\n    return []\n"
+        self.assertIn("own_inline_bodies", self.run_with(item, old=old))
+
+    def test_an_added_symbol_is_not_settled(self):
+        item = {"where": "pr-check:1884", "problem": "`_comment_key` truncates the body.",
+                "fix": "keep it"}
+        self.assertEqual(self.run_with(item), "")
+
+    def test_an_unknown_commit_settles_nothing(self):
+        with mock.patch.object(prcheck, "head_text", return_value=""):
+            self.assertEqual(prcheck._deleted_here({"where": "a.py:1", "problem": "x"},
+                                                   "o/r", "base", "head"), "")
+
+
+class RemovedByTheLastRound(unittest.TestCase):
+    """A function one round added and the next removed never shows in the net diff."""
+
+    def test_a_name_the_last_round_removed_is_settled(self):
+        before = "def helper():\n    pass\n\ndef own_inline_bodies(repo, number):\n    return []\n"
+        after = "def helper():\n    pass\n"
+        item = {"where": "pr-check:1884",
+                "problem": "`own_inline_bodies` fetches every comment.", "fix": "cache it"}
+        with mock.patch.object(prcheck, "head_text", side_effect=[before, after]):
+            reason = prcheck._removed_since(item, "o/r", "previous", "head")
+        self.assertIn("own_inline_bodies", reason)
+
+    def test_a_name_that_survives_is_not_settled(self):
+        same = "def helper():\n    pass\n\ndef _comment_key(x):\n    return x\n"
+        item = {"where": "a.py:1", "problem": "`helper` is unused.", "fix": "drop it"}
+        with mock.patch.object(prcheck, "head_text", side_effect=[same, same]):
+            self.assertEqual(prcheck._removed_since(item, "o/r", "previous", "head"), "")
+
+    def test_an_unreadable_file_settles_nothing(self):
+        item = {"where": "a.py:1", "problem": "`helper` is unused.", "fix": "drop it"}
+        with mock.patch.object(prcheck, "head_text", side_effect=["", "def helper(): pass"]):
+            self.assertEqual(prcheck._removed_since(item, "o/r", "previous", "head"), "")

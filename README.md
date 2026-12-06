@@ -111,10 +111,16 @@ is never reviewed twice — a re-run posts nothing. A new push gets a new review
 finds its own previous review, so it can refresh that comment instead of stacking new
 ones.
 
-A carried finding is settled by evidence, not by asking again. When the author of the
-pull request — or another collaborator — quotes a line the pull request deletes, and a
-carried finding argues about that same line, the finding is answered as fixed and its
-reason names the removed line. A comment from anyone else settles nothing. Read this
+A carried finding is settled by evidence, not by asking again. Four checks run before
+the model sees the diff, and any one of them answers the finding on the spot:
+
+- the sentence it quotes is no longer in the file it cites;
+- the author, or another collaborator, quotes a line this pull request deletes and the
+  finding argues about that same line — a comment from anyone else settles nothing;
+- the sentence it quotes was in the file before the change and is gone after it;
+- it names a function or symbol that the change, or the round before it, removed.
+
+The reason on a settled finding names the evidence, so a reader can check it. Read this
 before answering a round: the same wrong finding can otherwise come back every push.
 
 ## Labels

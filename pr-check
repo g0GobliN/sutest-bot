@@ -984,32 +984,134 @@ def _flat(text: object) -> str:
     return re.sub(r"\s+", " ", str(text or "")).strip()
 
 
+def _deleted_here(item: dict, repo: str, base_sha: str, sha: str) -> str:
+    """The reason a finding is about code this pull request deletes.
+
+    A finding describes the code it saw. When the sentence it quotes is in the file
+    before the change and gone from the file after it, the finding is answered by
+    the pull request itself; asking a later round the same question can only repeat
+    it. The same holds for a symbol: a finding that names a function the change
+    removed is about the version being replaced.
+    """
+    where = str(item.get("where") or "")
+    path = where.rpartition(":")[0] or where
+    if not path or not repo or not base_sha:
+        return ""
+    before = head_text(repo, base_sha, path)
+    after = head_text(repo, sha, path)
+    if not before or not after:
+        return ""
+    before = re.sub(r"\s+", " ", before).strip()
+    after = re.sub(r"\s+", " ", after).strip()
+    text = " ".join(str(item.get(k) or "") for k in ("problem", "fix"))
+    spans = _quoted_spans(text) + _code_spans(text)
+    if spans and all(span not in after for span in spans) \
+            and any(span in before for span in spans):
+        return "the sentence it quotes is deleted by this pull request"
+    for name in _symbols(item):
+        if re.search(r"\b" + re.escape(name) + r"\b", before) \
+                and not re.search(r"\b" + re.escape(name) + r"\b", after):
+            return f"the pull request removes `{name}`, which this finding names"
+    return ""
+
+
+def _removed_since(item: dict, repo: str, earlier: str, sha: str) -> str:
+    """The reason a finding describes a name the previous round deleted.
+
+    The whole-pull-request diff shows the net change, so a function that one round
+    added and the next removed appears in neither its added nor its removed lines.
+    Comparing the two publishes shows it directly: the name the finding argues about
+    was there last round and is gone now.
+    """
+    where = str(item.get("where") or "")
+    path = where.rpartition(":")[0] or where
+    if not path or not repo or not earlier or not sha:
+        return ""
+    before = head_text(repo, earlier, path)
+    after = head_text(repo, sha, path)
+    if not before or not after:
+        return ""
+    for name in _symbols(item):
+        if re.search(r"\b" + re.escape(name) + r"\b", before) \
+                and not re.search(r"\b" + re.escape(name) + r"\b", after):
+            return f"the last round removed `{name}`, which this finding names"
+    return ""
+
+
+def _named_removed(item: dict, diff_text: str, head: str) -> str:
+    """The reason a finding is about code this pull request deletes outright.
+
+    When a finding names a function that appears only on deleted lines and in no
+    added line, and the file it cites no longer contains it, the finding describes a
+    version the change replaces. Saying so is checkable; asking a later round the
+    same question just repeats the sentence.
+    """
+    removed = [code for hunks in diff_hunks(diff_text).values()
+               for hunk in hunks for code in hunk["removed"]]
+    added = [code for hunks in diff_hunks(diff_text).values()
+             for hunk in hunks for code in hunk["added"]]
+    if not removed:
+        return ""
+    gone = "\n".join(removed)
+    stays = "\n".join(added) + "\n" + head
+    for name in _symbols(item):
+        if re.search(r"\b" + re.escape(name) + r"\b", gone) \
+                and not re.search(r"\b" + re.escape(name) + r"\b", stays):
+            return f"the pull request deletes `{name}`, which this finding names"
+    return ""
+
+
+def _symbols(item: dict) -> list[str]:
+    """The identifiers a finding names in backticks, longest first."""
+    text = " ".join(str(item.get(k) or "") for k in ("problem", "fix"))
+    names = [span.strip() for span in re.findall(r"`([^`]{3,60})`", text)]
+    return sorted({n for n in names if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", n)},
+                  key=len, reverse=True)
+
+
+def _shared_prefix(left: str, right: str) -> int:
+    """How many opening characters two lines of code have in common."""
+    return len(os.path.commonprefix([left, right]))
+
+
 def _refuted(item: dict, comments: list[dict], diff_text: str) -> str:
     """The reason a carried finding is settled by an answer that quotes this diff.
 
     A reviewer can be wrong, and repeating a wrong claim every round makes it
     permanent. The author of the change is the authority on what the diff does: when
-    a comment quotes a line the pull request deletes, and the finding argues about
-    that line up to the point the author quotes, the finding describes the code as it
-    was before the change and there is nothing left for the pull request to fix.
+    a comment quotes a line this pull request deletes, any carried finding about the
+    same file that argues from that same line is answered — the code it describes is
+    the code before the change, so there is nothing left to fix.
+
+    The finding does not have to quote the whole line. Two claims made from one
+    condition differ in where they stop quoting it, so a shared prefix of the removed
+    line is enough, and it keeps an unrelated finding in the same file out.
     """
-    removed = [code for hunks in diff_hunks(diff_text).values()
-               for hunk in hunks for code in hunk["removed"]]
+    where = str(item.get("where") or "")
+    path = where.rpartition(":")[0] or where
+    hunks = diff_hunks(diff_text).get(path) or []
+    removed = [code for hunk in hunks for code in hunk["removed"]]
     if not removed:
         return ""
-    snippet = max(_code_spans(" ".join(str(item.get(k) or "")
-                                    for k in ("problem", "fix"))), key=len, default="")
-    stem = snippet.rstrip(":… ").strip()
-    if len(stem) < 20:
+    stems = [span.rstrip(":… ").strip()
+             for span in _code_spans(" ".join(str(item.get(k) or "")
+                                              for k in ("problem", "fix")))]
+    stems = [stem for stem in stems if len(stem) >= 20]
+    if not stems:
         return ""
     for row in comments:
         if not row.get("trusted"):
             continue
         body = _flat(row.get("body"))
         for code in removed:
-            if (code.startswith(stem) or snippet in code) and code in body:
-                return ("the author quoted the line this pull request removes: "
-                        + code[:80])
+            if code not in body:
+                continue
+            for stem in stems:
+                if (code.startswith(stem)
+                        or _shared_prefix(code, stem) >= 40
+                        or stem in code):
+                    return ("the author quoted the line this pull request removes: "
+                            + code[:80])
     return ""
 
 
@@ -1341,10 +1443,27 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
             unfixed += 1
     seen = {f.where + "|" + f.problem for f in report.findings}
     carried = {_problem_key(item["problem"]) for item in report.carried}
+    # A settled claim must not come back as a new finding: the model re-derives the
+    # same sentence from the code the pull request replaced, and posting it again is
+    # what makes a wrong finding permanent.
     added = 0
     for item in findings:
         key = item["where"] + "|" + item["problem"]
         if key in seen or _problem_key(item["problem"]) in carried:
+            continue
+        reason = _refuted(item, comments, whole) if comments else ""
+        if not reason:
+            reason = _deleted_here(item, repo,
+                                   str((report.pr.get("base") or {}).get("sha") or ""), sha)
+        if not reason:
+            cited = str(item["where"]).rpartition(":")[0] or str(item["where"])
+            reason = _named_removed(item, whole, head_text(repo, sha, cited))
+        if not reason:
+            reason = _removed_since(item, repo, previous_commit, sha)
+        if reason:
+            report.carried.append({**item, "status": "fixed", "reason": reason})
+            print(f"settled a new finding with the same evidence: {item['where']}",
+                  file=sys.stderr)
             continue
         if _states_no_defect(item["problem"], item["fix"]):
             print(f"dropped a finding whose fix asks for nothing: {item['where']}",
@@ -2133,11 +2252,15 @@ def review(args) -> int:
     comments = other_review_comments(repo, number) if repo and number else []
     increment = changes_since(repo, previous_commit, sha) if previous_commit else ""
     whole = ""
-    if comments:
+    if repo and number:
         try:
             whole = gh("pr", "diff", str(report.pr.get("number")))
         except SystemExit:
             whole = ""
+    # A claim about a line the pull request deletes can also be checked against the
+    # base: if the sentence the finding quotes is gone from the base copy of the file,
+    # the finding describes text that this change removes.
+    base_sha = str((report.pr.get("base") or {}).get("sha") or "")
     settled = []
     kept = []
     for item in prior:
@@ -2146,6 +2269,13 @@ def review(args) -> int:
                             "the sentence it quotes is no longer in the file"})
             continue
         reason = _refuted(item, comments, whole) if comments else ""
+        if not reason and base_sha:
+            reason = _deleted_here(item, repo, base_sha, sha)
+        if not reason and whole:
+            cited = str(item["where"]).rpartition(":")[0] or str(item["where"])
+            reason = _named_removed(item, whole, head_text(repo, sha, cited))
+        if not reason:
+            reason = _removed_since(item, repo, previous_commit, sha)
         if reason:
             settled.append({**item, "reason": reason})
         else:
