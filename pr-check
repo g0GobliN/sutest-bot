@@ -1577,6 +1577,11 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
             # body dedupe to let it through, so the rule is stated here instead.
             report.add(item["severity"], item["where"], item["problem"], item["fix"],
                        threaded=True)
+        # The thread is marked as filed even when the round that first reported
+        # it had nowhere to put it: the comment needs a line the diff adds, and a
+        # finding about unchanged code has none. Such a finding is reported in
+        # the table from the first round; opening its thread later, on a push
+        # that happens to touch the line, is what re-filed it on every push.
             unfixed += 1
     seen = {f.where + "|" + f.problem for f in report.findings}
     carried = {_problem_key(item["problem"]) for item in report.carried}
