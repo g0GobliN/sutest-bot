@@ -502,10 +502,29 @@ def republish_report(repo: str, sha: str, body: str, with_status: bool) -> int:
     the record; republishing its verdict is the whole job of the rerun.
     """
     verdict = stored_verdict(body)
-    if with_status and repo and sha:
-        post_status(repo, sha, "success" if verdict == "PASS" else "failure",
+    state = "success" if verdict == "PASS" else "failure"
+    # A rerun that only repeats the verdict must not rewrite the same status: each
+    # POST is a new entry in the commit's status history, and the watcher calls this
+    # on every pass. Publishing is for a state the commit does not carry yet.
+    if with_status and repo and sha and current_status(repo, sha) != state:
+        post_status(repo, sha, state,
                     f"already reviewed at this commit — {verdict.lower()}")
     return {"PASS": 0, "NEEDS_REVISION": 1, "BLOCK": 2}[verdict]
+
+
+def current_status(repo: str, sha: str) -> str:
+    """The review state this account already published on the commit, or ''."""
+    if not repo or not sha:
+        return ""
+    out = gh("api", f"repos/{repo}/commits/{sha}/status", check=False)
+    try:
+        statuses = json.loads(out or "{}").get("statuses") or []
+    except ValueError:
+        return ""
+    for item in statuses:
+        if item.get("context") == OUR_CONTEXT:
+            return str(item.get("state") or "")
+    return ""
 
 
 CODE_SUFFIX = {".py": "python", ".js": "js", ".mjs": "js", ".cjs": "js", ".ts": "ts", ".tsx": "ts", ".jsx": "js"}
@@ -1084,9 +1103,17 @@ def _removed_since(item: dict, repo: str, earlier: str, sha: str) -> str:
         return ""
     for name in _symbols(item):
         definition = re.compile(r"(?:async\s+)?(?:def|class)\s+" + re.escape(name) + r"\b")
-        if definition.search(before) and not re.search(
+        if not definition.search(before) or re.search(
                 r"\b" + re.escape(name) + r"\b", after):
-            return f"the last round removed `{name}`, which this finding names"
+            continue
+        # A rename keeps the body and only changes the name, so the finding still
+        # has something to answer for; only a removed definition is answered.
+        body = re.search(r"(?:async\s+)?(?:def|class)\s+" + re.escape(name)
+                         + r"\b[^\n]*\n((?:[ \t]+[^\n]*\n?)+)", before)
+        kept = re.sub(r"\s+", " ", body.group(1)).strip() if body else ""
+        if kept and kept in re.sub(r"\s+", " ", after):
+            return ""
+        return f"the last round removed `{name}`, which this finding names"
     return ""
 
 
@@ -2268,6 +2295,9 @@ def post_review(report: Report, repo: str, number: str, sha: str) -> str:
         payload.pop("comments", None)
         ok, message = _gh_api_post(f"repos/{repo}/pulls/{number}/reviews", payload)
         if ok:
+            # The table carried them, so they have had their round.
+            for finding, _comment in pairs:
+                finding.threaded = True
             _POSTED_CACHE.clear()
             return f"posted {event} review (summary only — inline comments rejected: {message})"
     if not ok:

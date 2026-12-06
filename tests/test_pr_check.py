@@ -360,9 +360,10 @@ class RepeatsSettled(unittest.TestCase):
 class Reuse(unittest.TestCase):
     def test_a_repeat_status_run_reuses_the_stored_verdict(self):
         calls = []
-        with mock.patch.object(
-                prcheck, "post_status",
-                lambda repo, sha, state, description, target="": calls.append(state)):
+        with mock.patch.object(prcheck, "current_status", lambda repo, sha: ""), \
+                mock.patch.object(
+                    prcheck, "post_status",
+                    lambda repo, sha, state, description, target="": calls.append(state)):
             code = prcheck.republish_report("o/r", "abc1234", "verdict **PASS**", True)
         self.assertEqual(code, 0)
         self.assertEqual(calls, ["success"])
@@ -373,6 +374,26 @@ class Reuse(unittest.TestCase):
                 lambda *args, **kwargs: self.fail("status must not be published")):
             self.assertEqual(
                 prcheck.republish_report("o/r", "abc1234", "verdict **BLOCK**", False), 2)
+
+    def test_a_rerun_that_repeats_the_state_publishes_nothing(self):
+        """Each POST is an entry in the status history, and the watcher passes often."""
+        with mock.patch.object(prcheck, "current_status", lambda repo, sha: "failure"), \
+                mock.patch.object(
+                    prcheck, "post_status",
+                    lambda *args, **kwargs: self.fail("status must not be republished")):
+            code = prcheck.republish_report(
+                "o/r", "abc1234", "**BOT-REVIEW** — verdict **NEEDS_REVISION**", True)
+        self.assertEqual(code, 1)
+
+    def test_a_rerun_that_changes_the_state_publishes_it(self):
+        calls = []
+        with mock.patch.object(prcheck, "current_status", lambda repo, sha: "failure"), \
+                mock.patch.object(
+                    prcheck, "post_status",
+                    lambda repo, sha, state, description, target="": calls.append(state)):
+            code = prcheck.republish_report("o/r", "abc1234", "**BOT-REVIEW — PASS**", True)
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, ["success"])
 
 
 class Prompt(unittest.TestCase):
