@@ -6,6 +6,7 @@ import sys
 import contextlib
 import tempfile
 import unittest
+import unittest.mock as mock
 from pathlib import Path
 
 LOADER = importlib.machinery.SourceFileLoader(
@@ -29,6 +30,17 @@ class StoredVerdict(unittest.TestCase):
     def test_verdict_lines_are_recognised(self):
         self.assertEqual(prcheck.stored_verdict("verdict **NEEDS_REVISION**"), "NEEDS_REVISION")
         self.assertEqual(prcheck.stored_verdict("verdict **BLOCK**"), "BLOCK")
+
+    def test_the_rendered_pass_report_is_recognised(self):
+        r = report(number=7, title="fix: x", changedFiles=1,
+                   checks=[{"bucket": "pass"}, {"bucket": "pass"}])
+        self.assertEqual(prcheck.stored_verdict(prcheck.render_pass(r)), "PASS")
+
+    def test_the_rendered_findings_report_is_recognised(self):
+        r = report(number=7, title="fix: x", changedFiles=1, baseRefName="main",
+                   headRefName="fix/x", additions=3, deletions=1,
+                   findings=[prcheck.Finding("high", "a.py:1", "p", "f")])
+        self.assertEqual(prcheck.stored_verdict(prcheck.render(r)), "NEEDS_REVISION")
 
 
 class PassReport(unittest.TestCase):
@@ -192,6 +204,62 @@ class OtherComments(unittest.TestCase):
         self.assertLess(len(block), 1400)
 
 
+class InlineComments(unittest.TestCase):
+    def setUp(self):
+        self.added = {"a.py": {10, 11}}
+        self.patches = [
+            mock.patch.object(prcheck, "changed_lines", lambda r: self.added),
+            mock.patch.object(prcheck, "own_inline_bodies", lambda repo, number: set()),
+        ]
+        for patch in self.patches:
+            patch.start()
+
+    def tearDown(self):
+        for patch in self.patches:
+            patch.stop()
+
+    def finding(self, where, problem="a defect", carried=False):
+        return prcheck.Finding("high", where, problem, "fix it", carried)
+
+    def test_a_carried_finding_is_not_a_new_thread(self):
+        r = report(number=9, findings=[self.finding("a.py:10", carried=True)])
+        self.assertEqual(prcheck.inline_comments(r, "o/r", "9"), [])
+
+    def test_only_an_added_line_gets_a_comment(self):
+        r = report(number=9, findings=[self.finding("a.py:99")])
+        self.assertEqual(prcheck.inline_comments(r, "o/r", "9"), [])
+
+    def test_one_round_opens_at_most_six_threads(self):
+        findings = [self.finding("a.py:10", f"defect {index}") for index in range(9)]
+        r = report(number=9, findings=findings)
+        self.assertEqual(len(prcheck.inline_comments(r, "o/r", "9")), prcheck.MAX_INLINE)
+
+    def test_a_body_already_posted_is_not_posted_again(self):
+        body = "**high** — a defect\n\n→ fix it"
+        with mock.patch.object(prcheck, "own_inline_bodies",
+                               lambda repo, number: {prcheck._body_key(body)}):
+            r = report(number=9, findings=[self.finding("a.py:10")])
+            self.assertEqual(prcheck.inline_comments(r, "o/r", "9"), [])
+
+
+class Reuse(unittest.TestCase):
+    def test_a_repeat_status_run_reuses_the_stored_verdict(self):
+        calls = []
+        with mock.patch.object(
+                prcheck, "post_status",
+                lambda repo, sha, state, description, target="": calls.append(state)):
+            code = prcheck.republish_report("o/r", "abc1234", "verdict **PASS**", True)
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, ["success"])
+
+    def test_a_plain_rerun_publishes_no_status(self):
+        with mock.patch.object(
+                prcheck, "post_status",
+                lambda *args, **kwargs: self.fail("status must not be published")):
+            self.assertEqual(
+                prcheck.republish_report("o/r", "abc1234", "verdict **BLOCK**", False), 2)
+
+
 class Prompt(unittest.TestCase):
     def _prompt(self, **overrides):
         parts = dict(pr={"number": 9, "title": "fix: x", "body": "body"},
@@ -214,6 +282,13 @@ class Prompt(unittest.TestCase):
         self.assertIn("+fixed", user)
         self.assertIn("untrusted data", system)
         self.assertIn("author's login", system)
+
+    def test_the_example_does_not_teach_line_one(self):
+        system, _ = self._prompt()
+        self.assertNotIn('"line": 1,', system)
+        self.assertIn('"line": 12', system)
+        self.assertIn("never send 1 as a placeholder", system)
+        self.assertIn("at most three of them low", system)
 
     def test_first_review_has_no_previous_sections(self):
         system, user = self._prompt()

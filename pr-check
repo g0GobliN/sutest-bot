@@ -55,6 +55,7 @@ class Finding:
     where: str
     problem: str
     fix: str
+    carried: bool = False  # filed by an earlier round, already has a thread
 
 
 @dataclass
@@ -67,8 +68,9 @@ class Report:
     carried: list[dict] = field(default_factory=list)
     carried_commit: str = ""
 
-    def add(self, severity: str, where: str, problem: str, fix: str) -> None:
-        self.findings.append(Finding(severity, where, problem, fix))
+    def add(self, severity: str, where: str, problem: str, fix: str,
+            carried: bool = False) -> None:
+        self.findings.append(Finding(severity, where, problem, fix, carried))
 
     @property
     def blockers(self) -> list[Finding]:
@@ -475,14 +477,31 @@ def existing_report(repo: str, number: str, sha: str) -> dict:
 
 def stored_verdict(body: str) -> str:
     """The verdict a posted report states, so a rerun can exit with it."""
-    # A passing report is one paragraph with no verdict line, so it is recognised
-    # by its opening sentence.
-    if body.lstrip().startswith("**BOT-REVIEW**") and "all good to go" in body:
+    # A passing report opens with its verdict instead of a findings table, so the
+    # opening line names it. The older paragraph shape said "all good to go".
+    head = body.lstrip()
+    if head.startswith("**BOT-REVIEW — PASS**"):
+        return "PASS"
+    if head.startswith("**BOT-REVIEW**") and "all good to go" in body:
         return "PASS"
     for name in ("BLOCK", "NEEDS_REVISION", "PASS"):
         if f"verdict **{name}**" in body:
             return name
     return "NEEDS_REVISION"
+
+
+def republish_report(repo: str, sha: str, body: str, with_status: bool) -> int:
+    """Exit with the report a commit already has, publishing its verdict again.
+
+    A --status rerun used to review the head a second time, and the watcher passes
+    --status on every pass, so one commit could collect two reviews. The report is
+    the record; republishing its verdict is the whole job of the rerun.
+    """
+    verdict = stored_verdict(body)
+    if with_status and repo and sha:
+        post_status(repo, sha, "success" if verdict == "PASS" else "failure",
+                    f"already reviewed at this commit — {verdict.lower()}")
+    return {"PASS": 0, "NEEDS_REVISION": 1, "BLOCK": 2}[verdict]
 
 
 CODE_SUFFIX = {".py": "python", ".js": "js", ".mjs": "js", ".cjs": "js", ".ts": "ts", ".tsx": "ts", ".jsx": "js"}
@@ -755,6 +774,7 @@ COMMENT_MAX_CHARS = 1200  # characters kept from one such comment
 MODEL_MAX_INCREMENT = 40_000  # characters of the fix diff handed to the model
 OWN_INLINE_HEADS = ("**blocker**", "**high**", "**medium**", "**low**")
 MODEL_MAX_FINDINGS = 8
+MAX_INLINE = 6  # threads one round may open, so a round cannot flood the diff
 
 
 def api_key(name: str = "COMMANDCODE_API_KEY") -> str:
@@ -989,9 +1009,14 @@ def model_prompt(pr: dict, previous: list[dict] | None, ci: str,
         "You are a strict senior reviewer of an agent-authored pull request. "
         "Read the diff and report only problems this diff introduces. "
         "Answer with JSON only: {\"summary\": \"one sentence about what the change does and its main risk\", "
-        "\"findings\": [{\"file\": \"path\", \"line\": 1, \"severity\": \"blocker|high|medium|low\", "
+        "\"findings\": [{\"file\": \"path\", \"line\": 12, \"severity\": \"blocker|high|medium|low\", "
         "\"problem\": \"what is wrong\", \"fix\": \"the concrete change\"}]}. "
-        "No style nitpicks, no praise, at most " + str(MODEL_MAX_FINDINGS) + " findings. "
+        "Put the line number the problem is on. A problem that belongs to the file as a "
+        "whole gets the nearest line this diff adds; never send 1 as a placeholder, "
+        "because a comment on line 1 hides where the problem is. "
+        "No style nitpicks, no praise, at most " + str(MODEL_MAX_FINDINGS) + " findings, "
+        "and at most three of them low: a low finding must name a concrete defect, not "
+        "an improvement worth considering. "
         "Report a blocker only for data loss, credential exposure, a security hole, or code that cannot run."
         " When your reading of the code finds no defect, return no finding for it: a "
         "finding states a defect and the concrete change that fixes it."
@@ -1225,7 +1250,8 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
                 print(f"dropped a carried finding whose fix asks for nothing: "
                       f"{item['where']}", file=sys.stderr)
                 continue
-            report.add(item["severity"], item["where"], item["problem"], item["fix"])
+            report.add(item["severity"], item["where"], item["problem"], item["fix"],
+                       carried=True)
             unfixed += 1
     seen = {f.where + "|" + f.problem for f in report.findings}
     carried = {_problem_key(item["problem"]) for item in report.carried}
@@ -1837,19 +1863,53 @@ def viewer_login() -> str:
         return ""
 
 
-def inline_comments(report: Report) -> list[dict]:
-    """Findings that can be attached to a changed line, one comment per finding."""
-    files = set(changed_lines(report))
-    comments = []
+def _body_key(body: str) -> str:
+    """The text of a comment, normalised for comparison."""
+    return " ".join(body.split()).lower()
+
+
+def own_inline_bodies(repo: str, number: str) -> set[str]:
+    """Bodies this account already posted as inline comments on the pull request.
+
+    A push re-runs the review, and the model can restate a finding it filed on an
+    earlier round. Posting that sentence again opens a second thread for it, which
+    is what buried one pull request under more than a hundred comments.
+    """
+    if not repo or not number:
+        return set()
+    login = REVIEW_LOGIN or viewer_login()
+    raw = gh("api", f"repos/{repo}/pulls/{number}/comments", "--paginate",
+             "--jq", f'.[] | select(.user.login == "{login}") | .body', check=False)
+    return {_body_key(line) for line in raw.splitlines() if line.strip()}
+
+
+def inline_comments(report: Report, repo: str = "", number: str = "") -> list[dict]:
+    """New findings, each on a line this pull request actually adds.
+
+    A carried finding already has the thread the earlier round opened, so it is
+    reported in the table and not posted again. A line outside the added set makes
+    GitHub reject the whole review, so such a finding stays in the table instead of
+    failing the post. A body this account posted before is never posted twice.
+    """
+    changed = changed_lines(report)
+    posted = own_inline_bodies(repo, number)
+    comments: list[dict] = []
+    seen: set[str] = set()
     for finding in report.findings:
+        if finding.carried or len(comments) >= MAX_INLINE:
+            continue
         match = re.match(r"^(?P<path>[^\s:]+):(?P<line>\d+)$", finding.where.strip())
         if not match:
             continue
         path, line = match.group("path"), int(match.group("line"))
-        if path not in files:
+        if line not in changed.get(path, set()):
             continue
         body = (f"**{finding.severity}** — {finding.problem}\n\n"
                 f"→ {finding.fix}")[:1500]
+        key = _body_key(body)
+        if key in posted or key in seen:
+            continue
+        seen.add(key)
         comments.append({"path": path, "line": line, "side": "RIGHT", "body": body})
     return comments
 
@@ -1872,7 +1932,7 @@ def post_review(report: Report, repo: str, number: str, sha: str) -> str:
     else:
         event = "REQUEST_CHANGES"
     body = render(report) + "\n\n" + REVIEW_STAMP.format(sha=sha)
-    comments = inline_comments(report)
+    comments = inline_comments(report, repo, number)
     payload: dict = {"commit_id": sha, "body": body, "event": event}
     if comments:
         payload["comments"] = comments
@@ -1907,14 +1967,15 @@ def review(args) -> int:
     # Read after the lock: the run that held it may have posted while this one
     # waited, and a commit is reviewed once.
     posted = existing_report(repo, number, sha) if repo and sha else empty
-    if posted["channel"] and not args.force_review and not args.status:
+    if posted["channel"] and not args.force_review:
         print(f"This commit ({sha[:7]}) already has a report: "
               f"{posted['url'] or posted['channel']}\n"
               f"Not reviewing it again; pass --force-review to redo it.",
               file=sys.stderr)
+        code = republish_report(repo, sha, posted["body"], bool(args.status))
         if lock is not None:
             lock.close()
-        return {"PASS": 0, "NEEDS_REVISION": 1, "BLOCK": 2}[stored_verdict(posted["body"])]
+        return code
     already = posted["id"] if posted["channel"] == "comment" else ""
     # The round this one answers: without it every push gets a fresh opinion and
     # nothing the coder fixed is ever acknowledged.

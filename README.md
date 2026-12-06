@@ -16,6 +16,11 @@ pushed commit.
   rather than searched for in the whole diff. It also reads the comments other
   reviewers left, checks their claims against the code, and reports only those the
   merged code still has, naming the author; the report says how many were considered.
+- **Opens one thread per finding, once.** A finding the previous round already filed
+  keeps the thread it opened and appears in the table without a second comment; only
+  a finding this round files for the first time is attached to a line, on a line the
+  diff adds, at most six per round. A body the bot already posted is never posted
+  again, so a long-lived pull request does not collect the same sentence on every push.
 - **Says good to go in one paragraph.** When nothing blocks, the report is a single
   sentence-style paragraph instead of a table — the point of a passing review is that
   there is nothing to work through.
@@ -26,7 +31,9 @@ pushed commit.
   `area:bench`). It replies only when the question can be answered from the
   repository's own documentation; otherwise the label is the whole action.
 - **Publishes a commit status** named `bot-review`, so a passing review is visible even
-  where GitHub does not allow the bot to approve its own pull request.
+  where GitHub does not allow the bot to approve its own pull request. A run that finds
+  a report for the head republishes that report's verdict instead of reviewing the
+  commit a second time.
 - **Follows the work.** The watcher reviews repositories whose local checkout shows a
   commit or reflog entry in the last 24 hours, so a new project needs no registration.
 
