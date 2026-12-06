@@ -573,6 +573,29 @@ class NearestAddedLine(unittest.TestCase):
         self.assertEqual([comment["line"] for _finding, comment in pairs], [890])
 
 
+class FarFromTheChange(unittest.TestCase):
+    def test_a_line_far_from_any_added_line_keeps_its_table_row(self):
+        report = prcheck.Report()
+        report.pr = {"number": 12, "headRefOid": "abc"}
+        report.add("low", "pr-check:900", "p", "f")
+        prcheck._MISSED.clear()
+        with mock.patch.object(prcheck, "changed_lines", lambda r: {"pr-check": {10}}), \
+             mock.patch.object(prcheck, "own_inline_comments", lambda repo, number: []):
+            prcheck._thread_note(report)
+            self.assertEqual(prcheck.inline_comments(report, "o/r", "12"), [])
+
+    def test_a_moved_comment_says_which_line_it_is_about(self):
+        report = prcheck.Report()
+        report.pr = {"number": 12, "headRefOid": "abc"}
+        report.add("low", "pr-check:900", "p", "f")
+        prcheck._MISSED.clear()
+        with mock.patch.object(prcheck, "changed_lines", lambda r: {"pr-check": {890}}), \
+             mock.patch.object(prcheck, "own_inline_comments", lambda repo, number: []):
+            prcheck._thread_note(report)
+            pairs = prcheck.inline_comments(report, "o/r", "12")
+        self.assertIn("about line 900", pairs[0][1]["body"])
+
+
 class Prompt(unittest.TestCase):
     def _prompt(self, **overrides):
         parts = dict(pr={"number": 9, "title": "fix: x", "body": "body"},

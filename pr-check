@@ -1328,7 +1328,11 @@ def _refuted(item: dict, comments: list[dict], diff_text: str) -> str:
             if code not in body:
                 continue
             for stem in stems:
-                if code.strip().startswith(stem.strip()):
+                # The quoted stretch may be the head of the removed line or its
+                # tail (a condition that continues previous lines), so both ends
+                # count as the same line.
+                shown, said = code.strip(), stem.strip()
+                if shown.startswith(said) or shown.endswith(said):
                     return ("the author quoted the line this pull request removes: "
                             + code[:80])
     return ""
@@ -1812,6 +1816,7 @@ def _thread_note(report: Report) -> str:
     problem look like a display quirk; the table says so instead.
     """
     changed = changed_lines(report)
+    _MISSED.clear()
     missed = []
     for finding in report.findings:
         path, _, hint = finding.where.rpartition(":")
@@ -2405,6 +2410,9 @@ def inline_comments(
     comments: list[tuple[Finding, dict]] = []
     seen: set[str] = set()
     for finding in report.findings:
+        # Reset per finding: a note that a finding sits near this line belongs to
+        # that finding alone, so the next one must not inherit it.
+        apart = ""
         if len(comments) >= MAX_INLINE:
             continue
         if finding.threaded:
@@ -2418,12 +2426,16 @@ def inline_comments(
             # the nearest added line in the same file was remembered, the finding
             # is filed there instead of vanishing from the threads.
             near = _MISSED.get((str(report.pr.get("number") or ""), finding.where), {})
-            candidates = changed.get(path) or set()
-            if candidates and near:
-                line = min(candidates, key=lambda n: (abs(n - line), n))
-            else:
+            candidates = [n for n in (changed.get(path) or set()) if abs(n - line) <= 30]
+            if not (candidates and near):
                 continue
-        body = (f"**{finding.severity}** — {finding.problem}\n\n"
+            # Close enough to be the same region of the file: the comment opens on
+            # the nearest added line and says which line it is really about, so the
+            # problem is not pinned on code this change introduces.
+            nearby = line
+            line = min(candidates, key=lambda n: (abs(n - line), n))
+            apart = (f" (about line {nearby}, which this pull request does not change)")
+        body = (f"**{finding.severity}** — {finding.problem}{apart}\n\n"
                 f"→ {finding.fix}")[:1500]
         key = _body_key(body)
         if key in posted_bodies or key in seen:
@@ -2551,7 +2563,8 @@ def review(args) -> int:
     # Asked once per run: whether a name still exists at the head is a property of
     # the change, not of the finding, and None means the question could not be
     # asked, which no settle rule may read as "it moved nowhere".
-    moved = _changed_paths(repo, previous_commit, sha) if previous_commit else None
+    moved = (_changed_paths(repo, previous_commit, sha)
+             if previous_commit and any(_symbols(item) for item in prior) else None)
     settled = []
     kept = []
     for item in prior:
