@@ -25,6 +25,7 @@ import re
 import subprocess
 import time
 import sys
+import datetime
 from dataclasses import dataclass, field
 
 BLOCK = "blocker"
@@ -354,8 +355,13 @@ def review_diff(report: Report) -> None:
     for path, offset, text in added:
         if path.startswith(("docs/", "tests/")) or text.lstrip().startswith(("#", "//", "*")):
             continue
+        # The line that defines the pattern names every flag it looks for, so the
+        # check would report itself on the one change that maintains it.
+        if text.lstrip().startswith("ESCAPE") and "re.compile" in text:
+            continue
         if ESCAPE.search(text):
-            report.add(MEDIUM, f"{path}:{offset}",
+            where = f"{path}:{offset}" if offset else path
+            report.add(MEDIUM, where,
                        f"escape hatch in added code: {text.strip()[:80]}",
                        "justify it in the PR body or remove it")
             break
@@ -512,6 +518,55 @@ def stored_verdict(body: str) -> str:
     return "NEEDS_REVISION"
 
 
+def _author_comments(repo: str, number: str, since: str = "") -> list[dict]:
+    """Comments a trusted person left on the pull request conversation.
+
+    Own artifacts are dropped, everything below OWNER/MEMBER/COLLABORATOR is
+    dropped, and a failed read returns an empty list rather than raising: the
+    caller decides what a missing answer means.
+    """
+    if not repo or not number:
+        return []
+    out = gh("api", f"repos/{repo}/issues/{number}/comments?per_page=100", check=False)
+    try:
+        rows = json.loads(out or "[]")
+    except ValueError:
+        return []
+    found: list[dict] = []
+    for row in rows if isinstance(rows, list) else []:
+        body = str(row.get("body") or "")
+        if not body.strip() or _own_artifact(body):
+            continue
+        if str(row.get("author_association") or "").upper() not in TRUSTED_ASSOCIATIONS:
+            continue
+        when = _instant(str(row.get("created_at") or ""))
+        if since and when <= since:
+            continue
+        found.append({"body": body, "created": when})
+    return found
+
+
+def _instant(stamp: str) -> str:
+    """A GitHub timestamp as a string that sorts chronologically.
+
+    GitHub writes UTC times with a trailing Z and sub-second digits, and also
+    accepts an explicit offset; comparing those as raw text is right only while
+    every stamp has the same shape and length, which is not a property the API
+    promises. Parsing to a UTC timestamp means one file and one minute ordering
+    the same way whatever the offset.
+    """
+    text = str(stamp or "").strip()
+    if not text:
+        return ""
+    try:
+        when = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=datetime.timezone.utc)
+    return when.astimezone(datetime.timezone.utc).isoformat()
+
+
 def _answered_since(repo: str, number: str, created: str) -> bool:
     """Whether a person answered the report after it was posted.
 
@@ -519,23 +574,17 @@ def _answered_since(repo: str, number: str, created: str) -> bool:
     said something about them. Reusing the stored report would ignore that answer,
     so a head that was reviewed before the reply gets one more pass. The pass that
     follows is newer than the reply, which bounds the loop to one review per answer.
+
+    Only an issue comment counts. A reply inside a review thread is about one
+    finding, and one finding being discussed does not invalidate the round; the
+    review body the author writes to answer the report is on the pull request
+    conversation. A failed read also counts as no answer: the report is reused and
+    a broken request cannot make the same head review itself forever.
     """
     if not repo or not number or not created:
         return False
-    out = gh("api", f"repos/{repo}/issues/{number}/comments?per_page=100", check=False)
-    try:
-        rows = json.loads(out or "[]")
-    except ValueError:
-        return False
-    for row in rows if isinstance(rows, list) else []:
-        body = str(row.get("body") or "")
-        if _own_artifact(body):
-            continue
-        if str(row.get("author_association") or "").upper() not in TRUSTED_ASSOCIATIONS:
-            continue
-        if str(row.get("created_at") or "") > created:
-            return True
-    return False
+    posts = _author_comments(repo, number, since=_instant(created))
+    return bool(posts)
 
 
 def republish_report(repo: str, sha: str, body: str, with_status: bool) -> int:
@@ -1114,21 +1163,48 @@ def _repeats_settled(item: dict, carried: list[dict]) -> bool:
     if not answered:
         return False
     key = _problem_key(str(item.get("problem") or ""))
-    words = _words(str(item.get("problem") or ""))
     path = str(item.get("where") or "").rpartition(":")[0]
+    quotes = set(_code_spans(str(item.get("problem") or "") + " "
+                             + str(item.get("fix") or "")))
     for entry in answered:
         if str(entry.get("where") or "").rpartition(":")[0] != path:
             continue
-        said_key = _problem_key(str(entry.get("problem") or ""))
-        if said_key == key:
+        if _problem_key(str(entry.get("problem") or "")) == key:
             return True
-        said = _words(str(entry.get("problem") or ""))
-        if not words or not said:
+        # Wording alone is not enough: two defects can be phrased alike and one of
+        # them is new. A restatement also quotes the same code and shares most of
+        # its wording, so both have to hold before a report is thrown away.
+        said = set(_code_spans(str(entry.get("problem") or "") + " "
+                               + str(entry.get("fix") or "")))
+        if not quotes or quotes != said:
             continue
-        shared = len(words & said) / len(words | said)
-        if shared >= 0.6:
+        words = _words(str(item.get("problem") or ""))
+        before = _words(str(entry.get("problem") or ""))
+        if not words or not before:
+            continue
+        if len(words & before) / len(words | before) >= 0.6:
             return True
     return False
+
+
+def _changed_paths(repo: str, earlier: str, sha: str) -> list[str]:
+    """Paths the commits between two refs touch.
+
+    Used to ask whether a name still exists anywhere in the head: a definition
+    that moved to another file is not deleted, and only a name that is gone from
+    the whole change can answer a finding.
+    """
+    if not repo or not earlier or not sha:
+        return []
+    out = gh("api", f"repos/{repo}/compare/{earlier}...{sha}", check=False)
+    try:
+        rows = json.loads(out or "{}")
+    except ValueError:
+        return []
+    if not isinstance(rows, dict):
+        return []
+    return [str(row.get("filename") or "") for row in rows.get("files") or []
+            if row.get("filename")]
 
 
 def _removed_since(item: dict, repo: str, earlier: str, sha: str) -> str:
@@ -1151,6 +1227,13 @@ def _removed_since(item: dict, repo: str, earlier: str, sha: str) -> str:
         definition = re.compile(r"(?:async\s+)?(?:def|class)\s+" + re.escape(name) + r"\b")
         if not definition.search(before) or re.search(
                 r"\b" + re.escape(name) + r"\b", after):
+            continue
+        # A rename or a move to another file keeps the code, so the finding still
+        # has something to answer for; only a name that exists nowhere in the head
+        # is gone. Scanning every changed file keeps the check local to one call.
+        elsewhere = " ".join(head_text(repo, sha, other)
+                             for other in _changed_paths(repo, earlier, sha))
+        if re.search(r"\b" + re.escape(name) + r"\b", elsewhere):
             continue
         # A rename keeps the body and only changes the name, so the finding still
         # has something to answer for; only a removed definition is answered.
@@ -1239,7 +1322,7 @@ def _refuted(item: dict, comments: list[dict], diff_text: str) -> str:
             if code not in body:
                 continue
             for stem in stems:
-                if code.startswith(stem) or stem in code:
+                if code.startswith(stem):
                     return ("the author quoted the line this pull request removes: "
                             + code[:80])
     return ""

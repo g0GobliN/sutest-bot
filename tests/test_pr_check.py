@@ -350,6 +350,14 @@ class RepeatsSettled(unittest.TestCase):
                            'is never reached from a test.'}
         self.assertFalse(prcheck._repeats_settled(item, [self.settled()]))
 
+    def test_a_similar_wording_about_other_code_is_not_a_repeat(self):
+        """Same complaint shape, different code: the report has to survive."""
+        item = {"where": "pr-check:2050",
+                "problem": "The guard `if posted and not args.force_review:` now fires "
+                "on every plain rerun and hides the report.",
+                "fix": "restore"}
+        self.assertFalse(prcheck._repeats_settled(item, [self.settled()]))
+
     def test_an_open_finding_settles_nothing(self):
         carried = self.settled()
         carried["status"] = "still present"
@@ -484,6 +492,56 @@ class AnswerReopens(unittest.TestCase):
     def test_a_failed_read_reuses_the_report(self):
         with mock.patch.object(prcheck, "gh", lambda *a, **k: "not json"):
             self.assertFalse(prcheck._answered_since("o/r", "12", "2026-01-01T00:00:00Z"))
+
+
+class Instants(unittest.TestCase):
+    def test_an_offset_sorts_by_its_instant_not_its_text(self):
+        later_text_earlier_instant = prcheck._instant("2026-01-01T10:00:00+09:00")
+        earlier_text_later_instant = prcheck._instant("2026-01-01T02:00:00Z")
+        self.assertLess(later_text_earlier_instant, earlier_text_later_instant)
+
+    def test_a_stamp_is_stable(self):
+        self.assertEqual(prcheck._instant("2026-01-01T00:00:00Z"),
+                         prcheck._instant("2026-01-01T00:00:00Z"))
+
+    def test_an_unreadable_stamp_is_kept_as_text(self):
+        self.assertEqual(prcheck._instant("not a time"), "not a time")
+
+    def test_no_stamp_is_empty(self):
+        self.assertEqual(prcheck._instant(""), "")
+
+
+class AuthorComments(unittest.TestCase):
+    def rows(self):
+        return [
+            {"body": "the guard is fine", "author_association": "OWNER",
+             "created_at": "2026-01-02T00:00:00Z"},
+            {"body": "lgtm", "author_association": "NONE",
+             "created_at": "2026-01-02T00:00:00Z"},
+            {"body": "**BOT-REVIEW** — verdict **PASS**", "author_association": "OWNER",
+             "created_at": "2026-01-02T00:00:00Z"},
+            {"body": "", "author_association": "MEMBER",
+             "created_at": "2026-01-02T00:00:00Z"},
+        ]
+
+    def test_only_a_trusted_persons_words_count(self):
+        with mock.patch.object(prcheck, "gh", lambda *a, **k: json.dumps(self.rows())):
+            found = prcheck._author_comments("o/r", "12")
+        self.assertEqual([row["body"] for row in found], ["the guard is fine"])
+
+    def test_a_since_cutoff_drops_older_comments(self):
+        with mock.patch.object(prcheck, "gh", lambda *a, **k: json.dumps(self.rows())):
+            found = prcheck._author_comments("o/r", "12",
+                                             since=prcheck._instant("2026-01-03T00:00:00Z"))
+        self.assertEqual(found, [])
+
+    def test_a_failed_read_is_an_empty_list(self):
+        with mock.patch.object(prcheck, "gh", lambda *a, **k: "not json"):
+            self.assertEqual(prcheck._author_comments("o/r", "12"), [])
+
+    def test_a_person_answering_still_reopens_the_pass(self):
+        with mock.patch.object(prcheck, "gh", lambda *a, **k: json.dumps(self.rows())):
+            self.assertTrue(prcheck._answered_since("o/r", "12", "2026-01-01T00:00:00Z"))
 
 
 class Prompt(unittest.TestCase):
