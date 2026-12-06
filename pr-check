@@ -1805,9 +1805,6 @@ def render_pass(report: Report) -> str:
     return "\n".join(lines)
 
 
-_MISSED: dict[tuple[str, str], dict[str, list[int]]] = {}
-
-
 def _thread_note(report: Report) -> str:
     """A line for the findings whose line is not part of the change.
 
@@ -1816,15 +1813,12 @@ def _thread_note(report: Report) -> str:
     problem look like a display quirk; the table says so instead.
     """
     changed = changed_lines(report)
-    _MISSED.clear()
     missed = []
     for finding in report.findings:
         path, _, hint = finding.where.rpartition(":")
         line = int(hint) if hint.isdigit() else 0
         if line and line not in changed.get(path or finding.where, set()):
             missed.append(finding)
-            key = (str(report.pr.get("number") or ""), finding.where)
-            _MISSED.setdefault(key, {}).setdefault(path or finding.where, []).append(line)
     if not missed:
         return ""
     places = ", ".join("`" + finding.where + "`" for finding in missed[:4])
@@ -2410,9 +2404,6 @@ def inline_comments(
     comments: list[tuple[Finding, dict]] = []
     seen: set[str] = set()
     for finding in report.findings:
-        # Reset per finding: a note that a finding sits near this line belongs to
-        # that finding alone, so the next one must not inherit it.
-        apart = ""
         if len(comments) >= MAX_INLINE:
             continue
         if finding.threaded:
@@ -2422,20 +2413,11 @@ def inline_comments(
             continue
         path, line = match.group("path"), int(match.group("line"))
         if line not in changed.get(path, set()):
-            # Not an added line, so there is nothing to attach a comment to. When
-            # the nearest added line in the same file was remembered, the finding
-            # is filed there instead of vanishing from the threads.
-            near = _MISSED.get((str(report.pr.get("number") or ""), finding.where), {})
-            candidates = [n for n in (changed.get(path) or set()) if abs(n - line) <= 30]
-            if not (candidates and near):
-                continue
-            # Close enough to be the same region of the file: the comment opens on
-            # the nearest added line and says which line it is really about, so the
-            # problem is not pinned on code this change introduces.
-            nearby = line
-            line = min(candidates, key=lambda n: (abs(n - line), n))
-            apart = (f" (about line {nearby}, which this pull request does not change)")
-        body = (f"**{finding.severity}** — {finding.problem}{apart}\n\n"
+            # Not an added line, so nothing can be attached to it. Filing it on a
+            # nearby added line would read as a problem with that line, which is a
+            # different claim; the table names it instead (see _thread_note).
+            continue
+        body = (f"**{finding.severity}** — {finding.problem}\n\n"
                 f"→ {finding.fix}")[:1500]
         key = _body_key(body)
         if key in posted_bodies or key in seen:
@@ -2580,6 +2562,12 @@ def review(args) -> int:
             reason = _named_removed(item, whole, head_text(repo, sha, cited))
         if not reason:
             reason = _removed_since(item, repo, previous_commit, sha, moved)
+            if not reason and previous_commit and moved is None and _symbols(item):
+                # The move question could not be answered. Staying quiet would
+                # read as "the name survives", which is the opposite of what an
+                # unreadable compare tells us.
+                print(f"could not read the changed paths, so `{item['where']}` "
+                      "keeps its round", file=sys.stderr)
         if reason:
             settled.append({**item, "reason": reason})
         else:
