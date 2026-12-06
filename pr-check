@@ -211,7 +211,7 @@ def collect(number: str | None) -> Report:
     args += [
         "--json",
         "number,title,state,isDraft,mergeable,mergeStateStatus,reviewDecision,body,"
-        "additions,deletions,changedFiles,headRefName,baseRefName,url,author",
+        "additions,deletions,changedFiles,headRefName,headRefOid,baseRefName,url,author",
     ]
     report.pr = gh_json(*args)
     report.checks = [c for c in checks_of(number)
@@ -1801,6 +1801,34 @@ def render_pass(report: Report) -> str:
     return "\n".join(lines)
 
 
+_MISSED: dict[tuple[str, str], dict[str, list[int]]] = {}
+
+
+def _thread_note(report: Report) -> str:
+    """A line for the findings whose line is not part of the change.
+
+    An inline comment needs an added line. A finding about code the pull request
+    does not change has nowhere to attach, and dropping it silently made a real
+    problem look like a display quirk; the table says so instead.
+    """
+    changed = changed_lines(report)
+    missed = []
+    for finding in report.findings:
+        path, _, hint = finding.where.rpartition(":")
+        line = int(hint) if hint.isdigit() else 0
+        if line and line not in changed.get(path or finding.where, set()):
+            missed.append(finding)
+            key = (str(report.pr.get("number") or ""), finding.where)
+            _MISSED.setdefault(key, {}).setdefault(path or finding.where, []).append(line)
+    if not missed:
+        return ""
+    places = ", ".join("`" + finding.where + "`" for finding in missed[:4])
+    more = " and more" if len(missed) > 4 else ""
+    return ("Inline comments are filed on the lines this pull request adds. "
+            f"{places}{more} describe code the change does not touch, so they stay "
+            "in the table.")
+
+
 def render(report: Report) -> str:
     pr = report.pr
     report.findings = dedupe_findings(report.findings)
@@ -1871,6 +1899,11 @@ def render(report: Report) -> str:
         out.append("```")
 
     notes = [n for n in report.notes if not n.startswith("code review:")]
+    # Only a report with a pull request can answer which lines are added; a report
+    # rendered without one (an offline dry run) has no diff to compare against.
+    thread_note = _thread_note(report) if report.pr.get("number") and report.pr.get("headRefOid") else ""
+    if thread_note:
+        notes.insert(0, thread_note)
     if notes:
         out.append("")
         out.append("**Notes**")
@@ -2381,7 +2414,15 @@ def inline_comments(
             continue
         path, line = match.group("path"), int(match.group("line"))
         if line not in changed.get(path, set()):
-            continue
+            # Not an added line, so there is nothing to attach a comment to. When
+            # the nearest added line in the same file was remembered, the finding
+            # is filed there instead of vanishing from the threads.
+            near = _MISSED.get((str(report.pr.get("number") or ""), finding.where), {})
+            candidates = changed.get(path) or set()
+            if candidates and near:
+                line = min(candidates, key=lambda n: (abs(n - line), n))
+            else:
+                continue
         body = (f"**{finding.severity}** — {finding.problem}\n\n"
                 f"→ {finding.fix}")[:1500]
         key = _body_key(body)
@@ -2440,9 +2481,8 @@ def post_review(report: Report, repo: str, number: str, sha: str) -> str:
         payload.pop("comments", None)
         ok, message = _gh_api_post(f"repos/{repo}/pulls/{number}/reviews", payload)
         if ok:
-            # The table carried them, so they have had their round.
-            for finding, _comment in pairs:
-                finding.threaded = True
+            # No thread went out, so the findings stay unthreaded and the next
+            # round can still try: a rejected line is not a posted comment.
             _POSTED_CACHE.clear()
             return f"posted {event} review (summary only — inline comments rejected: {message})"
     if not ok:

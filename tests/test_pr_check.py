@@ -544,6 +544,35 @@ class AuthorComments(unittest.TestCase):
             self.assertTrue(prcheck._answered_since("o/r", "12", "2026-01-01T00:00:00Z"))
 
 
+class ThreadNote(unittest.TestCase):
+    def test_a_finding_outside_the_change_says_so(self):
+        report = prcheck.Report()
+        report.add("low", "pr-check:900", "a note on untouched code", "keep it")
+        with mock.patch.object(prcheck, "changed_lines", lambda r: {"pr-check": {10}}):
+            note = prcheck._thread_note(report)
+        self.assertIn("`pr-check:900`", note)
+        self.assertIn("stay", note)
+
+    def test_a_finding_inside_the_change_needs_no_note(self):
+        report = prcheck.Report()
+        report.add("low", "pr-check:10", "a note on added code", "keep it")
+        with mock.patch.object(prcheck, "changed_lines", lambda r: {"pr-check": {10}}):
+            self.assertEqual(prcheck._thread_note(report), "")
+
+
+class NearestAddedLine(unittest.TestCase):
+    def test_a_finding_off_the_added_set_moves_to_the_nearest_line(self):
+        report = prcheck.Report()
+        report.pr = {"number": 12, "headRefOid": "abc"}
+        report.add("low", "pr-check:900", "p", "f")
+        prcheck._MISSED.clear()
+        with mock.patch.object(prcheck, "changed_lines", lambda r: {"pr-check": {10, 890}}), \
+             mock.patch.object(prcheck, "own_inline_comments", lambda repo, number: []):
+            prcheck._thread_note(report)
+            pairs = prcheck.inline_comments(report, "o/r", "12")
+        self.assertEqual([comment["line"] for _finding, comment in pairs], [890])
+
+
 class Prompt(unittest.TestCase):
     def _prompt(self, **overrides):
         parts = dict(pr={"number": 9, "title": "fix: x", "body": "body"},
