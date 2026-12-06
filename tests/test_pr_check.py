@@ -232,6 +232,19 @@ class InlineComments(unittest.TestCase):
         r = report(number=9, findings=[self.finding("a.py:10", threaded=True)])
         self.assertEqual(prcheck.inline_comments(r, "o/r", "9"), [])
 
+    def test_a_carried_finding_never_opens_a_second_thread(self):
+        """A finding the earlier round reported is carried already answered."""
+        r = report(number=9)
+        r.add("high", "a.py:10", "the same problem as last round", "fix it",
+              threaded=True)
+        self.assertEqual(prcheck.inline_comments(r, "o/r", "9"), [])
+
+    def test_two_findings_on_one_line_both_keep_their_thread(self):
+        r = report(number=9)
+        r.add("high", "a.py:10", "first problem", "fix it", threaded=True)
+        r.add("low", "a.py:10", "second problem", "fix that", threaded=True)
+        self.assertEqual(prcheck.inline_comments(r, "o/r", "9"), [])
+
     def test_a_body_already_on_the_pull_request_is_not_posted_again(self):
         earlier = "**high** — a defect\n\n→ fix it"
         with mock.patch.object(
@@ -299,6 +312,41 @@ class InlineComments(unittest.TestCase):
                 prcheck._POSTED_CACHE.clear()
                 self.assertEqual(len(prcheck.own_inline_comments("o/r", "1")), 1)
         prcheck._POSTED_CACHE.clear()
+
+
+class RepeatsSettled(unittest.TestCase):
+    def settled(self, where="pr-check:2035", problem=None):
+        return {"where": where, "status": "fixed",
+                "problem": problem or ('The guard `if posted["channel"] and not '
+                                       'args.force_review:` now fires on plain reruns.'),
+                "fix": "restore the condition"}
+
+    def test_the_same_problem_is_a_repeat(self):
+        item = {"where": "pr-check:2040",
+                "problem": 'The guard `if posted["channel"] and not args.force_review:` '
+                           'now fires on plain reruns.'}
+        self.assertTrue(prcheck._repeats_settled(item, [self.settled()]))
+
+    def test_a_shared_function_name_alone_is_not_a_repeat(self):
+        """Two findings can discuss one function and be unrelated."""
+        item = {"where": "pr-check:2050",
+                "problem": "`_refuted` grows without bound because every comment is "
+                           "kept in memory for the run.",
+                "fix": "cap the list"}
+        self.assertFalse(prcheck._repeats_settled(item, [self.settled()]))
+
+    def test_another_claim_about_the_same_line_is_not_a_repeat(self):
+        """A different problem in another file that happens to quote the same line."""
+        item = {"where": "tests/test_pr_check.py:2035",
+                "problem": 'The guard `if posted["channel"] and not args.force_review:` '
+                           'is never reached from a test.'}
+        self.assertFalse(prcheck._repeats_settled(item, [self.settled()]))
+
+    def test_an_open_finding_settles_nothing(self):
+        carried = self.settled()
+        carried["status"] = "still present"
+        item = {"where": "pr-check:2035", "problem": carried["problem"]}
+        self.assertFalse(prcheck._repeats_settled(item, [carried]))
 
 
 class Reuse(unittest.TestCase):

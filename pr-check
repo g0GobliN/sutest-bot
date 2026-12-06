@@ -1021,8 +1021,9 @@ def _repeats_settled(item: dict, carried: list[dict]) -> bool:
 
     The model re-derives a refuted sentence from the code the pull request replaced
     and reports it again as new. Answering it a second time only keeps the thread
-    open, so the repeat is dropped — but the test is the claim, not the kind of code
-    it mentions, so a finding about something else survives.
+    open, so the repeat is dropped. The identity is the problem itself, or the same
+    argued line in the same file: one shared function name is not enough, because
+    two findings can discuss one function and be about different problems.
     """
     answered = [entry for entry in carried if entry.get("status") == "fixed"]
     if not answered:
@@ -1030,11 +1031,18 @@ def _repeats_settled(item: dict, carried: list[dict]) -> bool:
     key = _problem_key(str(item.get("problem") or ""))
     if any(_problem_key(str(entry.get("problem") or "")) == key for entry in answered):
         return True
-    spans = set(_code_spans(str(item.get("problem") or "") + " "
-                            + str(item.get("fix") or "")))
+    path = str(item.get("where") or "").rpartition(":")[0]
+    spans = {span for span in _code_spans(str(item.get("problem") or "") + " "
+                                          + str(item.get("fix") or ""))
+             if len(span) >= 40}
+    if not spans:
+        return False
     for entry in answered:
-        said = set(_code_spans(str(entry.get("problem") or "") + " "
-                               + str(entry.get("fix") or "")))
+        if str(entry.get("where") or "").rpartition(":")[0] != path:
+            continue
+        said = {span for span in _code_spans(str(entry.get("problem") or "") + " "
+                                             + str(entry.get("fix") or ""))
+                if len(span) >= 40}
         if spans & said:
             return True
     return False
@@ -1470,10 +1478,11 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
                 print(f"dropped a carried finding whose fix asks for nothing: "
                       f"{item['where']}", file=sys.stderr)
                 continue
-            # Whether it already has a thread is decided by the posting step from
-            # what is actually on the pull request, not assumed here: the previous
-            # round may never have posted this one.
-            report.add(item["severity"], item["where"], item["problem"], item["fix"])
+            # A carried finding already had its round: it stays in the table and
+            # opens no second thread. Re-posting a claim the author has already read
+            # is what buried one pull request under more than a hundred comments.
+            report.add(item["severity"], item["where"], item["problem"], item["fix"],
+                       threaded=True)
             unfixed += 1
     seen = {f.where + "|" + f.problem for f in report.findings}
     carried = {_problem_key(item["problem"]) for item in report.carried}
@@ -2218,20 +2227,23 @@ def post_review(report: Report, repo: str, number: str, sha: str) -> str:
     body = render(report) + "\n\n" + REVIEW_STAMP.format(sha=sha)
     pairs = inline_comments(report, repo, number)
     comments = [comment for _, comment in pairs]
-    for finding, _comment in pairs:
-        finding.threaded = True
-    # The snapshot was read before this review posted, so forget it: a later round
-    # in the same process must see the threads this one just opened.
-    _POSTED_CACHE.clear()
     payload: dict = {"commit_id": sha, "body": body, "event": event}
     if comments:
         payload["comments"] = comments
     ok, message = _gh_api_post(f"repos/{repo}/pulls/{number}/reviews", payload)
+    if ok:
+        # Only the findings whose thread really went out are marked, and the cache
+        # is dropped after the post: a later round in this process must see the
+        # threads this one opened, and a rejected post must be able to try again.
+        for finding, _comment in pairs:
+            finding.threaded = True
+        _POSTED_CACHE.clear()
     if not ok and comments:
         # A line outside the diff rejects the whole review; keep the summary.
         payload.pop("comments", None)
         ok, message = _gh_api_post(f"repos/{repo}/pulls/{number}/reviews", payload)
         if ok:
+            _POSTED_CACHE.clear()
             return f"posted {event} review (summary only — inline comments rejected: {message})"
     if not ok:
         fallback = create_comment(repo, number, body)
