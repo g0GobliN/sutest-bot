@@ -1398,6 +1398,9 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
         other_review_comments(repo, number) if repo and number else [])
     try:
         diff_text = diff_text or gh("pr", "diff", str(report.pr.get("number")))
+        # Kept before trimming: the settle checks below ask about the net change of
+        # the whole pull request, and trim_diff drops files nobody cited.
+        whole = diff_text
         if not increment and previous_commit:
             increment = changes_since(repo, previous_commit, sha)
         diff_text = trim_diff(diff_text, previous, MODEL_MAX_DIFF)

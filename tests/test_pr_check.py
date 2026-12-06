@@ -500,3 +500,31 @@ class RemovedByTheLastRound(unittest.TestCase):
         item = {"where": "a.py:1", "problem": "`helper` is unused.", "fix": "drop it"}
         with mock.patch.object(prcheck, "head_text", side_effect=["", "def helper(): pass"]):
             self.assertEqual(prcheck._removed_since(item, "o/r", "previous", "head"), "")
+
+
+class NewFindingsAreSettledToo(unittest.TestCase):
+    """The model re-derives a refuted claim; the settle checks must catch it again."""
+
+    def report(self):
+        report = prcheck.Report({"number": 12, "title": "t", "base": {"sha": "base"}})
+        report.files = {"pr-check": {"added": 1, "deleted": 1, "changes": 2}}
+        return report
+
+    def test_a_new_finding_quoting_a_deleted_line_is_carried_not_added(self):
+        item = {"where": "pr-check:2034",
+                "problem": ('The guard `if posted["channel"] and not args.force_review '
+                            'and not args.status:` is gone.'),
+                "fix": "restore it"}
+        with mock.patch.object(prcheck, "gh", return_value="diff"), \
+                mock.patch.object(prcheck, "trim_diff", side_effect=lambda t, *a, **k: t), \
+                mock.patch.object(prcheck, "model_review",
+                                  return_value=("s", [item], [], "")), \
+                mock.patch.object(prcheck, "_refuted", return_value=""), \
+                mock.patch.object(prcheck, "_deleted_here", return_value="deleted"), \
+                mock.patch.object(prcheck, "changes_since", return_value=""):
+            report = self.report()
+            prcheck.review_with_model(report, [], "o/r", "12", "head", "prev",
+                                      [], "", "")
+        self.assertEqual(report.findings, [])
+        self.assertEqual(len(report.carried), 1)
+        self.assertEqual(report.carried[0]["status"], "fixed")
