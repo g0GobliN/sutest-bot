@@ -460,12 +460,14 @@ class DeletedByTheChange(unittest.TestCase):
                 "fix": "split it"}
         self.assertEqual(self.run_with(item), "")
 
-    def test_a_removed_symbol_is_settled(self):
+    def test_a_removed_symbol_is_left_to_the_diff_checks(self):
+        # A name missing from the cited file can have moved, so this check answers
+        # only what it can prove: the sentence it quotes is gone.
         item = {"where": "pr-check:1884",
                 "problem": "`own_inline_bodies` fetches every comment.",
                 "fix": "cache it"}
         old = self.OLD + "def own_inline_bodies(repo, number):\n    return []\n"
-        self.assertIn("own_inline_bodies", self.run_with(item, old=old))
+        self.assertEqual(self.run_with(item, old=old), "")
 
     def test_an_added_symbol_is_not_settled(self):
         item = {"where": "pr-check:1884", "problem": "`_comment_key` truncates the body.",
@@ -510,8 +512,8 @@ class NewFindingsAreSettledToo(unittest.TestCase):
         report.files = {"pr-check": {"added": 1, "deleted": 1, "changes": 2}}
         return report
 
-    def test_a_new_finding_quoting_a_deleted_line_is_carried_not_added(self):
-        item = {"where": "pr-check:2034",
+    def test_a_new_finding_quoting_a_deleted_line_is_not_dropped_as_new(self):
+        item = {"where": "pr-check:2034", "severity": "high",
                 "problem": ('The guard `if posted["channel"] and not args.force_review '
                             'and not args.status:` is gone.'),
                 "fix": "restore it"}
@@ -519,12 +521,28 @@ class NewFindingsAreSettledToo(unittest.TestCase):
                 mock.patch.object(prcheck, "trim_diff", side_effect=lambda t, *a, **k: t), \
                 mock.patch.object(prcheck, "model_review",
                                   return_value=("s", [item], [], "")), \
-                mock.patch.object(prcheck, "_refuted", return_value=""), \
-                mock.patch.object(prcheck, "_deleted_here", return_value="deleted"), \
                 mock.patch.object(prcheck, "changes_since", return_value=""):
             report = self.report()
             prcheck.review_with_model(report, [], "o/r", "12", "head", "prev",
                                       [], "", "")
+        # It is reported, because nothing has answered it yet: a new claim is not
+        # settled from the same evidence that settles a carried one.
+        self.assertEqual(len(report.findings), 1)
+
+    def test_a_new_finding_that_repeats_an_answered_claim_is_dropped(self):
+        item = {"where": "pr-check:2034",
+                "problem": ('The guard `if posted["channel"] and not args.force_review '
+                            'and not args.status:` is gone.'),
+                "fix": "restore it"}
+        report = self.report()
+        report.carried.append({"where": "pr-check:1970", "status": "fixed",
+                               "problem": item["problem"], "fix": "restore",
+                               "severity": "high"})
+        with mock.patch.object(prcheck, "gh", return_value="diff"), \
+                mock.patch.object(prcheck, "trim_diff", side_effect=lambda t, *a, **k: t), \
+                mock.patch.object(prcheck, "model_review",
+                                  return_value=("s", [item], [], "")), \
+                mock.patch.object(prcheck, "changes_since", return_value=""):
+            prcheck.review_with_model(report, [], "o/r", "12", "head", "prev",
+                                      [], "", "")
         self.assertEqual(report.findings, [])
-        self.assertEqual(len(report.carried), 1)
-        self.assertEqual(report.carried[0]["status"], "fixed")

@@ -990,8 +990,7 @@ def _deleted_here(item: dict, repo: str, base_sha: str, sha: str) -> str:
     A finding describes the code it saw. When the sentence it quotes is in the file
     before the change and gone from the file after it, the finding is answered by
     the pull request itself; asking a later round the same question can only repeat
-    it. The same holds for a symbol: a finding that names a function the change
-    removed is about the version being replaced.
+    it.
     """
     where = str(item.get("where") or "")
     path = where.rpartition(":")[0] or where
@@ -1008,11 +1007,31 @@ def _deleted_here(item: dict, repo: str, base_sha: str, sha: str) -> str:
     if spans and all(span not in after for span in spans) \
             and any(span in before for span in spans):
         return "the sentence it quotes is deleted by this pull request"
-    for name in _symbols(item):
-        if re.search(r"\b" + re.escape(name) + r"\b", before) \
-                and not re.search(r"\b" + re.escape(name) + r"\b", after):
-            return f"the pull request removes `{name}`, which this finding names"
     return ""
+
+
+def _repeats_settled(item: dict, carried: list[dict]) -> bool:
+    """Whether a new finding restates a claim an earlier round already answered.
+
+    The model re-derives a refuted sentence from the code the pull request replaced
+    and reports it again as new. Answering it a second time only keeps the thread
+    open, so the repeat is dropped — but the test is the claim, not the kind of code
+    it mentions, so a finding about something else survives.
+    """
+    answered = [entry for entry in carried if entry.get("status") == "fixed"]
+    if not answered:
+        return False
+    key = _problem_key(str(item.get("problem") or ""))
+    if any(_problem_key(str(entry.get("problem") or "")) == key for entry in answered):
+        return True
+    spans = set(_code_spans(str(item.get("problem") or "") + " "
+                            + str(item.get("fix") or "")))
+    for entry in answered:
+        said = set(_code_spans(str(entry.get("problem") or "") + " "
+                               + str(entry.get("fix") or "")))
+        if spans & said:
+            return True
+    return False
 
 
 def _removed_since(item: dict, repo: str, earlier: str, sha: str) -> str:
@@ -1032,8 +1051,9 @@ def _removed_since(item: dict, repo: str, earlier: str, sha: str) -> str:
     if not before or not after:
         return ""
     for name in _symbols(item):
-        if re.search(r"\b" + re.escape(name) + r"\b", before) \
-                and not re.search(r"\b" + re.escape(name) + r"\b", after):
+        definition = re.compile(r"(?:async\s+)?(?:def|class)\s+" + re.escape(name) + r"\b")
+        if definition.search(before) and not re.search(
+                r"\b" + re.escape(name) + r"\b", after):
             return f"the last round removed `{name}`, which this finding names"
     return ""
 
@@ -1041,19 +1061,26 @@ def _removed_since(item: dict, repo: str, earlier: str, sha: str) -> str:
 def _named_removed(item: dict, diff_text: str, head: str) -> str:
     """The reason a finding is about code this pull request deletes outright.
 
-    When a finding names a function that appears only on deleted lines and in no
-    added line, and the file it cites no longer contains it, the finding describes a
-    version the change replaces. Saying so is checkable; asking a later round the
-    same question just repeats the sentence.
+    Only a definition counts. A finding that names a function whose definition the
+    change deletes, and that survives in no added line and in no copy of the cited
+    file, describes a version the change replaces; a name that merely appears as a
+    call can have moved into another file, so it is left alone. Saying which
+    definition is gone is checkable; asking a later round the same question repeats
+    the sentence.
     """
-    removed = [code for hunks in diff_hunks(diff_text).values()
-               for hunk in hunks for code in hunk["removed"]]
+    defs = [code for hunks in diff_hunks(diff_text).values()
+            for hunk in hunks for code in hunk["removed"]
+            if re.match(r"(?:async\s+)?(?:def|class)\s", code.lstrip())]
+    remainder = [code for hunks in diff_hunks(diff_text).values()
+                 for hunk in hunks for code in hunk["removed"]
+                 if code not in defs]
+    removed = defs
     added = [code for hunks in diff_hunks(diff_text).values()
              for hunk in hunks for code in hunk["added"]]
     if not removed:
         return ""
     gone = "\n".join(removed)
-    stays = "\n".join(added) + "\n" + head
+    stays = "\n".join(added + remainder) + "\n" + head
     for name in _symbols(item):
         if re.search(r"\b" + re.escape(name) + r"\b", gone) \
                 and not re.search(r"\b" + re.escape(name) + r"\b", stays):
@@ -1083,9 +1110,9 @@ def _refuted(item: dict, comments: list[dict], diff_text: str) -> str:
     same file that argues from that same line is answered — the code it describes is
     the code before the change, so there is nothing left to fix.
 
-    The finding does not have to quote the whole line. Two claims made from one
-    condition differ in where they stop quoting it, so a shared prefix of the removed
-    line is enough, and it keeps an unrelated finding in the same file out.
+    The finding has to quote the line it argues about. A shared prefix is not enough:
+    two findings can argue about different clauses of one long condition, and only the
+    clause the author quoted has been answered.
     """
     where = str(item.get("where") or "")
     path = where.rpartition(":")[0] or where
@@ -1107,9 +1134,7 @@ def _refuted(item: dict, comments: list[dict], diff_text: str) -> str:
             if code not in body:
                 continue
             for stem in stems:
-                if (code.startswith(stem)
-                        or _shared_prefix(code, stem) >= 40
-                        or stem in code):
+                if code.startswith(stem) or stem in code:
                     return ("the author quoted the line this pull request removes: "
                             + code[:80])
     return ""
@@ -1454,18 +1479,11 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
         key = item["where"] + "|" + item["problem"]
         if key in seen or _problem_key(item["problem"]) in carried:
             continue
-        reason = _refuted(item, comments, whole) if comments else ""
-        if not reason:
-            reason = _deleted_here(item, repo,
-                                   str((report.pr.get("base") or {}).get("sha") or ""), sha)
-        if not reason:
-            cited = str(item["where"]).rpartition(":")[0] or str(item["where"])
-            reason = _named_removed(item, whole, head_text(repo, sha, cited))
-        if not reason:
-            reason = _removed_since(item, repo, previous_commit, sha)
-        if reason:
-            report.carried.append({**item, "status": "fixed", "reason": reason})
-            print(f"settled a new finding with the same evidence: {item['where']}",
+        # Only a repeat of a claim an earlier round already answered is dropped
+        # here. Settling a brand-new finding from the same evidence would also
+        # settle one that correctly reports code this change should not delete.
+        if _repeats_settled(item, report.carried):
+            print(f"dropped a finding that repeats a settled one: {item['where']}",
                   file=sys.stderr)
             continue
         if _states_no_defect(item["problem"], item["fix"]):
