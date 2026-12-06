@@ -1016,34 +1016,38 @@ def _deleted_here(item: dict, repo: str, base_sha: str, sha: str) -> str:
     return ""
 
 
+def _words(text: str) -> set[str]:
+    """The words a claim is made of, for a restatement test."""
+    return {word for word in re.findall(r"[a-z_]{4,}", text.lower())}
+
+
 def _repeats_settled(item: dict, carried: list[dict]) -> bool:
     """Whether a new finding restates a claim an earlier round already answered.
 
     The model re-derives a refuted sentence from the code the pull request replaced
     and reports it again as new. Answering it a second time only keeps the thread
-    open, so the repeat is dropped. The identity is the problem itself, or the same
-    argued line in the same file: one shared function name is not enough, because
-    two findings can discuss one function and be about different problems.
+    open, so the repeat is dropped — but only a real restatement counts: the same
+    problem in the same file, or one whose wording is mostly the same words. Citing
+    one shared line is not enough, because two findings can argue different problems
+    about the same long condition, and dropping those loses real reports.
     """
     answered = [entry for entry in carried if entry.get("status") == "fixed"]
     if not answered:
         return False
     key = _problem_key(str(item.get("problem") or ""))
-    if any(_problem_key(str(entry.get("problem") or "")) == key for entry in answered):
-        return True
+    words = _words(str(item.get("problem") or ""))
     path = str(item.get("where") or "").rpartition(":")[0]
-    spans = {span for span in _code_spans(str(item.get("problem") or "") + " "
-                                          + str(item.get("fix") or ""))
-             if len(span) >= 40}
-    if not spans:
-        return False
     for entry in answered:
         if str(entry.get("where") or "").rpartition(":")[0] != path:
             continue
-        said = {span for span in _code_spans(str(entry.get("problem") or "") + " "
-                                             + str(entry.get("fix") or ""))
-                if len(span) >= 40}
-        if spans & said:
+        said_key = _problem_key(str(entry.get("problem") or ""))
+        if said_key == key:
+            return True
+        said = _words(str(entry.get("problem") or ""))
+        if not words or not said:
+            continue
+        shared = len(words & said) / len(words | said)
+        if shared >= 0.6:
             return True
     return False
 
@@ -1478,11 +1482,12 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
                 print(f"dropped a carried finding whose fix asks for nothing: "
                       f"{item['where']}", file=sys.stderr)
                 continue
-            # A carried finding already had its round: it stays in the table and
-            # opens no second thread. Re-posting a claim the author has already read
-            # is what buried one pull request under more than a hundred comments.
-            report.add(item["severity"], item["where"], item["problem"], item["fix"],
-                       threaded=True)
+            # Whether a thread already exists is decided by the posting step from
+            # the bodies actually on the pull request, not assumed here: a carried
+            # finding whose first post was rejected still needs its thread, and the
+            # body dedupe in ``inline_comments`` is what stops a repeat, whatever
+            # line the fix moved the code to.
+            report.add(item["severity"], item["where"], item["problem"], item["fix"])
             unfixed += 1
     seen = {f.where + "|" + f.problem for f in report.findings}
     carried = {_problem_key(item["problem"]) for item in report.carried}

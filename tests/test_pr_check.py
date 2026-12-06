@@ -232,18 +232,22 @@ class InlineComments(unittest.TestCase):
         r = report(number=9, findings=[self.finding("a.py:10", threaded=True)])
         self.assertEqual(prcheck.inline_comments(r, "o/r", "9"), [])
 
-    def test_a_carried_finding_never_opens_a_second_thread(self):
-        """A finding the earlier round reported is carried already answered."""
+    def test_a_carried_finding_whose_body_is_on_the_pull_request_posts_nothing(self):
+        """The body already there is what stops the repeat, not the mark."""
+        self.patches[1].stop()
+        self.patches[1] = mock.patch.object(
+            prcheck, "own_inline_comments",
+            lambda repo, number: [{"path": "a.py", "line": 3,
+                                   "body": "**high** — the same problem\n\n→ fix it"}])
+        self.patches[1].start()
         r = report(number=9)
-        r.add("high", "a.py:10", "the same problem as last round", "fix it",
-              threaded=True)
+        r.add("high", "a.py:10", "the same problem", "fix it")
         self.assertEqual(prcheck.inline_comments(r, "o/r", "9"), [])
 
-    def test_two_findings_on_one_line_both_keep_their_thread(self):
+    def test_a_carried_finding_that_never_posted_still_gets_its_thread(self):
         r = report(number=9)
-        r.add("high", "a.py:10", "first problem", "fix it", threaded=True)
-        r.add("low", "a.py:10", "second problem", "fix that", threaded=True)
-        self.assertEqual(prcheck.inline_comments(r, "o/r", "9"), [])
+        r.add("high", "a.py:10", "a problem only in the table so far", "fix it")
+        self.assertEqual(len(prcheck.inline_comments(r, "o/r", "9")), 1)
 
     def test_a_body_already_on_the_pull_request_is_not_posted_again(self):
         earlier = "**high** — a defect\n\n→ fix it"
@@ -326,6 +330,14 @@ class RepeatsSettled(unittest.TestCase):
                 "problem": 'The guard `if posted["channel"] and not args.force_review:` '
                            'now fires on plain reruns.'}
         self.assertTrue(prcheck._repeats_settled(item, [self.settled()]))
+
+    def test_a_new_claim_citing_its_own_code_is_not_a_repeat(self):
+        """Both findings quote one long line, but this one argues something else."""
+        item = {"where": "pr-check:2050",
+                "problem": 'The guard `if posted["channel"] and not args.force_review:` '
+                           'is never exercised by a test, so the next edit to it is blind.',
+                "fix": "add a test"}
+        self.assertFalse(prcheck._repeats_settled(item, [self.settled()]))
 
     def test_a_shared_function_name_alone_is_not_a_repeat(self):
         """Two findings can discuss one function and be unrelated."""
