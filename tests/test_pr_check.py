@@ -232,22 +232,18 @@ class InlineComments(unittest.TestCase):
         r = report(number=9, findings=[self.finding("a.py:10", threaded=True)])
         self.assertEqual(prcheck.inline_comments(r, "o/r", "9"), [])
 
-    def test_a_carried_finding_whose_body_is_on_the_pull_request_posts_nothing(self):
-        """The body already there is what stops the repeat, not the mark."""
-        self.patches[1].stop()
-        self.patches[1] = mock.patch.object(
-            prcheck, "own_inline_comments",
-            lambda repo, number: [{"path": "a.py", "line": 3,
-                                   "body": "**high** — the same problem\n\n→ fix it"}])
-        self.patches[1].start()
+    def test_a_carried_finding_never_posts_again(self):
+        """The table is the report for a finding that already had a round."""
         r = report(number=9)
-        r.add("high", "a.py:10", "the same problem", "fix it")
+        r.add("high", "a.py:10", "the same problem as last round", "fix it",
+              threaded=True)
         self.assertEqual(prcheck.inline_comments(r, "o/r", "9"), [])
 
-    def test_a_carried_finding_that_never_posted_still_gets_its_thread(self):
+    def test_two_findings_on_one_line_both_keep_their_thread(self):
         r = report(number=9)
-        r.add("high", "a.py:10", "a problem only in the table so far", "fix it")
-        self.assertEqual(len(prcheck.inline_comments(r, "o/r", "9")), 1)
+        r.add("high", "a.py:10", "a problem that is being reported now", "fix it")
+        r.add("high", "a.py:11", "a second problem, same round", "fix that")
+        self.assertEqual(len(prcheck.inline_comments(r, "o/r", "9")), 2)
 
     def test_a_body_already_on_the_pull_request_is_not_posted_again(self):
         earlier = "**high** — a defect\n\n→ fix it"
@@ -507,6 +503,15 @@ class DeletedByTheChange(unittest.TestCase):
     def run_with(self, item, old=OLD, new=NEW):
         with mock.patch.object(prcheck, "head_text", side_effect=[old, new]):
             return prcheck._deleted_here(item, "o/r", "base", "head")
+
+    def test_a_sentence_missing_from_the_head_but_not_deleted_settles_nothing(self):
+        """Moved or reworded code is not answered code."""
+        item = {"where": "a.py:10",
+                "problem": "the row says `the whole sentence that only exists before`"}
+        self.assertEqual(
+            prcheck._deleted_here(item, "o/r", "base1", "head1",
+                                  "diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n"
+                                  "@@ -1 +1 @@\n-old\n+new\n"), "")
 
     def test_a_quoted_sentence_that_the_change_deletes_is_settled(self):
         item = {"where": "pr-check:2035",

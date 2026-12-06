@@ -990,7 +990,8 @@ def _flat(text: object) -> str:
     return re.sub(r"\s+", " ", str(text or "")).strip()
 
 
-def _deleted_here(item: dict, repo: str, base_sha: str, sha: str) -> str:
+def _deleted_here(item: dict, repo: str, base_sha: str, sha: str,
+                  diff_text: str = "") -> str:
     """The reason a finding is about code this pull request deletes.
 
     A finding describes the code it saw. When the sentence it quotes is in the file
@@ -1010,10 +1011,23 @@ def _deleted_here(item: dict, repo: str, base_sha: str, sha: str) -> str:
     after = re.sub(r"\s+", " ", after).strip()
     text = " ".join(str(item.get(k) or "") for k in ("problem", "fix"))
     spans = _quoted_spans(text) + _code_spans(text)
-    if spans and all(span not in after for span in spans) \
-            and any(span in before for span in spans):
-        return "the sentence it quotes is deleted by this pull request"
-    return ""
+    if not spans:
+        return ""
+    if not all(span not in after for span in spans):
+        return ""
+    if not any(span in before for span in spans):
+        return ""
+    # A sentence missing from the head file can also have moved to another file, so
+    # the diff has to show it on a removed line of the cited path before the finding
+    # counts as answered. Without this a refactor that relocates code settles every
+    # finding that quotes it while the code it describes is still there to answer for.
+    if diff_text:
+        hunks = diff_hunks(diff_text).get(path) or []
+        removed = " ".join(line for hunk in hunks for line in hunk["removed"])
+        removed = re.sub(r"\s+", " ", removed).strip()
+        if removed and not any(span in removed for span in spans):
+            return ""
+    return "the sentence it quotes is deleted by this pull request"
 
 
 def _words(text: str) -> set[str]:
@@ -1482,12 +1496,14 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
                 print(f"dropped a carried finding whose fix asks for nothing: "
                       f"{item['where']}", file=sys.stderr)
                 continue
-            # Whether a thread already exists is decided by the posting step from
-            # the bodies actually on the pull request, not assumed here: a carried
-            # finding whose first post was rejected still needs its thread, and the
-            # body dedupe in ``inline_comments`` is what stops a repeat, whatever
-            # line the fix moved the code to.
-            report.add(item["severity"], item["where"], item["problem"], item["fix"])
+            # A thread belongs to the round that first reported the finding. From
+            # then on the table is the report: the item is listed every round until
+            # it is fixed, with the reason, and the author reads the same table. A
+            # second comment for one problem is what buried a pull request in more
+            # than a hundred of them, and rewording the problem is enough for the
+            # body dedupe to let it through, so the rule is stated here instead.
+            report.add(item["severity"], item["where"], item["problem"], item["fix"],
+                       threaded=True)
             unfixed += 1
     seen = {f.where + "|" + f.problem for f in report.findings}
     carried = {_problem_key(item["problem"]) for item in report.carried}
@@ -2201,6 +2217,10 @@ def inline_comments(
                 f"→ {finding.fix}")[:1500]
         key = _body_key(body)
         if key in posted_bodies or key in seen:
+            # The sentence is already on the pull request, on this line or on the
+            # one the fix moved it away from: the finding has its thread, so a later
+            # round must not open a second one for it.
+            finding.threaded = True
             continue
         if _comment_key(path, line, body) in posted_keys:
             continue
@@ -2314,7 +2334,7 @@ def review(args) -> int:
             continue
         reason = _refuted(item, comments, whole) if comments else ""
         if not reason and base_sha:
-            reason = _deleted_here(item, repo, base_sha, sha)
+            reason = _deleted_here(item, repo, base_sha, sha, whole)
         if not reason and whole:
             cited = str(item["where"]).rpartition(":")[0] or str(item["where"])
             reason = _named_removed(item, whole, head_text(repo, sha, cited))
