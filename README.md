@@ -106,8 +106,9 @@ reviewing. State lives in `~/.local/share/pr-reviewer/state.json`, the log in
 ## How often a pull request is reviewed
 
 Each review carries a hidden stamp with the head commit it judged, so the same commit
-is never reviewed twice — a re-run posts nothing. A new push gets a new review, and
-`--force-review` redoes the current commit on demand. The stamp is also how the tool
+is never reviewed twice — a re-run posts nothing and republishes the commit status the
+report already gave it, and only when that status is not the one the commit carries.
+A new push gets a new review, and `--force-review` redoes the current commit on demand. The stamp is also how the tool
 finds its own previous review, so it can refresh that comment instead of stacking new
 ones.
 

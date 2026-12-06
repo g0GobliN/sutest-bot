@@ -939,6 +939,10 @@ def _own_artifact(body: str) -> bool:
     )
 
 
+TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
+HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
 def _comment_row(item: dict, kind: str) -> dict | None:
     """One third-party comment as the review sees it, or None when unusable."""
     body = str(item.get("body") or "").strip()
@@ -961,8 +965,6 @@ def _comment_row(item: dict, kind: str) -> dict | None:
     }
 
 
-TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
-HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 def diff_hunks(diff_text: str) -> dict[str, list[dict]]:
@@ -2095,7 +2097,9 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--wait-seconds", type=float, default=600.0,
                         help="wait this long for running checks before writing the verdict")
     parser.add_argument("--status", action="store_true",
-                        help="publish a sutra-review commit status: pending while reviewing, then success/failure")
+                        help="publish the bot-review commit status: pending while reviewing, "
+                             "then success/failure. A head that already has a report keeps it: "
+                             "republish its verdict, never review it twice (use --force-review)")
     args = parser.parse_args(argv)
     global REPO
     REPO = (args.repo or "").strip()
