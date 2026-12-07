@@ -1176,6 +1176,21 @@ class NoChecksIsNotAHighFinding(unittest.TestCase):
         self.assertFalse(r.findings)
         self.assertTrue(any("could not be determined" in note for note in r.notes))
 
+    def test_an_empty_api_answer_is_unknown_not_zero(self):
+        with mock.patch.object(prcheck, "gh", return_value=""):
+            self.assertIsNone(prcheck.repo_has_workflows("o/r"))
+
+    def test_a_url_without_a_pull_does_not_describe_another_repository(self):
+        with mock.patch.object(prcheck, "REPO", "other/place"):
+            self.assertEqual(prcheck.repo_of(report(url="https://example.test/x")), "")
+            self.assertEqual(prcheck.repo_of(report()), "other/place")
+
+    def test_an_http_workflow_count_is_read(self):
+        with mock.patch.object(prcheck, "gh", return_value="2\n"):
+            self.assertTrue(prcheck.repo_has_workflows("o/r"))
+        with mock.patch.object(prcheck, "gh", return_value="0\n"):
+            self.assertFalse(prcheck.repo_has_workflows("o/r"))
+
 
 class TlsVerificationIsNotDisabled(unittest.TestCase):
     def test_verify_false_is_a_high_finding(self):
@@ -1183,6 +1198,11 @@ class TlsVerificationIsNotDisabled(unittest.TestCase):
         found = prcheck.python_findings("client.py", source, {2})
         self.assertTrue(any(severity == prcheck.HIGH and "TLS" in problem
                             for severity, _, problem, _ in found))
+
+    def test_a_non_http_verify_argument_is_not_a_tls_finding(self):
+        source = 'check(verify=False)\n'
+        found = prcheck.python_findings("client.py", source, {1})
+        self.assertFalse([f for f in found if "TLS" in f[2]])
 
 
 if __name__ == "__main__":
