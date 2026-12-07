@@ -50,12 +50,15 @@ pushed commit.
 ## Install
 
 ```bash
-cp sutest-bot sutest-watch ~/.local/bin/
-chmod +x ~/.local/bin/sutest-bot ~/.local/bin/sutest-watch
+cp sutest-bot sutest-watch sutest-tui ~/.local/bin/
+chmod +x ~/.local/bin/sutest-bot ~/.local/bin/sutest-watch ~/.local/bin/sutest-tui
 ```
 
 `sutest-watch` runs `~/.local/bin/sutest-bot`, so keep both in that directory or put it
 first on `PATH`.
+
+`sutest-tui` is the optional dashboard; it reads the same state and writes
+nothing. `sutest-tui --plain` prints every panel and exits, for pipes and logs.
 
 ## First run
 
@@ -104,6 +107,9 @@ sutest-watch remove owner/name                 # stop watching it
 sutest-watch pause owner/name                  # keep it registered, skip its reviews
 sutest-watch resume owner/name                 # review it again
 sutest-watch list                              # show the active repositories
+
+sutest-tui                                     # dashboard: projects, reviews, activity, doctor
+sutest-tui --plain                             # the same panels as text
 ```
 
 `add`, `remove`, `pause` and `resume` accept either `owner/name` or a folder
