@@ -6,6 +6,7 @@ import sys
 import contextlib
 import tempfile
 import unittest
+import unittest.mock as mock
 from pathlib import Path
 
 LOADER = importlib.machinery.SourceFileLoader(
@@ -240,3 +241,36 @@ class PassMentionsComments(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FailedCallIsNotAVerdict(unittest.TestCase):
+    """A failing `gh` call is an infrastructure error, never a review finding.
+
+    `raise SystemExit("msg")` exits 1, and 1 is this program's NEEDS_REVISION. The
+    watcher maps 1 to that verdict and records the head as reviewed, so one
+    failed API call published a defect verdict for a pull request nobody reviewed
+    and never retried it.
+    """
+
+    def test_a_failed_call_raises_gh_error_not_system_exit(self):
+        failed = mock.Mock(returncode=1, stdout="", stderr="boom")
+        with mock.patch.object(prcheck.subprocess, "run", return_value=failed):
+            with self.assertRaises(prcheck.GhError):
+                prcheck.gh("pr", "view", "12")
+
+    def test_a_failed_call_is_not_a_system_exit(self):
+        failed = mock.Mock(returncode=1, stdout="", stderr="boom")
+        with mock.patch.object(prcheck.subprocess, "run", return_value=failed):
+            try:
+                prcheck.gh("api", "user")
+            except SystemExit:  # pragma: no cover - the bug this pins
+                self.fail("a failed gh call raised SystemExit, which exits 1 = NEEDS_REVISION")
+            except prcheck.GhError:
+                pass
+            else:  # pragma: no cover
+                self.fail("a failed gh call did not raise")
+
+    def test_an_unchecked_call_still_returns_empty(self):
+        failed = mock.Mock(returncode=1, stdout="", stderr="boom")
+        with mock.patch.object(prcheck.subprocess, "run", return_value=failed):
+            self.assertEqual(prcheck.gh("api", "x", check=False), "")
