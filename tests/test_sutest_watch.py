@@ -217,6 +217,7 @@ class Lifecycle(unittest.TestCase):
         with mock.patch.object(watch, "active_repos", return_value=[]), \
                 mock.patch.object(watch, "discover_active", return_value=[]), \
                 mock.patch.object(watch, "paused_repos", return_value=[]), \
+                mock.patch.object(watch, "can_review", return_value=True), \
                 mock.patch.object(watch, "open_pulls", return_value=pulls), \
                 mock.patch.object(watch, "save_state"), \
                 mock.patch.object(watch, "review", side_effect=review or (lambda *a: "PASS")) as called:
@@ -254,6 +255,30 @@ class Lifecycle(unittest.TestCase):
         for _ in range(watch.FAIL_AFTER):
             self.run_pass(state, None)
         self.assertEqual(state, {})
+
+    def test_an_auto_discovered_repo_without_push_access_is_skipped(self):
+        state = {}
+        with mock.patch.object(watch, "active_repos", return_value=[]), \
+                mock.patch.object(watch, "discover_active", return_value=["upstream/repo"]), \
+                mock.patch.object(watch, "paused_repos", return_value=[]), \
+                mock.patch.object(watch, "can_review", return_value=False), \
+                mock.patch.object(watch, "open_pulls") as pulls, \
+                mock.patch.object(watch, "save_state"):
+            watch.pass_once(state, dry_run=False, limit=5, bots=False, hours=24,
+                            auto=True, issues=False)
+        self.assertFalse(pulls.called)
+
+    def test_a_pinned_repo_bypasses_the_push_check(self):
+        state = {}
+        with mock.patch.object(watch, "active_repos", return_value=["upstream/repo"]), \
+                mock.patch.object(watch, "discover_active", return_value=[]), \
+                mock.patch.object(watch, "paused_repos", return_value=[]), \
+                mock.patch.object(watch, "can_review", return_value=False), \
+                mock.patch.object(watch, "open_pulls", return_value=[]) as pulls, \
+                mock.patch.object(watch, "save_state"):
+            watch.pass_once(state, dry_run=False, limit=5, bots=False, hours=24,
+                            auto=False, issues=False)
+        self.assertTrue(pulls.called)
 
 
 if __name__ == "__main__":

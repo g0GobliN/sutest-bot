@@ -144,7 +144,7 @@ def default_config() -> dict:
                      "model": "deepseek/deepseek-v4.1-flash"},
         "workspace": {"roots": [str(HOME)], "discovery": True,
                       "activity_hours": 24, "interval": 120,
-                      "github_hosts": ["github.com"]},
+                      "github_hosts": ["github.com"], "require_push": True},
         "watch": {"limit": 5, "bots": False, "issues": True, "issue_limit": 3},
     }
 
@@ -188,6 +188,7 @@ def workspace_roots() -> list[Path]:
 MAX_POLLED_REPOS = 60  # a ceiling no realistic account reaches
 FAIL_AFTER = 3  # consecutive unreadable pull lists before a remembered repo is dropped
 _pull_failures: dict[str, int] = {}
+_push_access: dict[str, bool] = {}
 EXCLUDED = {
     "node_modules", ".venv", "venv", "__pycache__", ".cache", ".git",
     "dist", "build", ".next", ".nuxt", ".turbo", ".pytest_cache",
@@ -461,6 +462,22 @@ def open_pulls(repo: str) -> list[dict] | None:
     return [row for row in rows if isinstance(row, dict) and row.get("number")]
 
 
+def can_review(repo: str) -> bool:
+    """Auto-discovered repositories need push access.
+
+    Discovery walks the home directory, so it finds forks and upstream clones
+    the user can only read. Reviewing those would post on someone else's pull
+    request. An explicitly pinned repository is the user's decision and is not
+    filtered.
+    """
+    if repo in _push_access:
+        return _push_access[repo]
+    raw = gh("api", f"repos/{repo}", "--jq", ".permissions.push")
+    allowed = raw.strip() == "true"
+    _push_access[repo] = allowed
+    return allowed
+
+
 def is_bot(pull: dict) -> bool:
     author = pull.get("author") or {}
     login = str(author.get("login") or "")
@@ -564,6 +581,16 @@ def pass_once(state: dict, *, dry_run: bool, limit: int, bots: bool,
         for repo in discover_active(hours):
             if repo not in repos and repo not in paused:
                 repos.append(repo)
+    pinned = set(active_repos())
+    require_push = bool(workspace_config().get("require_push", True))
+    if require_push:
+        allowed = []
+        for repo in repos:
+            if repo in pinned or can_review(repo):
+                allowed.append(repo)
+            else:
+                log(f"skipping {repo}: no push access (pinned repositories bypass this)")
+        repos = allowed
     if not repos:
         log(f"no repository has a commit in the last {hours:g}h — nothing to watch")
         return 0

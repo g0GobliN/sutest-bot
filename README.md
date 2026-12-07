@@ -172,6 +172,12 @@ same remote. Generated directories (`node_modules`, `.venv`, `dist`, `build`, ca
 are skipped, symlinks are not followed, and a 5-minute cache keeps a 120-second pass
 from rescanning the tree.
 
+Automatic discovery only watches repositories the authenticated `gh` account can push
+to (`workspace.require_push`, default on). Walking a home directory finds forks and
+upstream clones too, and a review bot must never post on someone else's pull request.
+An explicitly pinned repository bypasses the check, because pinning is the user's
+decision.
+
 Activity means a recent commit or reflog entry, or uncommitted tracked work. A quiet
 repository with an open pull request stays in the rotation until that pull request is
 closed; then it is forgotten. `sutest-watch add|pause|resume|remove` remains for
