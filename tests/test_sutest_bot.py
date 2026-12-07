@@ -1311,14 +1311,15 @@ class Doctor(unittest.TestCase):
             self.assertEqual(result.status, prcheck.PASS)
             self.assertFalse(path.exists(), "--check must not create a lock file")
 
-    def test_a_leftover_lock_is_removed_only_when_fixing(self):
+    def test_a_leftover_lock_is_never_removed(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "reviewer.lock"
             path.write_text("", encoding="utf-8")
             self.assertEqual(prcheck._lock_held(path, fix=False).status, prcheck.WARNING)
             self.assertTrue(path.exists())
-            self.assertEqual(prcheck._lock_held(path, fix=True).status, prcheck.FIXED)
-            self.assertFalse(path.exists())
+            # Unlinking a free lock file races a watcher that already opened it.
+            self.assertEqual(prcheck._lock_held(path, fix=True).status, prcheck.WARNING)
+            self.assertTrue(path.exists())
 
 
 if __name__ == "__main__":

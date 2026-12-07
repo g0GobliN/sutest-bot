@@ -2210,25 +2210,18 @@ def _lock_held(path: pathlib.Path, fix: bool) -> Diagnosis:
         # Read-only: the file already exists, and `--check` must not create one.
         # A shared lock conflicts with the watcher's exclusive one without
         # taking the exclusive lock a starting watcher needs.
-        mode = fcntl.LOCK_EX if fix else fcntl.LOCK_SH
         with path.open("r", encoding="utf-8") as handle:
             try:
-                fcntl.flock(handle, mode | fcntl.LOCK_NB)
+                fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
                 return Diagnosis(str(path), PASS, "held by a running process")
-            if fix:
-                # Unlink while the exclusive lock is still held: a watcher
-                # cannot acquire the file between the probe and the removal.
-                path.unlink()
-                fcntl.flock(handle, fcntl.LOCK_UN)
-                return Diagnosis(str(path), FIXED,
-                                 "leftover lock file removed; no process held it")
             fcntl.flock(handle, fcntl.LOCK_UN)
     except (OSError, ImportError) as error:
         return Diagnosis(str(path), WARNING, f"cannot be checked: {error}")
-    # An unheld file does not block the next watcher: flock is released when the
-    # process exits, and the file is only a name. Remove it on request so a
-    # stopped run leaves nothing behind, but never call it a failure.
+    # Never remove it. A watcher that opened the same path before the unlink
+    # would lock the unlinked inode, a new watcher would create a fresh file,
+    # and both would run. An unheld file is only a name and does not block the
+    # next watcher; leaving it is the safe outcome.
     return Diagnosis(str(path), WARNING, "leftover file; no process holds it, so it does not block")
 
 
@@ -2241,6 +2234,9 @@ def _repos_file(path: pathlib.Path, fix: bool) -> Diagnosis:
             path.write_text("", encoding="utf-8")
         except OSError as error:
             return Diagnosis(str(path), FAIL, f"cannot create: {error}")
+        reread = _repos_file(path, fix=False)
+        if reread.status != PASS:
+            return Diagnosis(str(path), FAIL, f"created but unreadable: {reread.detail}")
         return Diagnosis(str(path), FIXED, "created empty")
     try:
         lines = [line.strip() for line in path.read_text(encoding="utf-8").splitlines()]
