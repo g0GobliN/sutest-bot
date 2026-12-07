@@ -117,11 +117,6 @@ class Summary(unittest.TestCase):
 
 
 class Panels(unittest.TestCase):
-    def test_the_model_id_is_read_from_the_reviewer_source(self):
-        text = 'MODEL_URL = "x"\nMODEL_ID = "deepseek/deepseek-v4.1-flash"\n'
-        self.assertEqual(tui.model_id(text), "deepseek/deepseek-v4.1-flash")
-        self.assertEqual(tui.model_id("no model here"), "unknown")
-
     def test_the_issues_panel_lists_triaged_issues(self):
         lines = tui.panel_lines("Issues", {"owner/name!7": "c" * 40})
         self.assertTrue(any("#7" in line for line in lines))
@@ -146,36 +141,36 @@ class Panels(unittest.TestCase):
             home = Path(tmp)
             (home / ".dsh").mkdir()
             credentials = home / ".dsh/.credentials.yaml"
-            old_home = tui.HOME
-            tui.HOME = home
+            config = home / "config.json"
+            config.write_text(
+                '{"provider": {"key_env": "SUTEST_TEST_KEY", '
+                f'"key_file": "{credentials}"}}}}', encoding="utf-8")
+            old = (tui.HOME, tui.CONFIG, tui.CREDENTIALS)
+            tui.HOME, tui.CONFIG, tui.CREDENTIALS = home, config, home / "credentials.json"
             try:
-                credentials.write_text("COMMANDCODE_API_KEY:\n", encoding="utf-8")
+                credentials.write_text("SUTEST_TEST_KEY:\n", encoding="utf-8")
                 self.assertFalse(tui.key_present())
-                credentials.write_text("# COMMANDCODE_API_KEY: abc\n", encoding="utf-8")
+                credentials.write_text("# SUTEST_TEST_KEY: abc\n", encoding="utf-8")
                 self.assertFalse(tui.key_present())
-                credentials.write_text("COMMANDCODE_API_KEY: abc\n", encoding="utf-8")
+                credentials.write_text("SUTEST_TEST_KEY: abc\n", encoding="utf-8")
                 self.assertTrue(tui.key_present())
             finally:
-                tui.HOME = old_home
+                tui.HOME, tui.CONFIG, tui.CREDENTIALS = old
 
-    def test_the_reviewer_source_is_read_from_a_sibling(self):
+    def test_the_key_variable_and_path_come_from_config(self):
         with tempfile.TemporaryDirectory() as tmp:
-            script = Path(tmp) / "sutest-bot"
-            script.write_text('MODEL_ID = "model/x"\n', encoding="utf-8")
-            old_file = tui.__file__
-            tui.__file__ = str(Path(tmp) / "sutest-tui")
+            config = Path(tmp) / "config.json"
+            config.write_text(
+                '{"provider": {"key_env": "MY_KEY", "key_file": "~/.creds/keys.yaml"}}',
+                encoding="utf-8")
+            old = tui.CONFIG
+            tui.CONFIG = config
             try:
-                self.assertEqual(tui.model_id(tui.reviewer_source()), "model/x")
+                name, path = tui.key_sources()
             finally:
-                tui.__file__ = old_file
-
-    def test_the_key_variable_and_path_come_from_the_reviewer_source(self):
-        source = ('def api_key(name: str = "MY_KEY"):\n'
-                  '    path = pathlib.Path.home() / ".creds" / "keys.yaml"\n')
-        with mock.patch.object(tui, "reviewer_source", return_value=source):
-            name, path = tui.key_sources()
+                tui.CONFIG = old
         self.assertEqual(name, "MY_KEY")
-        self.assertEqual(path, tui.HOME / ".creds" / "keys.yaml")
+        self.assertEqual(path, Path("~/.creds/keys.yaml").expanduser())
 
 
 if __name__ == "__main__":

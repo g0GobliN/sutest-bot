@@ -44,8 +44,8 @@ pushed commit.
 - Python 3.9 or newer. Both scripts use the standard library only.
 - The `gh` CLI, authenticated with a token that can read pull requests, post reviews,
   comments and commit statuses, and edit issues (`repo` scope on a classic token).
-- A model key is optional. Set `COMMANDCODE_API_KEY`, or leave it unset and only the
-  deterministic checks run. The key is never written to disk by these scripts.
+- An AI provider is optional. Configure one with `sutest-bot setup`; without a key only
+  the deterministic checks run. The key is never written to the repository or a log.
 
 ## Install
 
@@ -82,24 +82,99 @@ command to run.
 sutest-bot setup
 ```
 
-The wizard shows the two credentials the tool needs (`gh` authentication and an
-optional model key), asks for project folders, validates each as a Git checkout
-with a GitHub origin by calling `sutest-watch add`, and offers to install and
-start the `sutest-watch` user service. It never prints or stores the API key, and
-it leaves an existing service unit untouched.
+The wizard:
+
+1. shows `gh` authentication status;
+2. asks which API to use — a preset (CommandCode, OpenAI, Anthropic, DeepSeek, Groq,
+   OpenRouter) or a custom OpenAI/Anthropic-compatible endpoint;
+3. asks for the base URL, model id and key; a key can be exported instead of saved;
+4. asks where you keep your projects, with your home directory as the default;
+5. writes `~/.config/sutest-bot/config.json` and offers the watcher service.
+
+It never prints the key, and an existing service unit is never overwritten. A key
+entered interactively is saved only if you agree, to
+`~/.config/sutest-bot/credentials.json` with mode 600.
 
 For a scripted install, `--service` installs and starts the unit; an interactive
 run asks instead:
 
 ```bash
-sutest-bot setup --project ~/projects/example --service
-sutest-bot setup --project owner/name --service --interval 300
-sutest-bot setup --project ~/projects/example --dry-run
+sutest-bot setup --interface openai --provider-name Local \
+  --base-url http://localhost:11434/v1 --model llama3 --key-env LOCAL_KEY \
+  --workspace ~/projects --service
+sutest-bot setup --interface anthropic --model claude-sonnet-4-5 \
+  --key-env ANTHROPIC_API_KEY --workspace ~/projects --test-api --service
+sutest-bot setup --interface openai --base-url ... --model ... --dry-run
 ```
 
 `--no-service` registers projects without touching the service; `--yes` skips
 the interactive prompts; `--dry-run` validates each project and prints the plan
 without writing.
+
+## Provider configuration
+
+Any OpenAI-compatible chat-completions endpoint works, including OpenAI, DeepSeek,
+Groq, Together, OpenRouter, Mistral, Fireworks, Cerebras, SiliconFlow, a self-hosted
+gateway and local inference servers. Anthropic's native Messages API is supported as a
+second interface. A custom endpoint and model are always allowed; no provider list is
+exhaustive.
+
+The settings live in `~/.config/sutest-bot/config.json`:
+
+```json
+{
+  "provider": {
+    "name": "Local",
+    "interface": "openai",
+    "base_url": "http://localhost:11434/v1",
+    "model": "llama3",
+    "key_env": "LOCAL_KEY",
+    "key_file": "",
+    "headers": {},
+    "timeout": 120
+  },
+  "workspace": {
+    "roots": ["/path/to/projects"],
+    "discovery": true,
+    "activity_hours": 24,
+    "interval": 120
+  }
+}
+```
+
+No secret belongs in this file. The key is read from `key_env`, then
+`~/.config/sutest-bot/credentials.json`, then `key_file`. An installation with no
+configuration keeps using CommandCode with `COMMANDCODE_API_KEY` or
+`~/.dsh/.credentials.yaml`, so an upgrade does not change provider or model.
+
+```bash
+sutest-bot config show
+sutest-bot config provider --interface openai --base-url https://api.example/v1 \
+  --model model-id --key-env EXAMPLE_KEY
+sutest-bot config workspace add ~/work
+sutest-bot config workspace list
+```
+
+`sutest-bot doctor --test-api` makes one small request to the configured endpoint and
+model. Without it, Doctor validates the configuration only.
+
+An OpenAI-compatible endpoint is called at `<base_url>/chat/completions`, an Anthropic
+one at `<base_url>/messages`; a base URL that already ends in that path is used as is.
+Keys, custom headers and request bodies are never printed, including in error text.
+
+## Workspace and discovery
+
+`workspace.roots` defaults to the user's home directory. The watcher discovers Git
+repositories recursively, including nested projects and worktrees (a `.git` file),
+validates that the `origin` host is really GitHub, and deduplicates checkouts of the
+same remote. Generated directories (`node_modules`, `.venv`, `dist`, `build`, caches)
+are skipped, symlinks are not followed, and a 5-minute cache keeps a 120-second pass
+from rescanning the tree.
+
+Activity means a recent commit or reflog entry, or uncommitted tracked work. A quiet
+repository with an open pull request stays in the rotation until that pull request is
+closed; then it is forgotten. `sutest-watch add|pause|resume|remove` remains for
+explicit control, and `--no-auto` disables discovery.
 
 ## Usage
 
@@ -246,9 +321,9 @@ issue reads `bug, ready-for-agent, area:tests` instead of a lone status label.
 
 - Authentication is delegated: `gh` holds the GitHub token, and this project never reads
   or stores it.
-- The model provider's own names are used: the environment variable is
-  `COMMANDCODE_API_KEY` and the fallback file is `~/.dsh/.credentials.yaml`. (The
-  project's own data uses the `sutest-bot` paths below.) The key is never printed,
+- The key is read from the configured environment variable, then
+  `~/.config/sutest-bot/credentials.json` (mode 600), then the legacy
+  `~/.dsh/.credentials.yaml` for a CommandCode install. It is never printed,
   written to state, or included in a report, a log message or the dashboard.
 - The deterministic checks run locally. When a model pass runs, the configured endpoint
   receives the pull-request title and body, the diff, the cited files and the other
@@ -288,6 +363,13 @@ read from the `pr-reviewer` equivalents, and the first save writes the new path.
 
 - Inline comments can only be placed on lines the diff adds or removes; a finding
   elsewhere in a changed file is reported in the body instead.
+- Background service installation is implemented for systemd (Linux). On macOS and
+  Windows run `sutest-watch` under your own supervisor (launchd, Task Scheduler, or a
+  terminal); setup reports the unit as skipped rather than pretending it installed one.
+- Locking and config/data paths are platform-aware (`fcntl`/`msvcrt`, XDG on Linux,
+  `%APPDATA%`/`%LOCALAPPDATA%` on Windows). The automated tests run on Linux; the
+  Windows branches are unit-tested through the abstraction but not executed on Windows
+  in CI.
 - GitHub forbids approving a pull request you authored, so on your own pull requests the
   pass signal is the `bot-review` commit status, not an approval badge.
 - The deterministic checks are heuristics (credential patterns, conflict markers,

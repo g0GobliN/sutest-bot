@@ -31,19 +31,59 @@ from __future__ import annotations
 
 import argparse
 import os
-import fcntl
 import json
 import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 
 HOME = Path.home()
-STATE = HOME / ".local/share/sutest-bot/state.json"
-LOG = HOME / ".local/share/sutest-bot/reviewer.log"
-REPOS = HOME / ".config/sutest-bot/repos"
-PAUSED = HOME / ".config/sutest-bot/paused"
+
+try:
+    import fcntl
+except ImportError:  # native Windows
+    fcntl = None
+    import msvcrt
+
+
+def lock_exclusive(handle) -> None:
+    """Take a non-blocking exclusive lock on an open file, on any platform."""
+    if fcntl is not None:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return
+    handle.seek(0)
+    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+
+
+def user_config_dir() -> Path:
+    if os.name == "nt":
+        base = Path(os.environ.get("APPDATA") or HOME / "AppData" / "Roaming")
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config")
+    return base / "sutest-bot"
+
+
+def user_data_dir() -> Path:
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or HOME / "AppData" / "Local")
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local" / "share")
+    return base / "sutest-bot"
+
+
+def user_cache_dir() -> Path:
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or HOME / "AppData" / "Local")
+        return base / "sutest-bot" / "cache"
+    return Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache") / "sutest-bot"
+
+
+STATE = user_data_dir() / "state.json"
+LOG = user_data_dir() / "reviewer.log"
+REPOS = user_config_dir() / "repos"
+PAUSED = user_config_dir() / "paused"
 def default_check() -> Path:
     """Where the reviewer lives: PATH, then next to this interpreter, then ~/.local."""
     found = shutil.which("sutest-bot")
@@ -54,7 +94,7 @@ def default_check() -> Path:
 
 
 CHECK = default_check()
-LOCK_DIR = HOME / ".cache/sutest-bot"
+LOCK_DIR = user_cache_dir()
 
 # Every path this tool used before it was renamed. They are read, never written:
 # an upgrade must not look like a fresh install, or the watcher re-reviews every
@@ -92,7 +132,65 @@ def gh(*args: str) -> str:
     return proc.stdout
 
 
-ROOTS = HOME / "github_projects"
+CONFIG = user_config_dir() / "config.json"
+DISCOVERY_CACHE = user_cache_dir() / "discovery.json"
+
+
+def default_config() -> dict:
+    return {
+        "provider": {"name": "CommandCode", "interface": "openai",
+                     "base_url": "https://api.commandcode.ai/provider/v1",
+                     "model": "deepseek/deepseek-v4.1-flash"},
+        "workspace": {"roots": [str(HOME)], "discovery": True,
+                      "activity_hours": 24, "interval": 120,
+                      "github_hosts": ["github.com"]},
+        "watch": {"limit": 5, "bots": False, "issues": True, "issue_limit": 3},
+    }
+
+
+def _merged(base: dict, extra: object) -> dict:
+    out = dict(base)
+    if not isinstance(extra, dict):
+        return out
+    for key, value in extra.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _merged(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+def load_config() -> dict:
+    try:
+        saved = json.loads(CONFIG.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        saved = {}
+    return _merged(default_config(), saved)
+
+
+def workspace_config() -> dict:
+    return load_config()["workspace"]
+
+
+def workspace_roots() -> list[Path]:
+    roots: list[Path] = []
+    for raw in workspace_config().get("roots") or []:
+        try:
+            path = Path(str(raw)).expanduser().resolve()
+        except (OSError, RuntimeError):
+            continue
+        if path.is_dir() and path not in roots:
+            roots.append(path)
+    return roots or [HOME]
+
+
+EXCLUDED = {
+    "node_modules", ".venv", "venv", "__pycache__", ".cache", ".git",
+    "dist", "build", ".next", ".nuxt", ".turbo", ".pytest_cache",
+    "target", "vendor", ".tox", ".mypy_cache", ".ruff_cache",
+    "Library", "AppData", "Windows", "System", "snap", ".npm", ".cargo",
+    ".rustup", ".nvm", ".local", ".openclaw", "site-packages",
+}
 
 
 def git(*args: str, cwd: Path) -> str:
@@ -100,41 +198,131 @@ def git(*args: str, cwd: Path) -> str:
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
+def github_hosts() -> list[str]:
+    configured = workspace_config().get("github_hosts") or ["github.com"]
+    return [str(host).lower() for host in configured if str(host).strip()]
+
+
 def repo_name(url: str) -> str:
-    """``git@github.com:owner/name.git`` and ``https://github.com/owner/name`` both fit."""
+    """``owner/name`` when the URL really points at a configured GitHub host.
+
+    The host is parsed, not searched for in the text: a URL such as
+    ``https://evil.test/github.com/owner/name`` is not a GitHub remote.
+    """
     text = url.strip()
-    if text.endswith(".git"):
-        text = text[: -len(".git")]
-    if text.startswith("git@") and ":" in text:
-        text = text.split(":", 1)[1]
-    elif "github.com/" in text:
-        text = text.split("github.com/", 1)[1]
-    return text if text.count("/") == 1 else ""
+    if not text:
+        return ""
+    host = ""
+    path = ""
+    if "://" not in text:
+        # scp-like: git@host:owner/name.git
+        authority = text
+        if authority.startswith("git@"):
+            authority = authority[4:]
+        if ":" in authority:
+            host, _, path = authority.partition(":")
+        else:
+            return ""
+    else:
+        parsed = urllib.parse.urlparse(text)
+        host = parsed.hostname or ""
+        path = parsed.path.lstrip("/")
+    if path.endswith(".git"):
+        path = path[: -len(".git")]
+    host = host.lower()
+    if host not in github_hosts():
+        return ""
+    parts = [part for part in path.split("/") if part]
+    if len(parts) != 2:
+        return ""
+    owner, name = parts
+    if owner in (".", "..") or name in (".", ".."):
+        return ""
+    if not all(ch.isalnum() or ch in "_.-" for ch in owner + name):
+        return ""
+    return f"{owner}/{name}"
 
 
-def discover_active(hours: float, roots: Path = ROOTS) -> list[str]:
-    """Repositories with a commit younger than ``hours``, i.e. the work in progress."""
-    cutoff = time.time() - hours * 3600
-    found: list[str] = []
-    if not roots.is_dir():
-        return found
-    for child in sorted(roots.iterdir()):
-        if not (child / ".git").exists():
+def is_checkout(path: Path) -> bool:
+    """A normal checkout, a worktree (a ``.git`` file), or a submodule."""
+    marker = path / ".git"
+    return marker.is_dir() or marker.is_file()
+
+
+def work_is_recent(path: Path, cutoff: float) -> bool:
+    """Commits, reflog touches, or uncommitted tracked work count as activity."""
+    stamps: list[float] = []
+    for output in (git("log", "-1", "--all", "--format=%ct", cwd=path),
+                   git("reflog", "-1", "--format=%ct", cwd=path)):
+        try:
+            stamps.append(float(output))
+        except ValueError:
+            pass
+    if stamps and max(stamps) >= cutoff:
+        return True
+    # Builds and dependency installs touch files but not tracked content; the
+    # index and tracked diffs are safe signals, untracked files are not.
+    if git("status", "--porcelain", "--untracked-files=no", cwd=path):
+        return True
+    return False
+
+
+def discover_repos(roots: list[Path] | None = None) -> list[tuple[str, Path]]:
+    """Every checkout under the roots, recursively, deduplicated by remote."""
+    found: list[tuple[str, Path]] = []
+    seen_names: set[str] = set()
+    seen_dirs: set[str] = set()
+    for root in roots or workspace_roots():
+        if not root.is_dir():
             continue
-        stamps = []
-        for output in (git("log", "-1", "--all", "--format=%ct", cwd=child),
-                       git("reflog", "-1", "--format=%ct", cwd=child)):
-            try:
-                stamps.append(float(output))
-            except ValueError:
-                pass
-        # a checkout is being worked in when it was committed to or touched locally
-        if not stamps or max(stamps) < cutoff:
-            continue
-        name = repo_name(git("remote", "get-url", "origin", cwd=child))
-        if name and name not in found:
-            found.append(name)
+        for dirpath, dirnames, _ in os.walk(root, followlinks=False):
+            real = os.path.realpath(dirpath)
+            if real in seen_dirs:
+                dirnames[:] = []
+                continue
+            seen_dirs.add(real)
+            dirnames[:] = sorted(
+                name for name in dirnames
+                if name not in EXCLUDED
+                and not name.startswith(".")
+                and not os.path.islink(os.path.join(dirpath, name)))
+            current = Path(dirpath)
+            if not is_checkout(current):
+                continue
+            # A checkout is a boundary: do not descend into its own vendor or
+            # nested generated trees.
+            dirnames[:] = []
+            name = repo_name(git("remote", "get-url", "origin", cwd=current))
+            if name and name not in seen_names:
+                seen_names.add(name)
+                found.append((name, current))
     return found
+
+
+def discover_active(hours: float, roots: list[Path] | None = None) -> list[str]:
+    """Repositories with recent work, from a short-lived cache."""
+    roots = roots or workspace_roots()
+    signature = "|".join(str(root) for root in roots) + f"@{hours:g}"
+    now = time.time()
+    cache_allowed = not os.environ.get("SUTEST_NO_DISCOVERY_CACHE")
+    try:
+        cached = json.loads(DISCOVERY_CACHE.read_text(encoding="utf-8"))
+        if (cached.get("signature") == signature
+                and now - float(cached.get("time") or 0) < 300):
+            return [str(repo) for repo in cached.get("repos") or []]
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        pass
+    cutoff = now - hours * 3600
+    active = [name for name, path in discover_repos(roots) if work_is_recent(path, cutoff)]
+    if not cache_allowed:
+        return active
+    try:
+        DISCOVERY_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        DISCOVERY_CACHE.write_text(json.dumps(
+            {"signature": signature, "time": now, "repos": active}), encoding="utf-8")
+    except OSError:
+        pass
+    return active
 
 
 def active_repos() -> list[str]:
@@ -308,18 +496,22 @@ def review(repo: str, pull: dict, dry_run: bool) -> str:
     return verdict
 
 
-def reviewed_repos(state: dict, cap: int = 5) -> list[str]:
+def reviewed_repos(state: dict, cap: int | None = None) -> list[str]:
     """Repositories with a pull request this watcher already knows, newest key first.
 
     A pull request can stay open for days while the local checkout goes quiet, so a
     repository that was reviewed once keeps being watched for its open pull requests.
+    ``cap=None`` keeps every one: capping the list would silently stop polling the
+    pull requests past the cap.
     """
     found: list[str] = []
     for key in reversed(list(state)):
+        if "#" not in key:
+            continue
         repo = key.rsplit("#", 1)[0]
-        if "/" in repo and repo not in found:
+        if "/" in repo and "!" not in repo and repo not in found:
             found.append(repo)
-        if len(found) >= cap:
+        if cap is not None and len(found) >= cap:
             break
     return found
 
@@ -331,10 +523,15 @@ def pass_once(state: dict, *, dry_run: bool, limit: int, bots: bool,
     # the pinned list while being skipped by the discovery list.
     paused = set(paused_repos())
     repos = [repo for repo in active_repos() if repo not in paused]
+    # A repository with a pull request this watcher already knows stays in the
+    # rotation even after its local checkout goes quiet; it leaves when it has no
+    # open pull request left (the cleanup below).
+    for repo in reviewed_repos(state):
+        if repo not in repos and repo not in paused:
+            repos.append(repo)
     if auto:
-        # Only what is being worked on right now. A repository that was reviewed
-        # once is not kept in the rotation: reviews follow the work, not the
-        # history, and every extra repository costs an API call on every pass.
+        # Recent work adds repositories; the remembered set above keeps the ones
+        # with outstanding pull requests.
         for repo in discover_active(hours):
             if repo not in repos and repo not in paused:
                 repos.append(repo)
@@ -430,7 +627,7 @@ def single_instance():
         # acquire and exits.
         handle = open(path, "a")
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_exclusive(handle)
         except OSError:
             handle.close()
             for held in handles:
@@ -449,24 +646,41 @@ def main(argv: list[str]) -> int:
     parser.add_argument("repo", nargs="?",
                         help="owner/name or a project folder for add, remove, pause and resume")
     parser.add_argument("--once", action="store_true", help="run a single pass and exit")
-    parser.add_argument("--interval", type=int, default=120, help="seconds between passes")
-    parser.add_argument("--limit", type=int, default=5, help="pull requests per pass")
+    parser.add_argument("--interval", type=int, default=None,
+                        help="seconds between passes (config default 120)")
+    parser.add_argument("--limit", type=int, default=None,
+                        help="pull requests per pass (config default 5)")
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--bots", action="store_true", help="also review automated pull requests")
-    parser.add_argument("--active-hours", type=float, default=24.0,
+    parser.add_argument("--bots", action="store_true", default=None,
+                        help="also review automated pull requests")
+    parser.add_argument("--active-hours", type=float, default=None,
                         help="a checkout counts as a project being worked on when it has a commit this recent")
     parser.add_argument("--no-auto", action="store_true",
                         help="watch only the pinned list, never the checkouts with recent commits")
     parser.add_argument("--no-issues", action="store_true",
                         help="review pull requests only, never triage issues")
-    parser.add_argument("--issue-limit", type=int, default=3,
+    parser.add_argument("--issue-limit", type=int, default=None,
                         help="issues to triage per pass")
     args = parser.parse_args(argv)
+    workspace = workspace_config()
+    watch = load_config()["watch"]
+    hours = (args.active_hours if args.active_hours is not None
+             else float(workspace.get("activity_hours") or 24))
+    interval = (args.interval if args.interval is not None
+                else int(workspace.get("interval") or 120))
+    limit = (args.limit if args.limit is not None
+             else int(watch.get("limit") or 5))
+    bots = (args.bots if args.bots is not None else bool(watch.get("bots")))
+    issues = False if args.no_issues else bool(watch.get("issues", True))
+    issue_limit = (args.issue_limit if args.issue_limit is not None
+                   else int(watch.get("issue_limit") or 3))
 
     if args.command == "list":
         pinned = active_repos()
-        detected = [repo for repo in discover_active(args.active_hours) if repo not in pinned]
+        detected = [repo for repo in discover_active(hours) if repo not in pinned]
         paused = paused_repos()
+        for root in workspace_roots():
+            print(f"workspace {root}")
         if not pinned and not detected:
             print(f"no active repository (file: {REPOS})")
             return 0
@@ -475,7 +689,7 @@ def main(argv: list[str]) -> int:
             print(f"{mark:8} {repo}")
         for repo in detected:
             mark = "paused" if repo in paused else "detected"
-            print(f"{mark:8} {repo}  (commit within {args.active_hours:g}h)")
+            print(f"{mark:8} {repo}  (work within {hours:g}h)")
         return 0
     if args.command in {"check", "add", "remove", "pause", "resume"}:
         if not args.repo:
@@ -539,21 +753,21 @@ def main(argv: list[str]) -> int:
         log("another reviewer already holds the lock — this instance stays idle")
         return 0
     state = load_state()
-    auto = not args.no_auto
+    auto = (not args.no_auto) and bool(workspace.get("discovery", True))
     if args.once:
-        return pass_once(state, dry_run=args.dry_run, limit=args.limit, bots=args.bots,
-                         hours=args.active_hours, auto=auto, issues=not args.no_issues,
-                         issue_limit=args.issue_limit)
-    log(f"watching every {args.interval}s; pinned={', '.join(active_repos()) or 'none'}, "
-        f"auto=checkouts with a commit in the last {args.active_hours:g}h")
+        return pass_once(state, dry_run=args.dry_run, limit=limit, bots=bots,
+                         hours=hours, auto=auto, issues=issues,
+                         issue_limit=issue_limit)
+    log(f"watching every {interval}s; pinned={', '.join(active_repos()) or 'none'}, "
+        f"auto={'on' if auto else 'off'}, work within {hours:g}h")
     while True:
         try:
-            pass_once(state, dry_run=args.dry_run, limit=args.limit, bots=args.bots,
-                      hours=args.active_hours, auto=auto, issues=not args.no_issues,
-                      issue_limit=args.issue_limit)
+            pass_once(state, dry_run=args.dry_run, limit=limit, bots=bots,
+                      hours=hours, auto=auto, issues=issues,
+                      issue_limit=issue_limit)
         except Exception as error:  # noqa: BLE001 - a polling loop must survive one bad pass
             log(f"pass failed: {error}")
-        time.sleep(args.interval)
+        time.sleep(interval)
 
 
 if __name__ == "__main__":
