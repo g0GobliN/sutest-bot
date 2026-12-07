@@ -70,6 +70,19 @@ jobs:
           /tmp/installed/bin/sutest-bot --help >/dev/null
           /tmp/installed/bin/sutest-watch --help >/dev/null
           /tmp/installed/bin/sutest-tui --help >/dev/null
+          HOME=/tmp/installed-home /tmp/installed/bin/sutest-watch list >/dev/null
+          HOME=/tmp/installed-home /tmp/installed/bin/sutest-tui --plain >/dev/null
+      - name: The installed record contains the packaged scripts
+        run: |
+          python3 - <<'PY'
+          import glob, zipfile
+          wheel = glob.glob("dist/*.whl")[0]
+          record = zipfile.ZipFile(wheel).read(
+              next(n for n in zipfile.ZipFile(wheel).namelist()
+                   if n.endswith("RECORD"))).decode()
+          for command in ("sutest-bot", "sutest-watch", "sutest-tui"):
+              assert f"sutest_runner/{command}" in record, record
+          PY
       - name: The sdist carries the tests and public documents
         run: |
           tar -tzf dist/*.tar.gz | grep -q 'tests/test_sutest_bot.py'

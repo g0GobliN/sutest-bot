@@ -44,7 +44,16 @@ STATE = HOME / ".local/share/sutest-bot/state.json"
 LOG = HOME / ".local/share/sutest-bot/reviewer.log"
 REPOS = HOME / ".config/sutest-bot/repos"
 PAUSED = HOME / ".config/sutest-bot/paused"
-CHECK = Path(shutil.which("sutest-bot") or HOME / ".local/bin/sutest-bot")
+def default_check() -> Path:
+    """Where the reviewer lives: PATH, then next to this interpreter, then ~/.local."""
+    found = shutil.which("sutest-bot")
+    if found:
+        return Path(found)
+    beside = Path(sys.executable).with_name("sutest-bot")
+    return beside if beside.exists() else HOME / ".local/bin/sutest-bot"
+
+
+CHECK = default_check()
 LOCK_DIR = HOME / ".cache/sutest-bot"
 
 # Every path this tool used before it was renamed. They are read, never written:
