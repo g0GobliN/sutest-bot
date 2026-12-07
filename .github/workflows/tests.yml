@@ -40,7 +40,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: No conflict markers
         run: |
-          if git grep -nE '^(<<<<<<<|=======|>>>>>>>)' -- .; then
+          # Only the 7-character Git forms: a bare "=======" is also a valid
+          # Markdown setext underline and a table separator.
+          if git grep -nE '^(<<<<<<< |=======$|>>>>>>> )' -- .; then
             echo "conflict marker found" >&2
             exit 1
           fi
