@@ -2269,7 +2269,11 @@ def _repo_entry_ok(line: str) -> bool:
 def _gh_check() -> Diagnosis:
     if not shutil.which("gh"):
         return Diagnosis("GitHub CLI", FAIL, "gh is not on PATH; install it from cli.github.com")
-    proc = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True)
+    try:
+        proc = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True,
+                              timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return Diagnosis("GitHub CLI", WARNING, f"auth status could not be read: {error}")
     if proc.returncode != 0:
         return Diagnosis("GitHub CLI", FAIL, "not authenticated; run gh auth login")
     return Diagnosis("GitHub CLI", PASS, "installed and authenticated")
@@ -2278,10 +2282,13 @@ def _gh_check() -> Diagnosis:
 def _service_check() -> Diagnosis:
     if not shutil.which("systemctl"):
         return Diagnosis("watcher service", WARNING, "systemctl not found; run the watcher directly")
-    active = subprocess.run(["systemctl", "--user", "is-active", "sutest-watch.service"],
-                            capture_output=True, text=True)
-    enabled = subprocess.run(["systemctl", "--user", "is-enabled", "sutest-watch.service"],
-                             capture_output=True, text=True)
+    try:
+        active = subprocess.run(["systemctl", "--user", "is-active", "sutest-watch.service"],
+                                capture_output=True, text=True, timeout=10)
+        enabled = subprocess.run(["systemctl", "--user", "is-enabled", "sutest-watch.service"],
+                                 capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return Diagnosis("watcher service", WARNING, f"service state could not be read: {error}")
     if active.stdout.strip() == "active":
         return Diagnosis("watcher service", PASS, "sutest-watch.service is active")
     if enabled.stdout.strip() in ("enabled", "static"):
@@ -2292,7 +2299,11 @@ def _service_check() -> Diagnosis:
 
 
 def _model_key_check() -> Diagnosis:
-    if api_key():
+    try:
+        available = bool(api_key())
+    except Exception as error:  # noqa: BLE001 - a diagnostic must report, not crash
+        return Diagnosis("model key", WARNING, f"could not be read: {error}")
+    if available:
         return Diagnosis("model key", PASS, "COMMANDCODE_API_KEY is available (value not shown)")
     return Diagnosis("model key", WARNING,
                      "not set; deterministic checks still run, the model pass is skipped")
