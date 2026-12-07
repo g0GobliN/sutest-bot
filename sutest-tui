@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import curses
 import json
+import os
 import re
 import subprocess
 import sys
@@ -27,7 +28,7 @@ REPOS = HOME / ".config/sutest-bot/repos"
 PAUSED = HOME / ".config/sutest-bot/paused"
 LOG = HOME / ".local/share/sutest-bot/reviewer.log"
 
-TABS = ("Dashboard", "Projects", "Reviews", "Activity", "Doctor")
+TABS = ("Dashboard", "Projects", "Reviews", "Issues", "Activity", "Settings", "Doctor")
 
 # The exact marks `sutest-watch list` prints (its `list` branch sets
 # mark = "pinned" | "paused" | "detected" and formats it to eight columns).
@@ -160,6 +161,54 @@ def tail(path: Path, limit: int = 200) -> list[str]:
     return read_lines(path)[-limit:]
 
 
+def model_id(text: str) -> str:
+    """The model the reviewer names in its own source, without importing it."""
+    match = re.search(r'^MODEL_ID = "([^"]+)"', text, re.MULTILINE)
+    return match.group(1) if match else "unknown"
+
+
+def settings_lines() -> list[str]:
+    command = shutil_which("sutest-bot") or str(Path(__file__).resolve().with_name("sutest-bot"))
+    try:
+        model = model_id(Path(command).read_text(encoding="utf-8"))
+    except OSError:
+        model = "unknown"
+    key = "set" if key_present() else "not set"
+    unit = HOME / ".config/systemd/user/sutest-watch.service"
+    interval = "default"
+    try:
+        match = re.search(r"--interval\s+(\d+)", unit.read_text(encoding="utf-8"))
+        interval = f"{match.group(1)}s" if match else interval
+        unit_state = str(unit)
+    except OSError:
+        unit_state = f"not installed ({unit})"
+    return [
+        "Provider      CommandCode, OpenAI-compatible",
+        f"Model         {model}",
+        f"API key       {key} (COMMANDCODE_API_KEY; value never shown)",
+        f"Interval      {interval}",
+        f"Service unit  {unit_state}",
+        f"State         {STATE}",
+        f"Repos         {REPOS}",
+        f"Paused        {PAUSED}",
+        f"Log           {LOG}",
+        "",
+        "Change these with `sutest-bot setup`; this panel writes nothing.",
+    ]
+
+
+def key_present() -> bool:
+    """The same two sources the reviewer reads, without exposing either value."""
+    if os.environ.get("COMMANDCODE_API_KEY", "").strip():
+        return True
+    try:
+        return any(line.strip().startswith("COMMANDCODE_API_KEY:")
+                   for line in (HOME / ".dsh/.credentials.yaml").read_text(
+                       encoding="utf-8").splitlines())
+    except OSError:
+        return False
+
+
 def service_state() -> str:
     try:
         proc = subprocess.run(["systemctl", "--user", "is-active", "sutest-watch.service"],
@@ -195,7 +244,7 @@ def summary(state: dict) -> list[str]:
     paused = entries(PAUSED)
     reviews = review_rows(state)
     issues = issue_rows(state)
-    return [
+    lines = [
         "Sutra Bot Review — Your projects. Always reviewed.",
         "",
         f"Service      {service_state()}",
@@ -205,8 +254,11 @@ def summary(state: dict) -> list[str]:
         f"State        {STATE}",
         f"Log          {LOG}",
         "",
-        "Press r to refresh, q to quit, 1-5 or Tab for a panel.",
+        "Press r to refresh, q to quit, 1-7 or Tab for a panel.",
     ]
+    if not pinned:
+        lines.insert(4, "No project registered yet. Run: sutest-bot setup")
+    return lines
 
 
 def panel_lines(tab: str, state: dict, doctor: bool = True) -> list[str]:
@@ -225,11 +277,19 @@ def panel_lines(tab: str, state: dict, doctor: bool = True) -> list[str]:
             return ["No pull request reviewed yet."]
         width = max(len(repo) for repo, _, _ in rows)
         return [f"{repo:<{width}}  #{number:<6} {sha}" for repo, number, sha in rows]
+    if tab == "Issues":
+        rows = issue_rows(state)
+        if not rows:
+            return ["No issue triaged yet."]
+        width = max(len(repo) for repo, _, _ in rows)
+        return [f"{repo:<{width}}  #{number:<6} {sha}" for repo, number, sha in rows]
     if tab == "Activity":
         lines = tail(LOG, 500)
         return lines or ["No activity recorded yet."]
     if tab == "Doctor":
         return doctor_report() if doctor else ["Run `sutest-bot doctor --check` for the live report."]
+    if tab == "Settings":
+        return settings_lines()
     return []
 
 
@@ -291,7 +351,7 @@ def draw(stdscr, state: dict, active: int, offset: int, body: list[str]) -> None
             stdscr.addnstr(2 + row, 1, body[index], max(0, width - 2))
         except curses.error:
             break
-    footer = " q quit · j/k scroll · Tab/arrows switch · r refresh "
+    footer = " q quit · j/k scroll · Tab/arrows switch · 1-7 panels · r refresh "
     try:
         stdscr.addnstr(height - 1, 0, footer.ljust(width), width, curses.A_REVERSE)
     except curses.error:
@@ -323,7 +383,7 @@ def run(stdscr, state: dict) -> None:
             active = (active - 1) % len(TABS)
             offset = 0
             body = panel_lines(TABS[active], state)
-        elif ord("1") <= key <= ord("5"):
+        elif ord("1") <= key <= ord("7"):
             active = min(key - ord("1"), len(TABS) - 1)
             offset = 0
             body = panel_lines(TABS[active], state)

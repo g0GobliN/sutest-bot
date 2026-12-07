@@ -150,6 +150,15 @@ file, the lock owner, the watcher service and free disk space. Every line is
 warnings, and 2 for a failure, so a script can gate on it. It never deletes user
 data and never overwrites a valid configuration.
 
+## Dashboard
+
+`sutest-tui` reads the same state and writes nothing. Panels: **Dashboard**
+(service, counts, paths), **Projects** (pinned, paused, detected), **Reviews**
+(repository, PR, reviewed head), **Issues** (triaged issues), **Activity** (the
+watcher log), **Settings** (provider, model, key presence, interval, paths) and
+**Doctor**. Keys: `q` quit, `j`/`k` scroll, `g`/`G`, Tab/arrows and `1`-`7` for
+a panel, `r` refresh. `sutest-tui --plain` prints the data panels for pipes.
+
 ## Running it continuously
 
 A user unit keeps the watcher alive. `~/.config/systemd/user/sutest-watch.service`:
