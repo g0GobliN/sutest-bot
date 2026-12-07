@@ -1,0 +1,42 @@
+# Changelog
+
+All notable changes to this project are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
+adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- Public project documentation: security policy, contribution guide, code of
+  conduct, support guide, issue and pull-request templates.
+- CI on Python 3.9 through 3.13, a release workflow that attaches a source
+  archive to a tag, and Dependabot for GitHub Actions.
+- A deterministic check for `verify=False` on `requests`/`httpx` calls.
+
+### Changed
+
+- A round may report up to 12 findings (was 8); the inline thread cap stays at 6.
+- `python3 tests/test_sutest_bot.py` now runs every test class.
+
+### Fixed
+
+- A cancelled CI check is a note with a rerun hint, not a blocker: the job never
+  decided anything about the code and has no failure log.
+- An empty check rollup is no longer a high finding. Checks register late and
+  path filters can leave a pull request with none; the report asks whether the
+  repository defines a workflow and reports a low advisory only when it does
+  not.
+- A cancellation is no longer counted as a failure in the report or the model
+  prompt.
+
+## Pre-changelog (before 2026-12-07)
+
+The state this changelog starts from, recorded rather than dated as a release:
+
+- Pull-request review with deterministic checks, an optional model pass, one
+  report per head commit, and a `bot-review` commit status.
+- Issue triage with one role label, one type and one area.
+- `sutest-watch` polling for repositories with recent activity.
+- Migration from the pre-rename `pr-reviewer` state, log, lock and report
+  stamps.

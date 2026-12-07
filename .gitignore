@@ -1,2 +1,8 @@
 __pycache__/
 *.pyc
+.pytest_cache/
+.env
+.env.*
+!.env.example
+*.local.md
+.DS_Store
