@@ -2,6 +2,8 @@
 
 import importlib.machinery
 import importlib.util
+import contextlib
+import os
 import subprocess
 import sys
 import tempfile
@@ -14,6 +16,16 @@ SPEC = importlib.util.spec_from_loader("sutestwatch", LOADER)
 watch = importlib.util.module_from_spec(SPEC)
 sys.modules["sutestwatch"] = watch
 LOADER.exec_module(watch)
+
+
+@contextlib.contextmanager
+def working_directory(path):
+    previous = os.getcwd()
+    os.chdir(path)
+    try:
+        yield
+    finally:
+        os.chdir(previous)
 
 
 def git(cwd, *args):
@@ -62,7 +74,13 @@ class ProjectRegistration(unittest.TestCase):
             self.assertEqual(Path(root).resolve(), project.resolve())
 
     def test_a_plain_name_is_not_a_folder(self):
-        self.assertEqual(watch.project_repo("owner/name"), ("", ""))
+        with tempfile.TemporaryDirectory() as tmp, working_directory(tmp):
+            self.assertEqual(watch.project_repo("owner/name"), ("", ""))
+
+    def test_a_path_like_argument_is_recognised(self):
+        for value in ("/home/user/project", "~/project", "./project", "../project"):
+            self.assertTrue(watch.looks_like_path(value), value)
+        self.assertFalse(watch.looks_like_path("owner/name"))
 
     def test_a_folder_without_a_github_remote_has_a_root_but_no_name(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -82,6 +100,30 @@ class ProjectRegistration(unittest.TestCase):
                 self.assertIn("# repositories paused", path.read_text(encoding="utf-8"))
             finally:
                 watch.PAUSED = original
+
+    def test_watching_repos_excludes_paused_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repos = Path(tmp) / "repos"
+            paused = Path(tmp) / "paused"
+            old_repos, old_paused = watch.REPOS, watch.PAUSED
+            watch.REPOS, watch.PAUSED = repos, paused
+            try:
+                watch.write_repos(["owner/one", "owner/two"])
+                watch.write_paused(["owner/two"])
+                self.assertEqual(watch.watching_repos(), ["owner/one"])
+            finally:
+                watch.REPOS, watch.PAUSED = old_repos, old_paused
+
+    def test_saving_an_empty_paused_list_does_not_create_the_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paused = Path(tmp) / "paused"
+            old = watch.PAUSED
+            watch.PAUSED = paused
+            try:
+                watch.save_paused([])
+                self.assertFalse(paused.exists())
+            finally:
+                watch.PAUSED = old
 
 
 if __name__ == "__main__":
