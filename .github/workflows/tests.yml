@@ -11,7 +11,8 @@ permissions:
 
 jobs:
   unittest:
-    runs-on: ubuntu-latest
+    # 22.04 still carries a 3.9 runner image; ubuntu-latest dropped it.
+    runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
       matrix:
