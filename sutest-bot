@@ -758,6 +758,15 @@ HIGH_RISK_CALLS = {
 }
 
 
+def is_http_call(name: str) -> bool:
+    """Whether an unparsed callee belongs to requests or httpx.
+
+    The receiver module is the first segment, so a local helper with "requests"
+    in its name is not mistaken for the library.
+    """
+    return name.split(".")[0].split("(")[0] in ("requests", "httpx")
+
+
 def changed_lines(report: Report) -> dict[str, set[int]]:
     """Line numbers this pull request adds, per file, read from the unified diff."""
     diff = gh("pr", "diff", str(report.pr.get("number")))
@@ -855,10 +864,10 @@ def python_findings(path: str, source: str, changed: set[int]) -> list[tuple[str
                 hit(node.lineno, MEDIUM, "unpickling data from outside the process is unsafe",
                     "use a data format such as JSON")
             if short in ("get", "post", "put", "patch", "delete", "request") \
-                    and ("requests" in name or "httpx" in name) and "timeout" not in keywords:
+                    and is_http_call(name) and "timeout" not in keywords:
                 hit(node.lineno, MEDIUM, "the HTTP call has no timeout and can hang forever",
                     "pass timeout=")
-            if "requests" in name or "httpx" in name:
+            if is_http_call(name):
                 for keyword in node.keywords:
                     if keyword.arg == "verify" and isinstance(keyword.value, ast.Constant) \
                             and keyword.value.value is False:

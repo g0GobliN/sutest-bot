@@ -1220,6 +1220,16 @@ class TlsVerificationIsNotDisabled(unittest.TestCase):
         found = prcheck.python_findings("client.py", source, {1})
         self.assertFalse([f for f in found if "TLS" in f[2]])
 
+    def test_a_local_helper_with_http_in_its_name_is_not_an_http_library(self):
+        source = 'my_requests_wrapper(verify=False)\n'
+        found = prcheck.python_findings("client.py", source, {1})
+        self.assertFalse([f for f in found if "TLS" in f[2]])
+
+    def test_a_real_httpx_call_is_still_checked(self):
+        source = 'import httpx\nhttpx.Client().get("https://example.test", verify=False)\n'
+        found = prcheck.python_findings("client.py", source, {2})
+        self.assertTrue(any("TLS" in problem for _, _, problem, _ in found))
+
 
 if __name__ == "__main__":
     unittest.main()
