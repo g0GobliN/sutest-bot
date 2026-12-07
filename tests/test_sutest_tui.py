@@ -44,6 +44,20 @@ class Projects(unittest.TestCase):
         self.assertEqual(rows, [("owner/one", "pinned"), ("owner/two", "paused"),
                                 ("owner/three", "detected")])
 
+    def test_a_detected_repository_that_is_paused_is_paused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repos = Path(tmp) / "repos"
+            paused = Path(tmp) / "paused"
+            repos.write_text("", encoding="utf-8")
+            paused.write_text("owner/three\n", encoding="utf-8")
+            old_repos, old_paused = tui.REPOS, tui.PAUSED
+            tui.REPOS, tui.PAUSED = repos, paused
+            try:
+                rows = tui.project_rows(detected=["owner/three"])
+            finally:
+                tui.REPOS, tui.PAUSED = old_repos, old_paused
+        self.assertEqual(rows, [("owner/three", "paused")])
+
 
 class StateRows(unittest.TestCase):
     def test_reviews_are_newest_key_first(self):
@@ -58,6 +72,11 @@ class StateRows(unittest.TestCase):
     def test_an_unrelated_key_is_ignored(self):
         self.assertEqual(tui.review_rows({"plain": "x"}), [])
         self.assertEqual(tui.issue_rows({"owner/name#1": "x"}), [])
+
+    def test_a_key_with_both_markers_is_in_neither_panel(self):
+        both = {"owner/name#1!2": "x"}
+        self.assertEqual(tui.review_rows(both), [])
+        self.assertEqual(tui.issue_rows(both), [])
 
 
 class Summary(unittest.TestCase):
