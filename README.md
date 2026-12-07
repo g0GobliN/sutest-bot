@@ -74,8 +74,18 @@ sutest-watch --once                            # one pass over the active reposi
 sutest-watch --once --dry-run                  # show what would be reviewed
 sutest-watch                                   # poll every 120 seconds
 sutest-watch add owner/name                    # always watch a repository
+sutest-watch add ~/projects/example            # register the checkout in that folder
+sutest-watch remove owner/name                 # stop watching it
+sutest-watch pause owner/name                  # keep it registered, skip its reviews
+sutest-watch resume owner/name                 # review it again
 sutest-watch list                              # show the active repositories
 ```
+
+`add`, `remove`, `pause` and `resume` accept either `owner/name` or a folder
+inside a Git checkout. A folder is resolved to its checkout root and its
+`origin` remote; a folder without a GitHub remote is refused instead of being
+silently registered. A paused repository stays in the list but is filtered out
+of every pass.
 
 ## Diagnose an installation
 
