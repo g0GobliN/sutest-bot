@@ -5,24 +5,24 @@ Watching a whole GitHub account burns tokens on repositories nobody is working i
 so the watcher follows the work: a local checkout whose last commit is younger than
 ``--active-hours`` (default 24) is a project being worked on, and its open pull
 requests get reviewed. Nothing has to be registered when work moves to another
-project. ``~/.config/pr-reviewer/repos`` still pins repositories that should be
+project. ``~/.config/sutest-bot/repos`` still pins repositories that should be
 watched while quiet. For every open pull request whose head commit has
-not been reviewed yet it runs ``pr-check --greet --status``, which shows a
+not been reviewed yet it runs ``sutest-bot --greet --status``, which shows a
 "reviewing…" comment that turns into the report and publishes a ``bot-review``
 commit status.
 
-Open issues in the same repositories are triaged once through ``pr-check issue``:
+Open issues in the same repositories are triaged once through ``sutest-bot issue``:
 each gets one triage role (``needs-triage``, ``needs-info``, ``ready-for-agent``,
 ``ready-for-human`` or ``wontfix``) plus a type and an area label, and the bot
 replies only when the answer is grounded in the repository's own documentation.
 An issue that already carries a role is left alone.
 
 
-    pr-reviewer add g0GobliN/sutra   # mark the repository being worked in
-    pr-reviewer list                 # show the active list
-    pr-reviewer --once               # one pass over the active repositories
-    pr-reviewer --once --dry-run
-    pr-reviewer                      # keep polling every 120 s
+    sutest-watch add g0GobliN/sutra   # mark the repository being worked in
+    sutest-watch list                 # show the active list
+    sutest-watch --once               # one pass over the active repositories
+    sutest-watch --once --dry-run
+    sutest-watch                      # keep polling every 120 s
 """
 
 from __future__ import annotations
@@ -37,11 +37,11 @@ import time
 from pathlib import Path
 
 HOME = Path.home()
-STATE = HOME / ".local/share/pr-reviewer/state.json"
-LOG = HOME / ".local/share/pr-reviewer/reviewer.log"
-REPOS = HOME / ".config/pr-reviewer/repos"
-CHECK = HOME / ".local/bin/pr-check"
-LOCK_DIR = HOME / ".cache/sutra-review"
+STATE = HOME / ".local/share/sutest-bot/state.json"
+LOG = HOME / ".local/share/sutest-bot/reviewer.log"
+REPOS = HOME / ".config/sutest-bot/repos"
+CHECK = HOME / ".local/bin/sutest-bot"
+LOCK_DIR = HOME / ".cache/sutest-bot"
 
 
 def log(message: str) -> None:
@@ -338,7 +338,7 @@ def main(argv: list[str]) -> int:
         return 0
     if args.command in {"add", "remove"}:
         if not args.repo or "/" not in args.repo:
-            print("usage: pr-reviewer add|remove owner/name", file=sys.stderr)
+            print("usage: sutest-watch add|remove owner/name", file=sys.stderr)
             return 2
         repos = active_repos()
         if args.command == "add":

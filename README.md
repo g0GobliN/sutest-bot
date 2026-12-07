@@ -1,4 +1,4 @@
-# sutra-bot-review
+# sutest-bot
 
 A pull-request reviewer and issue triager for repositories hosted on GitHub. It runs
 from a local checkout, needs no hosted service, and reviews each pull request once per
@@ -48,43 +48,43 @@ pushed commit.
 ## Install
 
 ```bash
-cp pr-check pr-reviewer ~/.local/bin/
-chmod +x ~/.local/bin/pr-check ~/.local/bin/pr-reviewer
+cp sutest-bot sutest-watch ~/.local/bin/
+chmod +x ~/.local/bin/sutest-bot ~/.local/bin/sutest-watch
 ```
 
-`pr-reviewer` runs `~/.local/bin/pr-check`, so keep both in that directory or put it
+`sutest-watch` runs `~/.local/bin/sutest-bot`, so keep both in that directory or put it
 first on `PATH`.
 
 ## Usage
 
 ```bash
-pr-check 12 --repo owner/name                 # collect and print the report
-pr-check 12 --repo owner/name --comment       # post it as a comment
-pr-check 12 --repo owner/name --review        # submit it as a review, with inline comments
-pr-check 12 --repo owner/name --status        # publish the bot-review commit status
-pr-check 12 --repo owner/name --dry-run       # same judgement, write nothing
+sutest-bot 12 --repo owner/name                 # collect and print the report
+sutest-bot 12 --repo owner/name --comment       # post it as a comment
+sutest-bot 12 --repo owner/name --review        # submit it as a review, with inline comments
+sutest-bot 12 --repo owner/name --status        # publish the bot-review commit status
+sutest-bot 12 --repo owner/name --dry-run       # same judgement, write nothing
 
-pr-check issue 7 --repo owner/name            # label the issue, answer when grounded
-pr-check issue 7 --repo owner/name --no-comment
-pr-check issue 7 --repo owner/name --relabel-only   # add type and area, no model call
+sutest-bot issue 7 --repo owner/name            # label the issue, answer when grounded
+sutest-bot issue 7 --repo owner/name --no-comment
+sutest-bot issue 7 --repo owner/name --relabel-only   # add type and area, no model call
 
-pr-reviewer --once                            # one pass over the active repositories
-pr-reviewer --once --dry-run                  # show what would be reviewed
-pr-reviewer                                   # poll every 120 seconds
-pr-reviewer add owner/name                    # always watch a repository
-pr-reviewer list                              # show the active repositories
+sutest-watch --once                            # one pass over the active repositories
+sutest-watch --once --dry-run                  # show what would be reviewed
+sutest-watch                                   # poll every 120 seconds
+sutest-watch add owner/name                    # always watch a repository
+sutest-watch list                              # show the active repositories
 ```
 
 ## Running it continuously
 
-A user unit keeps the watcher alive. `~/.config/systemd/user/pr-reviewer.service`:
+A user unit keeps the watcher alive. `~/.config/systemd/user/sutest-watch.service`:
 
 ```ini
 [Unit]
 Description=bot review watcher for GitHub pull requests
 
 [Service]
-ExecStart=%h/.local/bin/pr-reviewer --interval 120
+ExecStart=%h/.local/bin/sutest-watch --interval 120
 Restart=always
 RestartSec=30
 
@@ -94,13 +94,13 @@ WantedBy=default.target
 
 ```bash
 systemctl --user daemon-reload
-systemctl --user enable --now pr-reviewer
+systemctl --user enable --now sutest-watch
 ```
 
 One watcher per machine: it holds an exclusive lock at
-`~/.cache/sutra-review/reviewer.lock`, and a second instance exits instead of double
-reviewing. State lives in `~/.local/share/pr-reviewer/state.json`, the log in
-`~/.local/share/pr-reviewer/reviewer.log`.
+`~/.cache/sutest-bot/reviewer.lock`, and a second instance exits instead of double
+reviewing. State lives in `~/.local/share/sutest-watch/state.json`, the log in
+`~/.local/share/sutest-watch/reviewer.log`.
 
 ## How often a pull request is reviewed
 

@@ -1,4 +1,4 @@
-"""Tests for the parts of pr-check that decide what a reader sees."""
+"""Tests for the parts of sutest-bot that decide what a reader sees."""
 
 import importlib.machinery
 import json
@@ -11,7 +11,7 @@ import unittest.mock as mock
 from pathlib import Path
 
 LOADER = importlib.machinery.SourceFileLoader(
-    "prcheck", str(Path(__file__).resolve().parent.parent / "pr-check"))
+    "prcheck", str(Path(__file__).resolve().parent.parent / "sutest-bot"))
 SPEC = importlib.util.spec_from_loader("prcheck", LOADER)
 prcheck = importlib.util.module_from_spec(SPEC)
 sys.modules["prcheck"] = prcheck
