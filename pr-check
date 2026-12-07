@@ -2476,7 +2476,11 @@ def _has_thread(item: dict, findings: list[Finding], repo: str, number: str) -> 
     body = (f"**{item['severity']}** — {item['problem']}\n\n"
             f"→ {item['fix']}")[:1500]
     wanted = _body_key(body)
+    # Same key as inline_comments: a thread counts only when it is on the file the
+    # finding names, because the same sentence about another file is another claim.
+    path = str(item.get("where") or "").rpartition(":")[0] or str(item.get("where") or "")
     return any(_body_key(str(post.get("body") or "")) == wanted
+               and str(post.get("path") or "") == path
                for post in own_inline_comments(repo, number))
 
 
@@ -2496,7 +2500,12 @@ def inline_comments(
     """
     changed = changed_lines(report)
     posted = own_inline_comments(repo, number)
-    posted_bodies = {_body_key(item["body"]) for item in posted}
+    # Keyed by path and body, not body alone: a finding on another file that renders
+    # the same sentence is a different claim and must still be posted. The line is
+    # deliberately not part of the key — a thread whose code moved keeps its comment
+    # on the old line, and matching on the line would re-file it on the new one.
+    posted_bodies = {(str(item.get("path") or ""), _body_key(item["body"]))
+                     for item in posted}
     comments: list[tuple[Finding, dict]] = []
     seen: set[str] = set()
     for finding in report.findings:
@@ -2520,9 +2529,9 @@ def inline_comments(
         body = (f"**{finding.severity}** — {finding.problem}\n\n"
                 f"→ {finding.fix}")[:1500]
         key = _body_key(body)
-        if key in posted_bodies or key in seen:
-            # The sentence is already on the pull request, on this line or on the
-            # one the fix moved it away from: the finding has its thread, so a later
+        if (path, key) in posted_bodies or key in seen:
+            # The same sentence is already on this file, on this line or on the one
+            # the fix moved it away from: the finding has its thread, so a later
             # round must not open a second one for it.
             finding.threaded = True
             continue

@@ -305,13 +305,24 @@ class InlineComments(unittest.TestCase):
         self.assertEqual(len(prcheck.inline_comments(r, "o/r", "9")),
                          prcheck.MAX_INLINE)
 
-    def test_a_body_already_posted_is_not_posted_again(self):
+    def test_a_body_already_posted_on_this_file_is_not_posted_again(self):
+        body = "**high** — a defect\n\n→ fix it"
+        with mock.patch.object(
+                prcheck, "own_inline_comments",
+                lambda repo, number: [{"path": "a.py", "line": 3, "body": body}]):
+            r = report(number=9, findings=[self.finding("a.py:10")])
+            self.assertEqual(prcheck.inline_comments(r, "o/r", "9"), [])
+
+    def test_the_same_sentence_on_another_file_is_a_different_claim(self):
+        """A comment on b.py must not silence the same words about a.py."""
         body = "**high** — a defect\n\n→ fix it"
         with mock.patch.object(
                 prcheck, "own_inline_comments",
                 lambda repo, number: [{"path": "b.py", "line": 3, "body": body}]):
             r = report(number=9, findings=[self.finding("a.py:10")])
-            self.assertEqual(prcheck.inline_comments(r, "o/r", "9"), [])
+            got = prcheck.inline_comments(r, "o/r", "9")
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0][1]["path"], "a.py")
 
     def test_a_snapshot_taken_before_posting_is_not_reused(self):
         self.real_own_comments()
@@ -1018,6 +1029,12 @@ class CarriedThreadIsAskedOfThePullRequest(unittest.TestCase):
     def _body(self):
         item = self._item()
         return f"**{item['severity']}** — {item['problem']}\n\n→ {item['fix']}"
+
+    def test_the_same_sentence_on_another_file_is_not_this_thread(self):
+        with mock.patch.object(prcheck, "own_inline_comments",
+                               return_value=[{"path": "other.py", "line": 10,
+                                              "body": self._body()}]):
+            self.assertFalse(prcheck._has_thread(self._item(), [], "o/r", "1"))
 
     def test_a_matching_comment_means_threaded(self):
         with mock.patch.object(prcheck, "own_inline_comments",
