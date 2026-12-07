@@ -332,19 +332,64 @@ def wait_for_checks(report: Report, seconds: float, interval: float = 20.0) -> N
                          if str(c.get("name") or "").lower() not in OUR_CONTEXTS]
 
 
+def repo_of(report: Report) -> str:
+    """The `owner/name` of the pull request's repository, from its URL."""
+    url = str(report.pr.get("url") or "")
+    return url.split("/pull/")[0].split("github.com/")[-1] if "/pull/" in url else REPO
+
+
+def repo_has_workflows(repo: str) -> bool | None:
+    """Whether the repository defines a GitHub Actions workflow.
+
+    ``None`` means the question could not be answered (an API failure, or no
+    repository), so the caller must not turn it into a finding.
+    """
+    if not repo:
+        return None
+    raw = gh("api", f"repos/{repo}/actions/workflows", "--jq", ".total_count", check=False)
+    try:
+        return int(raw.strip()) > 0
+    except (TypeError, ValueError):
+        return None
+
+
 def check_ci(report: Report) -> None:
-    failing = [c for c in report.checks if c.get("bucket") in ("fail", "cancel")]
+    # A cancelled check never decided anything about the code: the runner stopped
+    # it. Blocking on one asks the author to fix a failure that has no log, so a
+    # cancellation is a note naming the rerun and a finished failure is the block.
+    failing = [c for c in report.checks if c.get("bucket") == "fail"]
+    cancelled = [c for c in report.checks if c.get("bucket") == "cancel"]
     pending = [c for c in report.checks if c.get("bucket") == "pending"]
     for c in failing:
         report.add(BLOCK, f"CI: {c.get('name')}", f"check finished {c.get('state')}",
                    f"read the log at {c.get('link') or 'the run page'} and fix the failure")
+    if cancelled:
+        names = ", ".join(str(c.get("name")) for c in cancelled)
+        report.notes.append(
+            f"{len(cancelled)} check(s) cancelled before finishing, not a code failure: "
+            f"{names} — rerun the job if it should have run")
     if pending:
         report.notes.append(
             f"{len(pending)} check(s) still running: " + ", ".join(str(c.get("name")) for c in pending)
         )
     if not report.checks:
-        report.add(HIGH, "CI", "the pull request has no status checks at all",
-                   "confirm the repository runs tests on pull requests before merging")
+        # Checks register a few seconds after a push and a path filter can leave a
+        # pull request with none at all. Neither is a defect in this change, so an
+        # empty rollup is never a high finding: it is a note, or a low advisory
+        # only when the repository has no workflow that could ever report one.
+        has_workflows = repo_has_workflows(repo_of(report))
+        if has_workflows is False:
+            report.add(LOW, "CI",
+                       "no checks reported and the repository has no GitHub Actions workflow",
+                       "add a test workflow so a change is verified before merge")
+        elif has_workflows:
+            report.notes.append(
+                "no checks reported for this commit yet: the repository has workflows, "
+                "so they may still be registering or may not match this path")
+        else:
+            report.notes.append(
+                "no checks reported for this commit; whether the repository has CI "
+                "could not be determined")
 
 
 def failed_log_excerpt(report: Report, limit: int = 40) -> list[str]:
@@ -798,6 +843,11 @@ def python_findings(path: str, source: str, changed: set[int]) -> list[tuple[str
                     and ("requests" in name or "httpx" in name) and "timeout" not in keywords:
                 hit(node.lineno, MEDIUM, "the HTTP call has no timeout and can hang forever",
                     "pass timeout=")
+            for keyword in node.keywords:
+                if keyword.arg == "verify" and isinstance(keyword.value, ast.Constant) \
+                        and keyword.value.value is False:
+                    hit(node.lineno, HIGH, "TLS verification is disabled for this request",
+                        "remove verify=False and trust the system store")
         if isinstance(node, ast.Assert) and not is_test_path(path):
             hit(node.lineno, LOW, "`assert` disappears under `python -O`",
                 "raise a real exception for a runtime check")
@@ -964,8 +1014,8 @@ MODEL_MAX_COMMENTS = 12  # third-party comments read in one round
 COMMENT_MAX_CHARS = 1200  # characters kept from one such comment
 MODEL_MAX_INCREMENT = 40_000  # characters of the fix diff handed to the model
 OWN_INLINE_HEADS = ("**blocker**", "**high**", "**medium**", "**low**")
-MODEL_MAX_FINDINGS = 8
-MAX_INLINE = 6  # threads one round may open, so a round cannot flood the diff
+MODEL_MAX_FINDINGS = 12  # a thorough round beats a short one; the cap keeps it finite
+MAX_INLINE = 8  # threads one round may open, so a round cannot flood the diff
 
 
 def api_key(name: str = "COMMANDCODE_API_KEY") -> str:
@@ -991,9 +1041,14 @@ def ci_sentence(report: "Report") -> str:
     count = {bucket: 0 for bucket in ("pass", "fail", "cancel", "skipping", "pending")}
     for check in report.checks:
         count[check.get("bucket", "pass")] = count.get(check.get("bucket", "pass"), 0) + 1
-    failing = count["fail"] + count["cancel"]
-    return (f"{count['pass']} passing, {failing} failing, {count['skipping']} skipped"
-            + (f", {count['pending']} still running" if count["pending"] else ""))
+    line = f"{count['pass']} passing, {count['fail']} failing, {count['skipping']} skipped"
+    if count["cancel"]:
+        # A cancellation does not decide the code, so it is reported next to the
+        # count rather than folded into it as a failure.
+        line += f", {count['cancel']} cancelled"
+    if count["pending"]:
+        line += f", {count['pending']} still running"
+    return line
 
 
 CITED_MAX_FILES = 8
@@ -1832,11 +1887,14 @@ def render_pass(report: Report) -> str:
     skipped = len([c for c in report.checks if c.get("bucket") == "skipping"])
     files = pr.get("changedFiles") or 0
     scope = "1 file" if files == 1 else f"{files} files"
-    fails = len([c for c in report.checks if c.get("bucket") in ("fail", "cancel")])
+    fails = len([c for c in report.checks if c.get("bucket") == "fail"])
+    cancelled = len([c for c in report.checks if c.get("bucket") == "cancel"])
     if report.checks:
         ci = f"{passing}/{total} checks passing"
         if fails:
             ci = f"{passing}/{total} checks passing, {fails} failing"
+        if cancelled:
+            ci += f", {cancelled} cancelled"
         if skipped:
             ci += f" ({skipped} skipped)"
     else:
@@ -1873,6 +1931,10 @@ def render_pass(report: Report) -> str:
     elif fails:
         assessment = ("**Final assessment:** CI has failing checks; this report does not "
                       "certify the pull request. Resolve them and push again.")
+    elif cancelled:
+        assessment = ("**Final assessment:** No blocking issues identified. "
+                      f"{cancelled} check(s) were cancelled before finishing; rerun them "
+                      "if they were meant to run.")
     else:
         assessment = ("**Final assessment:** No blocking issues identified. The PR is "
                       "eligible for merge based on the current reviewed code and passing CI.")
@@ -1945,17 +2007,22 @@ def render(report: Report) -> str:
     )
     out.append("")
 
-    fails = [c for c in report.checks if c.get("bucket") in ("fail", "cancel")]
+    fails = [c for c in report.checks if c.get("bucket") == "fail"]
+    cancelled = [c for c in report.checks if c.get("bucket") == "cancel"]
     passing = [c for c in report.checks if c.get("bucket") == "pass"]
     skipped = [c for c in report.checks if c.get("bucket") == "skipping"]
     pending = [c for c in report.checks if c.get("bucket") == "pending"]
     if report.checks:
         status = f"**CI** — {len(passing)} passing, {len(fails)} failing, {len(skipped)} skipped"
+        if cancelled:
+            status += f", {len(cancelled)} cancelled"
         if pending:
             status += f", {len(pending)} running"
         out.append(status)
         for c in fails:
             out.append(f"❌ {c.get('name')} — {c.get('state')} ({c.get('link') or 'no link'})")
+        for c in cancelled:
+            out.append(f"⚪ {c.get('name')} — cancelled, not a failure ({c.get('link') or 'no link'})")
         for c in skipped:
             out.append(f"⏭ {c.get('name')} — skipped")
     else:

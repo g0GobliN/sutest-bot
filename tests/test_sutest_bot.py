@@ -1074,8 +1074,6 @@ class FailedCallIsNotAVerdict(unittest.TestCase):
         failed = mock.Mock(returncode=1, stdout="", stderr="boom")
         with mock.patch.object(prcheck.subprocess, "run", return_value=failed):
             self.assertEqual(prcheck.gh("api", "x", check=False), "")
-if __name__ == "__main__":
-    unittest.main()
 
 
 class ShapeFindingsAreRecomputedNotCarried(unittest.TestCase):
@@ -1105,3 +1103,87 @@ class ShapeFindingsAreRecomputedNotCarried(unittest.TestCase):
         carried = prcheck.previous_findings(body)
         self.assertEqual(len(carried), 1)
         self.assertEqual(carried[0]["where"], "lib/hub.js:42")
+
+
+class CancelledCheckIsNotAFailure(unittest.TestCase):
+    """A cancellation is infrastructure, not evidence about the code."""
+
+    def test_a_cancelled_check_is_a_note_not_a_blocker(self):
+        r = report(checks=[{"name": "build", "bucket": "cancel",
+                            "state": "cancelled", "link": ""}])
+        prcheck.check_ci(r)
+        self.assertFalse(r.blockers)
+        self.assertTrue(any("cancelled" in note for note in r.notes))
+
+    def test_a_failed_check_still_blocks(self):
+        r = report(checks=[{"name": "build", "bucket": "fail",
+                            "state": "failure", "link": ""}])
+        prcheck.check_ci(r)
+        self.assertEqual(len(r.blockers), 1)
+
+    def test_a_cancellation_is_not_counted_as_a_failure_in_the_prompt(self):
+        r = report(checks=[{"name": "build", "bucket": "cancel", "state": "cancelled"},
+                           {"name": "unit", "bucket": "pass", "state": "success"}])
+        line = prcheck.ci_sentence(r)
+        self.assertIn("0 failing", line)
+        self.assertIn("1 cancelled", line)
+
+    def test_the_rendered_pass_report_does_not_call_a_cancellation_failing(self):
+        r = report(number=7, title="fix: x", changedFiles=1, baseRefName="main",
+                   headRefName="fix/x", additions=1, deletions=1,
+                   checks=[{"name": "build", "bucket": "cancel",
+                            "state": "cancelled", "link": ""}])
+        body = prcheck.render(r)
+        self.assertNotIn("failing", body)
+        self.assertIn("were cancelled before finishing", body)
+
+    def test_the_rendered_findings_report_marks_a_cancellation_separately(self):
+        r = report(number=7, title="fix: x", changedFiles=1, baseRefName="main",
+                   headRefName="fix/x", additions=1, deletions=1,
+                   findings=[prcheck.Finding(prcheck.MEDIUM, "a.py:1", "p", "f")],
+                   checks=[{"name": "build", "bucket": "cancel",
+                            "state": "cancelled", "link": ""}])
+        body = prcheck.render(r)
+        self.assertIn("0 failing", body)
+        self.assertIn("cancelled, not a failure", body)
+
+
+class NoChecksIsNotAHighFinding(unittest.TestCase):
+    """Checks register late, and a path filter can leave a PR with none.
+
+    Neither says anything about this change, so the empty rollup must not block
+    another project's pull request with a high finding.
+    """
+
+    def test_workflows_that_have_not_reported_are_a_note(self):
+        r = report(url="https://github.com/o/r/pull/1")
+        with mock.patch.object(prcheck, "repo_has_workflows", return_value=True):
+            prcheck.check_ci(r)
+        self.assertFalse(r.findings)
+        self.assertTrue(any("no checks reported" in note for note in r.notes))
+
+    def test_a_repository_without_a_workflow_gets_a_low_advice(self):
+        r = report(url="https://github.com/o/r/pull/1")
+        with mock.patch.object(prcheck, "repo_has_workflows", return_value=False):
+            prcheck.check_ci(r)
+        self.assertFalse([f for f in r.findings if f.severity in (prcheck.BLOCK, prcheck.HIGH)])
+        self.assertEqual([f.severity for f in r.findings], [prcheck.LOW])
+
+    def test_an_unknown_ci_state_is_a_note(self):
+        r = report(url="https://github.com/o/r/pull/1")
+        with mock.patch.object(prcheck, "repo_has_workflows", return_value=None):
+            prcheck.check_ci(r)
+        self.assertFalse(r.findings)
+        self.assertTrue(any("could not be determined" in note for note in r.notes))
+
+
+class TlsVerificationIsNotDisabled(unittest.TestCase):
+    def test_verify_false_is_a_high_finding(self):
+        source = 'import requests\nrequests.get("https://example.test", verify=False)\n'
+        found = prcheck.python_findings("client.py", source, {2})
+        self.assertTrue(any(severity == prcheck.HIGH and "TLS" in problem
+                            for severity, _, problem, _ in found))
+
+
+if __name__ == "__main__":
+    unittest.main()
