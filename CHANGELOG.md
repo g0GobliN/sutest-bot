@@ -16,6 +16,10 @@ project files and automation.
 - CI on Python 3.9 through 3.13, a release workflow that attaches a source
   archive to a tag, and Dependabot for GitHub Actions.
 - A deterministic check for `verify=False` on `requests`/`httpx` calls.
+- `sutest-bot doctor` with `--check` and `--fix`: runtime, GitHub CLI and
+  authentication, model key presence, state/repos/lock permissions, state
+  validity, lock ownership, watcher service and disk space, with exit codes
+  0/1/2 for clear/warning/failure.
 
 ### Changed
 

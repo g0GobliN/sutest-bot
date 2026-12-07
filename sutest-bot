@@ -9,6 +9,8 @@ and an empty report means the change is ready. Nothing is posted unless
     sutest-bot                 # the PR for the current branch
     sutest-bot 142             # that PR number in the current repository
     sutest-bot 142 --comment    # post the report as a review comment
+    sutest-bot issue 7 --repo owner/name       # triage one issue
+    sutest-bot doctor --check                   # diagnose the installation
 """
 
 from __future__ import annotations
@@ -2138,6 +2140,207 @@ def render(report: Report) -> str:
     return "\n".join(out)
 
 
+# --- Doctor -----------------------------------------------------------------
+# A diagnostic is useful only if its result is checkable: every line says what
+# was looked at, what was found, and whether the tool changed anything. A repair
+# is reported as FIXED only after the condition was re-read.
+
+PASS = "PASS"
+WARNING = "WARNING"
+FAIL = "FAIL"
+FIXED = "FIXED"
+MANUAL = "MANUAL ACTION REQUIRED"
+
+
+@dataclass
+class Diagnosis:
+    name: str
+    status: str
+    detail: str
+
+
+def _state_path() -> pathlib.Path:
+    return pathlib.Path.home() / ".local/share/sutest-bot/state.json"
+
+
+def _repos_path() -> pathlib.Path:
+    return pathlib.Path.home() / ".config/sutest-bot/repos"
+
+
+def _lock_path() -> pathlib.Path:
+    return pathlib.Path.home() / ".cache/sutest-bot/reviewer.lock"
+
+
+def _writable(directory: pathlib.Path, fix: bool) -> Diagnosis:
+    """A directory the tool owns must exist and accept a write."""
+    if not directory.exists():
+        if not fix:
+            return Diagnosis(str(directory), FAIL, "does not exist")
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            return Diagnosis(str(directory), FAIL, f"cannot create: {error}")
+        return Diagnosis(str(directory), FIXED, "created")
+    if not directory.is_dir():
+        return Diagnosis(str(directory), FAIL, "exists but is not a directory")
+    probe = directory / ".doctor-write-test"
+    try:
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+    except OSError as error:
+        return Diagnosis(str(directory), FAIL, f"not writable: {error}")
+    return Diagnosis(str(directory), PASS, "exists and is writable")
+
+
+def _state_valid(path: pathlib.Path) -> Diagnosis:
+    if not path.exists():
+        return Diagnosis(str(path), PASS, "absent; the first pass creates it")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        return Diagnosis(str(path), FAIL, f"cannot be read as JSON: {error}")
+    if not isinstance(data, dict):
+        return Diagnosis(str(path), FAIL, "is not a JSON object")
+    return Diagnosis(str(path), PASS, f"{len(data)} repositories recorded")
+
+
+def _lock_held(path: pathlib.Path) -> Diagnosis:
+    if not path.exists():
+        return Diagnosis(str(path), PASS, "no lock file; the watcher is not running")
+    try:
+        import fcntl
+        with path.open("a", encoding="utf-8") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return Diagnosis(str(path), PASS, "held by a running process")
+            fcntl.flock(handle, fcntl.LOCK_UN)
+    except (OSError, ImportError) as error:
+        return Diagnosis(str(path), WARNING, f"cannot be checked: {error}")
+    return Diagnosis(str(path), WARNING, "present but not held; a stopped watcher left it")
+
+
+def _repos_file(path: pathlib.Path, fix: bool) -> Diagnosis:
+    if not path.exists():
+        if not fix:
+            return Diagnosis(str(path), PASS, "absent; no repository is pinned")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("", encoding="utf-8")
+        except OSError as error:
+            return Diagnosis(str(path), FAIL, f"cannot create: {error}")
+        return Diagnosis(str(path), FIXED, "created empty")
+    try:
+        lines = [line.strip() for line in path.read_text(encoding="utf-8").splitlines()]
+    except OSError as error:
+        return Diagnosis(str(path), FAIL, f"cannot read: {error}")
+    entries = [line for line in lines if line and not line.startswith("#")]
+    bad = [line for line in entries if not re.fullmatch(r"[\w.-]+/[\w.-]+", line)]
+    if bad:
+        return Diagnosis(str(path), FAIL, f"not owner/name: {', '.join(bad[:3])}")
+    pinned = len(entries)
+    return Diagnosis(str(path), PASS, f"{pinned} pinned repository(ies)")
+
+
+def _gh_check() -> Diagnosis:
+    if not shutil.which("gh"):
+        return Diagnosis("GitHub CLI", FAIL, "gh is not on PATH; install it from cli.github.com")
+    proc = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True)
+    if proc.returncode != 0:
+        return Diagnosis("GitHub CLI", FAIL, "not authenticated; run gh auth login")
+    return Diagnosis("GitHub CLI", PASS, "installed and authenticated")
+
+
+def _service_check() -> Diagnosis:
+    if not shutil.which("systemctl"):
+        return Diagnosis("watcher service", WARNING, "systemctl not found; run the watcher directly")
+    active = subprocess.run(["systemctl", "--user", "is-active", "sutest-watch.service"],
+                            capture_output=True, text=True)
+    enabled = subprocess.run(["systemctl", "--user", "is-enabled", "sutest-watch.service"],
+                             capture_output=True, text=True)
+    if active.stdout.strip() == "active":
+        return Diagnosis("watcher service", PASS, "sutest-watch.service is active")
+    if enabled.stdout.strip() in ("enabled", "static"):
+        return Diagnosis("watcher service", WARNING,
+                         "installed and enabled but not running; systemctl --user start sutest-watch")
+    return Diagnosis("watcher service", WARNING,
+                     "not installed; see the README for the user unit")
+
+
+def _model_key_check() -> Diagnosis:
+    if api_key():
+        return Diagnosis("model key", PASS, "COMMANDCODE_API_KEY is available (value not shown)")
+    return Diagnosis("model key", WARNING,
+                     "not set; deterministic checks still run, the model pass is skipped")
+
+
+def _disk_check() -> Diagnosis:
+    try:
+        free = shutil.disk_usage(pathlib.Path.home()).free
+    except OSError as error:
+        return Diagnosis("disk space", WARNING, f"cannot read: {error}")
+    if free < 100 * 1024 * 1024:
+        return Diagnosis("disk space", FAIL, f"{free // (1024 * 1024)} MiB free; need 100 MiB")
+    return Diagnosis("disk space", PASS, f"{free // (1024 * 1024)} MiB free")
+
+
+def run_doctor(fix: bool = False) -> list[Diagnosis]:
+    """Read the installation and, with ``fix``, create only what is missing."""
+    checks: list[Diagnosis] = []
+    version = sys.version_info
+    checks.append(Diagnosis(
+        "Python", PASS if version >= (3, 9) else FAIL,
+        f"{version.major}.{version.minor}.{version.micro}"))
+    for command in ("git", "gh"):
+        found = shutil.which(command)
+        checks.append(Diagnosis(
+            command, PASS if found else WARNING,
+            found or "not on PATH"))
+    checks.append(_gh_check())
+    checks.append(_model_key_check())
+    checks.append(_writable(_state_path().parent, fix))
+    checks.append(_state_valid(_state_path()))
+    checks.append(_writable(_repos_path().parent, fix))
+    checks.append(_repos_file(_repos_path(), fix))
+    checks.append(_writable(_lock_path().parent, fix))
+    checks.append(_lock_held(_lock_path()))
+    checks.append(_service_check())
+    checks.append(_disk_check())
+    return checks
+
+
+def doctor_exit(checks: list[Diagnosis]) -> int:
+    """0 all clear, 1 warnings, 2 a failure; scripting can gate on this."""
+    if any(check.status == FAIL for check in checks):
+        return 2
+    if any(check.status in (WARNING, MANUAL) for check in checks):
+        return 1
+    return 0
+
+
+def doctor_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="sutest-bot doctor",
+        description="Diagnose this installation and create missing directories and files.")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--check", action="store_true",
+                       help="report only; change nothing")
+    group.add_argument("--fix", action="store_true",
+                       help="create missing directories and an empty repos file")
+    args = parser.parse_args(argv)
+    checks = run_doctor(fix=bool(args.fix))
+    width = max(len(check.name) for check in checks)
+    for check in checks:
+        print(f"{check.name:<{width}}  {check.status:<21}  {check.detail}")
+    failed = len([c for c in checks if c.status == FAIL])
+    warned = len([c for c in checks if c.status in (WARNING, MANUAL)])
+    fixed = len([c for c in checks if c.status == FIXED])
+    print(f"\n{failed} failed, {warned} warning(s), {fixed} fixed")
+    if failed:
+        print("Resolve FAIL lines before expecting a review to run.")
+    return doctor_exit(checks)
+
+
 # --- Issue triage -----------------------------------------------------------
 # An issue is labelled with one canonical triage role. A reply is posted only
 # when the bot can answer the question from the repository context; otherwise
@@ -2475,6 +2678,8 @@ def issue_main(argv: list[str]) -> int:
 
 
 def main(argv: list[str]) -> int:
+    if argv and argv[0] == "doctor":
+        return doctor_main(argv[1:])
     if argv and argv[0] == "issue":
         return issue_main(argv[1:])
     parser = argparse.ArgumentParser(description=__doc__)
