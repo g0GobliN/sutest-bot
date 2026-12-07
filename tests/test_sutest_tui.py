@@ -40,6 +40,10 @@ class WatchList(unittest.TestCase):
         text = "detected owner/name  (checkout /opt/example/project)\n"
         self.assertEqual(tui.parse_watch_list(text), [("owner/name", "detected")])
 
+    def test_an_unknown_mark_keeps_the_repository_visible(self):
+        self.assertEqual(tui.parse_watch_list("pinned*  owner/name\n"),
+                         [("owner/name", "unknown")])
+
 
 class Projects(unittest.TestCase):
     def test_pinned_paused_and_detected_are_merged_in_order(self):
