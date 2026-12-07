@@ -2183,12 +2183,10 @@ def _writable(directory: pathlib.Path, fix: bool) -> Diagnosis:
         return Diagnosis(str(directory), FIXED, "created")
     if not directory.is_dir():
         return Diagnosis(str(directory), FAIL, "exists but is not a directory")
-    probe = directory / ".doctor-write-test"
-    try:
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink()
-    except OSError as error:
-        return Diagnosis(str(directory), FAIL, f"not writable: {error}")
+    # `--check` must not write, so ask the operating system instead of probing
+    # with a temp file. A probe under --check was a real write in a read-only mode.
+    if not os.access(directory, os.W_OK | os.X_OK):
+        return Diagnosis(str(directory), FAIL, "not writable by this user")
     return Diagnosis(str(directory), PASS, "exists and is writable")
 
 
@@ -2204,20 +2202,32 @@ def _state_valid(path: pathlib.Path) -> Diagnosis:
     return Diagnosis(str(path), PASS, f"{len(data)} repositories recorded")
 
 
-def _lock_held(path: pathlib.Path) -> Diagnosis:
+def _lock_held(path: pathlib.Path, fix: bool) -> Diagnosis:
     if not path.exists():
         return Diagnosis(str(path), PASS, "no lock file; the watcher is not running")
     try:
         import fcntl
-        with path.open("a", encoding="utf-8") as handle:
+        # Read-only: the file already exists, and `--check` must not create one.
+        # A shared lock conflicts with the watcher's exclusive one without
+        # taking the exclusive lock a starting watcher needs.
+        with path.open("r", encoding="utf-8") as handle:
             try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
                 return Diagnosis(str(path), PASS, "held by a running process")
             fcntl.flock(handle, fcntl.LOCK_UN)
     except (OSError, ImportError) as error:
         return Diagnosis(str(path), WARNING, f"cannot be checked: {error}")
-    return Diagnosis(str(path), WARNING, "present but not held; a stopped watcher left it")
+    # An unheld file does not block the next watcher: flock is released when the
+    # process exits, and the file is only a name. Remove it on request so a
+    # stopped run leaves nothing behind, but never call it a failure.
+    if fix:
+        try:
+            path.unlink()
+        except OSError as error:
+            return Diagnosis(str(path), WARNING, f"leftover lock could not be removed: {error}")
+        return Diagnosis(str(path), FIXED, "leftover lock file removed; no process held it")
+    return Diagnosis(str(path), WARNING, "leftover file; no process holds it, so it does not block")
 
 
 def _repos_file(path: pathlib.Path, fix: bool) -> Diagnosis:
@@ -2235,11 +2245,24 @@ def _repos_file(path: pathlib.Path, fix: bool) -> Diagnosis:
     except OSError as error:
         return Diagnosis(str(path), FAIL, f"cannot read: {error}")
     entries = [line for line in lines if line and not line.startswith("#")]
-    bad = [line for line in entries if not re.fullmatch(r"[\w.-]+/[\w.-]+", line)]
+    bad = [line for line in entries if not _repo_entry_ok(line)]
     if bad:
         return Diagnosis(str(path), FAIL, f"not owner/name: {', '.join(bad[:3])}")
     pinned = len(entries)
     return Diagnosis(str(path), PASS, f"{pinned} pinned repository(ies)")
+
+
+def _repo_entry_ok(line: str) -> bool:
+    """An owner/name that GitHub could actually name, not a path fragment."""
+    if line.count("/") != 1:
+        return False
+    owner, name = line.split("/")
+    for part in (owner, name):
+        if part in ("", ".", "..") or part.startswith("-"):
+            return False
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", part):
+            return False
+    return True
 
 
 def _gh_check() -> Diagnosis:
@@ -2303,7 +2326,7 @@ def run_doctor(fix: bool = False) -> list[Diagnosis]:
     checks.append(_writable(_repos_path().parent, fix))
     checks.append(_repos_file(_repos_path(), fix))
     checks.append(_writable(_lock_path().parent, fix))
-    checks.append(_lock_held(_lock_path()))
+    checks.append(_lock_held(_lock_path(), fix))
     checks.append(_service_check())
     checks.append(_disk_check())
     return checks
