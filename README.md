@@ -58,7 +58,8 @@ chmod +x ~/.local/bin/sutest-bot ~/.local/bin/sutest-watch ~/.local/bin/sutest-t
 first on `PATH`.
 
 `sutest-tui` is the optional dashboard; it reads the same state and writes
-nothing. `sutest-tui --plain` prints every panel and exits, for pipes and logs.
+nothing. `sutest-tui --plain` prints every panel and exits, for pipes and logs;
+it also falls back to that output when stdout is not a TTY.
 
 ## First run
 
