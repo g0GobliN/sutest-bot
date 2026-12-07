@@ -2507,6 +2507,8 @@ def setup_main(argv: list[str]) -> int:
     parser.add_argument("--dry-run", action="store_true",
                         help="show the plan and write nothing")
     args = parser.parse_args(argv)
+    if args.service and args.no_service:
+        parser.error("--service and --no-service are mutually exclusive")
     interactive = sys.stdin.isatty() and not args.yes
 
     print("Sutra Bot Review — Your projects. Always reviewed.")
@@ -2541,6 +2543,9 @@ def setup_main(argv: list[str]) -> int:
 
     if args.no_service:
         print("Service: skipped (--no-service).")
+    elif args.dry_run:
+        state, detail = install_service(args.interval, dry_run=True)
+        print(f"Service: {state} — {detail}")
     else:
         proceed = args.service
         if interactive and not args.dry_run:
