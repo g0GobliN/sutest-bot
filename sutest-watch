@@ -317,8 +317,10 @@ def reviewed_repos(state: dict, cap: int = 5) -> list[str]:
 def pass_once(state: dict, *, dry_run: bool, limit: int, bots: bool,
               hours: float, auto: bool, issues: bool = True,
               issue_limit: int = 3) -> int:
-    repos = watching_repos()
+    # One snapshot: a pause between two reads must not let a repository through
+    # the pinned list while being skipped by the discovery list.
     paused = set(paused_repos())
+    repos = [repo for repo in active_repos() if repo not in paused]
     if auto:
         # Only what is being worked on right now. A repository that was reviewed
         # once is not kept in the rotation: reviews follow the work, not the
@@ -479,7 +481,7 @@ def main(argv: list[str]) -> int:
         elif root:
             print(f"{root}: no GitHub origin remote", file=sys.stderr)
             return 1
-        elif looks_like_path(target):
+        elif looks_like_path(target) or Path(target.split("/")[0]).is_dir():
             print(f"{target}: not a Git checkout with a GitHub origin remote", file=sys.stderr)
             return 1
         elif target.count("/") != 1:

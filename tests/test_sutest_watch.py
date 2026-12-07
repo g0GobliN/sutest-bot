@@ -78,7 +78,7 @@ class ProjectRegistration(unittest.TestCase):
             self.assertEqual(watch.project_repo("owner/name"), ("", ""))
 
     def test_a_path_like_argument_is_recognised(self):
-        for value in ("/home/user/project", "~/project", "./project", "../project"):
+        for value in ("/opt/example-project", "~/project", "./project", "../project"):
             self.assertTrue(watch.looks_like_path(value), value)
         self.assertFalse(watch.looks_like_path("owner/name"))
 
@@ -122,6 +122,10 @@ class ProjectRegistration(unittest.TestCase):
             try:
                 watch.save_paused([])
                 self.assertFalse(paused.exists())
+                watch.write_paused(["owner/name"])
+                watch.save_paused([])
+                self.assertIn("# repositories paused", paused.read_text(encoding="utf-8"))
+                self.assertNotIn("\nowner/name", paused.read_text(encoding="utf-8"))
             finally:
                 watch.PAUSED = old
 
