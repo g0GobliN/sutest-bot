@@ -33,5 +33,6 @@ Security = "https://github.com/g0GobliN/sutest-bot/security/advisories/new"
 
 [tool.setuptools]
 # The three commands are self-contained standard-library scripts; setuptools
-# installs them verbatim and rewrites the shebang to the build interpreter.
+# gives each the special "#!python" shebang, which pip rewrites to the
+# interpreter of the environment that installs it (venv or pipx included).
 script-files = ["sutest-bot", "sutest-watch", "sutest-tui"]
