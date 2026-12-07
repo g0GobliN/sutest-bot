@@ -159,6 +159,21 @@ watcher log), **Settings** (provider, model, key presence, interval, paths) and
 **Doctor**. Keys: `q` quit, `j`/`k` scroll, `g`/`G`, Tab/arrows and `1`-`7` for
 a panel, `r` refresh. `sutest-tui --plain` prints the data panels for pipes.
 
+```text
+== Dashboard ==
+Sutra Bot Review — Your projects. Always reviewed.
+
+Service      active
+Projects     3 registered, 1 paused
+Reviewed     40 head(s)
+Triaged      54 issue(s)
+
+== Projects ==
+owner/one        pinned
+owner/two        paused
+owner/three      detected
+```
+
 ## Running it continuously
 
 A user unit keeps the watcher alive. `~/.config/systemd/user/sutest-watch.service`:
@@ -227,6 +242,42 @@ issue reads `bug, ready-for-agent, area:tests` instead of a lone status label.
 - The model's own cost line (model id, token counts) goes to stderr for the operator and
   never into the public comment.
 
+## Security and privacy
+
+- Authentication is delegated: `gh` holds the GitHub token, and this project never reads
+  or stores it.
+- The model key comes from `COMMANDCODE_API_KEY` or `~/.dsh/.credentials.yaml`. It is
+  never written to a project directory, a report, a log line or the dashboard.
+- The deterministic checks run locally. When a model pass runs, the pull-request diff,
+  the tests' cited files and the other reviewers' comments are sent to the configured
+  endpoint; the model id and token counts stay on stderr.
+- State, logs and locks live under your home directory, not in a repository.
+- Report a vulnerability privately through the repository's Security tab; see
+  `SECURITY.md`.
+
+## Architecture
+
+Three executables share state but have separate roles:
+
+| Part | Role |
+|---|---|
+| `sutest-bot` | One pull request or issue: collect, check, render, post |
+| `sutest-watch` | Discover projects, poll, call `sutest-bot`, keep the state |
+| `sutest-tui` | Read the state, logs and Doctor report; write nothing |
+
+The review engine is independent of the dashboard: `sutest-watch` calls the same
+`sutest-bot` command the user runs by hand, and every report carries a hidden stamp
+with the head commit it judged, so a commit is reviewed once and a reply is the only
+thing that reopens it. There is no hosted service and no database.
+
+| Data | Default path |
+|---|---|
+| State (reviewed heads, triaged issues) | `~/.local/share/sutest-bot/state.json` |
+| Log | `~/.local/share/sutest-bot/reviewer.log` |
+| Pinned projects | `~/.config/sutest-bot/repos` |
+| Paused projects | `~/.config/sutest-bot/paused` |
+| Lock | `~/.cache/sutest-bot/reviewer.lock` |
+
 ## Limitations
 
 - Inline comments can only be placed on lines the diff adds or removes; a finding
@@ -235,3 +286,8 @@ issue reads `bug, ready-for-agent, area:tests` instead of a lone status label.
   pass signal is the `bot-review` commit status, not an approval badge.
 - The deterministic checks are heuristics (credential patterns, conflict markers,
   leftover debug, tests for source changes); the model pass is what reads intent.
+
+## Contributing and license
+
+See `CONTRIBUTING.md` for setup, tests and the pull-request rules, `CODE_OF_CONDUCT.md`
+for the community standard, and `LICENSE` for the MIT terms.
