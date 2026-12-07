@@ -7,6 +7,8 @@ heads, recent activity and the Doctor report. It writes nothing.
 
     sutest-tui              # the interactive dashboard
     sutest-tui --plain      # print every panel and exit (pipes, logs)
+
+When stdout is not a TTY the plain panels are printed instead of starting curses.
 """
 
 from __future__ import annotations
@@ -25,6 +27,8 @@ PAUSED = HOME / ".config/sutest-bot/paused"
 LOG = HOME / ".local/share/sutest-bot/reviewer.log"
 
 TABS = ("Dashboard", "Projects", "Reviews", "Activity", "Doctor")
+
+_CACHE: dict[str, list] = {}
 
 
 def read_json(path: Path) -> dict:
@@ -53,22 +57,34 @@ def entries(path: Path) -> list[str]:
 
 
 def parse_watch_list(text: str) -> list[tuple[str, str]]:
-    """Read ``sutest-watch list`` output: (repository, pinned/paused/detected)."""
+    """Read ``sutest-watch list`` output: (repository, pinned/paused/detected).
+
+    The watcher prints the state word first (``sutest-watch``, its ``list``
+    branch: ``f"{mark:8} {repo}"``), but the token order is not relied on: each
+    line is read for the state word and the repository token independently.
+    """
     rows: list[tuple[str, str]] = []
     for line in text.splitlines():
         parts = line.split()
-        if len(parts) >= 2 and parts[0] in ("pinned", "paused", "detected"):
-            rows.append((parts[1], parts[0]))
+        state = next((part for part in parts if part in ("pinned", "paused", "detected")), "")
+        repo = next((part for part in parts if "/" in part and not part.startswith("(")), "")
+        if state and repo:
+            rows.append((repo, state))
     return rows
 
 
 def detected_projects() -> list[str]:
+    if "detected" in _CACHE:
+        return _CACHE["detected"]
     command = shutil_which("sutest-watch") or str(Path(__file__).resolve().with_name("sutest-watch"))
     try:
         proc = subprocess.run([command, "list"], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
-        return []
-    return [repo for repo, state in parse_watch_list(proc.stdout) if state == "detected"]
+        _CACHE["detected"] = []
+    else:
+        _CACHE["detected"] = [repo for repo, state in parse_watch_list(proc.stdout)
+                              if state == "detected"]
+    return _CACHE["detected"]
 
 
 def project_rows(detected: list[str] | None = None) -> list[tuple[str, str]]:
@@ -88,7 +104,13 @@ def project_rows(detected: list[str] | None = None) -> list[tuple[str, str]]:
 
 
 def review_rows(state: dict, limit: int = 100) -> list[tuple[str, str, str]]:
-    """Reviewed heads, newest key first: repository, pull request, commit."""
+    """Reviewed heads, newest key first: repository, pull request, commit.
+
+    ``sutest-watch`` stores ``f"{repo}#{number}"`` for a pull request and
+    ``f"{repo}!{number}"`` for an issue (its ``pass_once`` and issue loop), and
+    GitHub repository names cannot contain ``#`` or ``!``, so exactly one marker
+    identifies the kind.
+    """
     rows: list[tuple[str, str, str]] = []
     for key in reversed(list(state)):
         if "#" not in key or "!" in key:
@@ -132,14 +154,18 @@ def service_state() -> str:
 
 
 def doctor_report() -> list[str]:
+    if "doctor" in _CACHE:
+        return _CACHE["doctor"]
     command = shutil_which("sutest-bot") or str(Path(__file__).resolve().with_name("sutest-bot"))
     try:
         proc = subprocess.run([command, "doctor", "--check"], capture_output=True,
                               text=True, timeout=20)
     except (OSError, subprocess.TimeoutExpired) as error:
-        return [f"doctor could not run: {error}"]
+        _CACHE["doctor"] = [f"doctor could not run: {error}"]
+        return _CACHE["doctor"]
     text = proc.stdout + ("\n" if proc.stdout and proc.stderr else "") + proc.stderr
-    return text.splitlines()
+    _CACHE["doctor"] = text.splitlines()
+    return _CACHE["doctor"]
 
 
 def shutil_which(name: str) -> str:
@@ -258,6 +284,7 @@ def draw(stdscr, state: dict, active: int, offset: int, body: list[str]) -> None
 
 def run(stdscr, state: dict) -> None:
     setup_screen()
+    _CACHE.clear()
     active = 0
     offset = 0
     body = panel_lines(TABS[active], state)
@@ -267,6 +294,7 @@ def run(stdscr, state: dict) -> None:
         if key in (ord("q"), 27):
             return
         if key in (ord("r"),):
+            _CACHE.clear()
             state = read_json(STATE)
             offset = 0
             body = panel_lines(TABS[active], state)
@@ -279,7 +307,7 @@ def run(stdscr, state: dict) -> None:
             offset = 0
             body = panel_lines(TABS[active], state)
         elif ord("1") <= key <= ord("5"):
-            active = key - ord("1")
+            active = min(key - ord("1"), len(TABS) - 1)
             offset = 0
             body = panel_lines(TABS[active], state)
         elif key in (curses.KEY_DOWN, ord("j")):
