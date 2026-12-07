@@ -247,6 +247,14 @@ class Lifecycle(unittest.TestCase):
         self.assertFalse(called.called)
         self.assertEqual(state["owner/one#1"], "old")
 
+    def test_repeated_unreadable_pulls_eventually_drop_the_repository(self):
+        watch._pull_failures.clear()
+        self.addCleanup(watch._pull_failures.clear)
+        state = {"owner/one#1": "old"}
+        for _ in range(watch.FAIL_AFTER):
+            self.run_pass(state, None)
+        self.assertEqual(state, {})
+
 
 if __name__ == "__main__":
     unittest.main()

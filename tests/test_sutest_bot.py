@@ -1545,6 +1545,15 @@ class ConfigFiles(unittest.TestCase):
         path.chmod(0o644)
         self.assertEqual(prcheck.configured_key({"key_env": "NOPE", "key_file": ""}), "")
 
+    def test_a_symlinked_key_file_is_refused(self):
+        root = self.isolated()
+        target = root / "elsewhere"
+        target.write_text("stored\n", encoding="utf-8")
+        target.chmod(0o600)
+        path = root / "key"
+        path.symlink_to(target)
+        self.assertEqual(prcheck.configured_key({"key_env": "NOPE", "key_file": ""}), "")
+
     def test_the_key_resolution_order_is_env_then_file_then_legacy(self):
         root = self.isolated()
         legacy = root / "legacy.yaml"
@@ -1582,6 +1591,18 @@ class ConfigFiles(unittest.TestCase):
         self.assertNotIn("sk-real-secret", shown)
         self.assertNotIn("Bearer x", shown)
         self.assertIn("<redacted>", shown)
+        self.assertIn('"temperature": 0', shown)
+
+    def test_config_show_redacts_nested_secret_params(self):
+        root = self.isolated()
+        (root / "config.json").write_text(json.dumps(
+            {"provider": {"params": {"apiKey": "hidden", "access-token": "hidden2",
+                                     "temperature": 0}}}), encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            prcheck.config_main(["show"])
+        shown = out.getvalue()
+        self.assertNotIn("hidden", shown)
         self.assertIn('"temperature": 0', shown)
 
 

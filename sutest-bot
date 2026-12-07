@@ -1209,7 +1209,11 @@ def configured_key(provider: dict | None = None) -> str:
     # users can read is refused rather than trusted.
     path = credentials_path()
     try:
-        if path.exists() and (os.stat(path).st_mode & 0o077) == 0:
+        # A regular file, never a symlink or a device, and on POSIX no group or
+        # other access. Windows mode bits are not meaningful, so the per-user
+        # config directory is the protection there.
+        if (path.is_file() and not path.is_symlink()
+                and (os.name == "nt" or (os.stat(path).st_mode & 0o077) == 0)):
             stored = path.read_text(encoding="utf-8").strip()
             if stored:
                 return stored
@@ -3029,19 +3033,18 @@ def config_main(argv: list[str]) -> int:
         safe = json.loads(json.dumps(config))
         # Only values that could be a secret. key_env names a variable and
         # key_file names a path; hiding those makes the output useless.
-        secret_names = {"key", "api_key", "apikey", "token", "secret", "password",
-                        "authorization", "access_token", "client_secret"}
+        def redact(value, key: str = ""):
+            lowered = str(key).lower()
+            if any(word in lowered for word in ("key", "token", "secret", "password", "auth")):
+                return "<redacted>" if value else ""
+            if isinstance(value, dict):
+                return {name: redact(item, name) for name, item in value.items()}
+            if isinstance(value, list):
+                return [redact(item, key) for item in value]
+            return value
         for provider in (safe.get("provider") or {},):
             for name in list(provider):
-                if name.lower() in secret_names:
-                    provider[name] = "<redacted>" if provider.get(name) else ""
-            params = provider.get("params")
-            if isinstance(params, dict):
-                provider["params"] = {name: ("<redacted>" if str(name).lower() in secret_names
-                                             else value) for name, value in params.items()}
-            headers = provider.get("headers")
-            if isinstance(headers, dict):
-                provider["headers"] = {name: "<redacted>" for name in headers}
+                provider[name] = redact(provider[name], name)
         safe["credentials"] = {"api_key": "set" if configured_key() else "not set"}
         print(json.dumps(safe, indent=2, sort_keys=True))
         return 0
@@ -3288,8 +3291,10 @@ def issue_triage(issue: dict, context: str) -> tuple[list[str], str, str, str]:
     answer, _, error = model_chat(system, user, 1200)
     if error:
         label, reason = rule_triage(issue)
-        # The provider detail goes to the note, not into the posted reason.
-        return [label], "", f"issue triage unavailable: {error}", reason
+        # The provider detail is an operator line on stderr; neither the note
+        # nor the reason carries it into an issue.
+        print(f"issue triage unavailable: {error}", file=sys.stderr)
+        return [label], "", "issue triage unavailable", reason
     text = answer.strip()
     if text.startswith("```"):
         text = text.split("\n", 1)[-1].rsplit("```", 1)[0]
