@@ -1896,7 +1896,7 @@ NO_DEFECT = re.compile(
     r"|no finding"
     r"|not a (?:finding|defect)"
     r"|nothing to (?:fix|change)"
-    r"|n/?a"
+    r"|n/?a\b"
     r")"
     r"(?:[.;,]\s*(?:re-?verify|confirm|double-check)\b[^.;]*)?"
     r"[.\s]*$",
