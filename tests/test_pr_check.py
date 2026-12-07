@@ -993,3 +993,19 @@ class NewestReportWins(unittest.TestCase):
     def test_a_review_alone_is_returned(self):
         got = self._report(self._rows(("2026-12-07T04:51:12Z", "")))
         self.assertEqual(got["channel"], "review")
+
+
+class TheInlineCapStops(unittest.TestCase):
+    """Reaching the cap must end the scan, not walk the rest of the list."""
+
+    def test_findings_past_the_cap_are_left_unthreaded(self):
+        over = prcheck.MAX_INLINE + 4
+        findings = [prcheck.Finding(prcheck.HIGH, f"a.py:{n}", f"p{n}", "f")
+                    for n in range(over)]
+        r = prcheck.Report(pr={"number": 1}, findings=findings)
+        changed = {"a.py": set(range(over))}
+        with mock.patch.object(prcheck, "changed_lines", return_value=changed), \
+                mock.patch.object(prcheck, "own_inline_comments", return_value=[]):
+            got = prcheck.inline_comments(r, "o/r", "1")
+        self.assertEqual(len(got), prcheck.MAX_INLINE)
+        self.assertTrue(all(not f.threaded for f in findings[prcheck.MAX_INLINE:]))

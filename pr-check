@@ -63,9 +63,12 @@ class Finding:
     # A carried finding is always marked, including one whose first post was
     # rejected or whose line was never added: a later round cannot tell "this never
     # got a thread" from "it got one and the body drifted", and guessing wrong reopens
-    # the same problem on every push. The retry happens through the model instead —
-    # if the finding is still true, the model reports it as a finding of this round,
-    # which is unmarked and may open a thread.
+    # the same problem on every push (c4f00ae). The cost is accepted: a carried
+    # finding whose first post never went out is reported in the table from then on
+    # and does not get a second chance at a thread. The model can still surface it as
+    # this round's own finding — unmarked, so allowed a thread — but only if it
+    # rewords the problem, because the add loop drops an item whose problem text
+    # matches one already carried.
     threaded: bool = False
 
 
@@ -2460,13 +2463,15 @@ def inline_comments(
     changed = changed_lines(report)
     posted = own_inline_comments(repo, number)
     posted_bodies = {_body_key(item["body"]) for item in posted}
-    posted_keys = {_comment_key(item["path"], item["line"], item["body"])
-                   for item in posted}
     comments: list[tuple[Finding, dict]] = []
     seen: set[str] = set()
     for finding in report.findings:
         if len(comments) >= MAX_INLINE:
-            continue
+            # The cap bounds one post. The findings past it are not threaded, which
+            # is correct: they were never posted, so a later round may still file
+            # one. `continue` here read as "skip this one" but ran for every
+            # remaining finding, which just walked the list to no effect.
+            break
         if finding.threaded:
             continue
         match = re.match(r"^(?P<path>[^\s:]+):(?P<line>\d+)$", finding.where.strip())
@@ -2486,8 +2491,6 @@ def inline_comments(
             # one the fix moved it away from: the finding has its thread, so a later
             # round must not open a second one for it.
             finding.threaded = True
-            continue
-        if _comment_key(path, line, body) in posted_keys:
             continue
         seen.add(key)
         # The finding travels with its thread: two findings on one line open two
