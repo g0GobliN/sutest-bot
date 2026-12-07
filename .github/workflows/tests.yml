@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -11,10 +12,40 @@ permissions:
 jobs:
   unittest:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
+      - name: Compile the executables
+        run: python3 -m py_compile sutest-bot sutest-watch
       - name: Run the test suite
         run: python3 -m unittest discover -s tests -v
+      - name: Run the test module directly
+        run: python3 tests/test_sutest_bot.py
+      - name: Check the CLI entry points
+        run: |
+          chmod +x sutest-bot sutest-watch
+          ./sutest-bot --help >/dev/null
+          ./sutest-watch --help >/dev/null
+
+  hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: No conflict markers
+        run: |
+          if git grep -nE '^(<<<<<<<|=======|>>>>>>>)' -- . ':!*.md'; then
+            echo "conflict marker found" >&2
+            exit 1
+          fi
+      - name: No private paths
+        run: |
+          if git grep -nE '/home/[a-z][a-z0-9_-]+/' -- . ':!*.md' ':!tests/*'; then
+            echo "a machine-specific path is committed" >&2
+            exit 1
+          fi

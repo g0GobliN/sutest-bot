@@ -1,0 +1,11 @@
+* text=auto eol=lf
+
+*.py text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+
+# The two executables have no extension; keep them out of language detection
+# and mark them as text so a diff is readable.
+sutest-bot text eol=lf
+sutest-watch text eol=lf
