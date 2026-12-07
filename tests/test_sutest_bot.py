@@ -1287,6 +1287,8 @@ class Doctor(unittest.TestCase):
             path = Path(tmp) / "repos"
             path.write_text("not-a-repo\n", encoding="utf-8")
             self.assertEqual(prcheck._repos_file(path, fix=False).status, prcheck.FAIL)
+            path.write_text("./.\n", encoding="utf-8")
+            self.assertEqual(prcheck._repos_file(path, fix=False).status, prcheck.FAIL)
 
     def test_a_state_file_that_is_not_json_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1301,6 +1303,22 @@ class Doctor(unittest.TestCase):
         self.assertEqual(prcheck.doctor_exit([pass_]), 0)
         self.assertEqual(prcheck.doctor_exit([pass_, warn]), 1)
         self.assertEqual(prcheck.doctor_exit([pass_, fail]), 2)
+
+    def test_checking_a_lock_does_not_create_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reviewer.lock"
+            result = prcheck._lock_held(path, fix=False)
+            self.assertEqual(result.status, prcheck.PASS)
+            self.assertFalse(path.exists(), "--check must not create a lock file")
+
+    def test_a_leftover_lock_is_removed_only_when_fixing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reviewer.lock"
+            path.write_text("", encoding="utf-8")
+            self.assertEqual(prcheck._lock_held(path, fix=False).status, prcheck.WARNING)
+            self.assertTrue(path.exists())
+            self.assertEqual(prcheck._lock_held(path, fix=True).status, prcheck.FIXED)
+            self.assertFalse(path.exists())
 
 
 if __name__ == "__main__":
