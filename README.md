@@ -99,8 +99,10 @@ systemctl --user enable --now sutest-watch
 
 One watcher per machine: it holds an exclusive lock at
 `~/.cache/sutest-bot/reviewer.lock`, and a second instance exits instead of double
-reviewing. State lives in `~/.local/share/sutest-watch/state.json`, the log in
-`~/.local/share/sutest-watch/reviewer.log`.
+reviewing. State lives in `~/.local/share/sutest-bot/state.json`, the log in
+`~/.local/share/sutest-bot/reviewer.log`. A state file written by the pre-rename
+`pr-reviewer` is still read, so an upgrade resumes where it left off instead of
+reviewing every open pull request again.
 
 ## How often a pull request is reviewed
 

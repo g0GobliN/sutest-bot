@@ -2275,7 +2275,9 @@ def review_issue(args) -> int:
 
     rev = str(issue.get("updatedAt") or "")
     marker_text = f"<!-- sutest-bot issue rev={rev} -->"
-    answered = any(marker_text in str((c or {}).get("body") or "")
+    # Both markers, so an issue answered before the rename is not answered twice.
+    markers = (marker_text, f"<!-- sutra-review issue rev={rev} -->")
+    answered = any(any(marker in str((c or {}).get("body") or "") for marker in markers)
                    for c in issue.get("comments") or [])
     if answered:
         answer = ""
@@ -2377,6 +2379,24 @@ def main(argv: list[str]) -> int:
         return 4
 
 
+class _Locks:
+    """Every lock handle one review holds, closed together.
+
+    ``pr_lock`` takes more than one directory now, and returning the list would
+    have meant every ``lock.close()`` call site had to learn to iterate.
+    """
+
+    def __init__(self, handles):
+        self._handles = handles
+
+    def close(self) -> None:
+        for handle in self._handles:
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+
 def pr_lock(repo: str, number: str):
     """One reviewer at a time per pull request.
 
@@ -2386,11 +2406,18 @@ def pr_lock(repo: str, number: str):
     """
     import fcntl
 
-    root = pathlib.Path.home() / ".cache/sutest-bot"
-    root.mkdir(parents=True, exist_ok=True)
-    handle = (root / f"{repo.replace('/', '-')}-{number}.lock").open("w")
-    fcntl.flock(handle, fcntl.LOCK_EX)
-    return handle
+    # Both directories, so a pr-check from before the rename cannot post on the
+    # same pull request at the same time as this one. One object owns both
+    # handles, so every caller keeps its single ``close()``.
+    name = f"{repo.replace('/', '-')}-{number}.lock"
+    handles = []
+    for root in (pathlib.Path.home() / ".cache/sutest-bot",
+                 pathlib.Path.home() / ".cache/sutra-review"):
+        root.mkdir(parents=True, exist_ok=True)
+        handle = (root / name).open("w")
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        handles.append(handle)
+    return _Locks(handles)
 
 
 REVIEW_STAMP = "<!-- sutest-bot review sha={sha} -->"

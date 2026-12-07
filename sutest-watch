@@ -43,6 +43,26 @@ REPOS = HOME / ".config/sutest-bot/repos"
 CHECK = HOME / ".local/bin/sutest-bot"
 LOCK_DIR = HOME / ".cache/sutest-bot"
 
+# Every path this tool used before it was renamed. They are read, never written:
+# an upgrade must not look like a fresh install, or the watcher re-reviews every
+# open pull request and re-triages every issue it already handled.
+LEGACY_STATE = HOME / ".local/share/pr-reviewer/state.json"
+LEGACY_LOG = HOME / ".local/share/pr-reviewer/reviewer.log"
+LEGACY_REPOS = HOME / ".config/pr-reviewer/repos"
+LEGACY_LOCK_DIRS = (HOME / ".cache/sutra-review",)
+# A watcher from before the rename locks only the legacy directory, so both are
+# taken: either name excludes the other instead of double-reviewing one commit.
+LOCK_DIRS = (LOCK_DIR, *LEGACY_LOCK_DIRS)
+
+
+def first_existing(primary: Path, legacy: Path) -> Path:
+    """The new file if it is there, otherwise the old one.
+
+    Read-only by design: copying would fork the two histories, and a downgrade
+    would then resume from a state the old watcher never wrote.
+    """
+    return primary if primary.exists() or not legacy.exists() else legacy
+
 
 def log(message: str) -> None:
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
@@ -108,7 +128,7 @@ def discover_active(hours: float, roots: Path = ROOTS) -> list[str]:
 def active_repos() -> list[str]:
     """The repositories the reviewer is allowed to look at, in file order."""
     try:
-        raw = REPOS.read_text(encoding="utf-8").splitlines()
+        raw = first_existing(REPOS, LEGACY_REPOS).read_text(encoding="utf-8").splitlines()
     except OSError:
         return []
     out: list[str] = []
@@ -126,8 +146,10 @@ def write_repos(repos: list[str]) -> None:
 
 
 def load_state() -> dict:
+    # The legacy state is read when the new one does not exist yet, so an
+    # upgrade resumes from what was already reviewed instead of redoing it.
     try:
-        return json.loads(STATE.read_text())
+        return json.loads(first_existing(STATE, LEGACY_STATE).read_text())
     except (OSError, json.JSONDecodeError):
         return {}
 
@@ -291,18 +313,28 @@ def pass_once(state: dict, *, dry_run: bool, limit: int, bots: bool,
 
 
 def single_instance():
-    """Hold an exclusive lock for the lifetime of this process, or return None."""
-    path = LOCK_DIR / "reviewer.lock"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handle = open(path, "w")
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        handle.close()
-        return None
-    handle.write(str(os.getpid()))
-    handle.flush()
-    return handle
+    """Hold an exclusive lock for the lifetime of this process, or return None.
+
+    Every directory in ``LOCK_DIRS`` is locked, not just the current one: a
+    watcher installed before the rename holds only the legacy path, and taking
+    just the new one would let both run and review the same commit twice.
+    """
+    handles = []
+    for directory in LOCK_DIRS:
+        path = directory / "reviewer.lock"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(path, "w")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            for held in handles:
+                held.close()
+            return None
+        handle.write(str(os.getpid()))
+        handle.flush()
+        handles.append(handle)
+    return handles
 
 
 def main(argv: list[str]) -> int:
