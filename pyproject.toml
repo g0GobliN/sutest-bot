@@ -31,8 +31,10 @@ Homepage = "https://github.com/g0GobliN/sutest-bot"
 Issues = "https://github.com/g0GobliN/sutest-bot/issues"
 Security = "https://github.com/g0GobliN/sutest-bot/security/advisories/new"
 
+[project.scripts]
+sutest-bot = "sutest_runner:bot"
+sutest-watch = "sutest_runner:watch"
+sutest-tui = "sutest_runner:tui"
+
 [tool.setuptools]
-# The three commands are self-contained standard-library scripts; setuptools
-# gives each the special "#!python" shebang, which pip rewrites to the
-# interpreter of the environment that installs it (venv or pipx included).
-script-files = ["sutest-bot", "sutest-watch", "sutest-tui"]
+packages = ["sutest_runner"]

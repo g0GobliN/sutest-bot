@@ -33,6 +33,7 @@ import argparse
 import os
 import fcntl
 import json
+import shutil
 import subprocess
 import sys
 import time
@@ -43,7 +44,7 @@ STATE = HOME / ".local/share/sutest-bot/state.json"
 LOG = HOME / ".local/share/sutest-bot/reviewer.log"
 REPOS = HOME / ".config/sutest-bot/repos"
 PAUSED = HOME / ".config/sutest-bot/paused"
-CHECK = HOME / ".local/bin/sutest-bot"
+CHECK = Path(shutil.which("sutest-bot") or HOME / ".local/bin/sutest-bot")
 LOCK_DIR = HOME / ".cache/sutest-bot"
 
 # Every path this tool used before it was renamed. They are read, never written:
