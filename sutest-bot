@@ -2800,8 +2800,15 @@ def _confirm(prompt: str) -> bool:
 
 
 def gh_login() -> str:
-    raw = gh("api", "user", "--jq", ".login", check=False)
-    return raw.strip()
+    """The authenticated login, or "" with a reason printed. Never blocks silently."""
+    if not shutil.which("gh"):
+        print("GitHub CLI: not installed, so the owner default is unknown.")
+        return ""
+    state = _gh_check()
+    if state.status != PASS:
+        print(f"GitHub CLI: {state.detail}")
+        return ""
+    return gh("api", "user", "--jq", ".login", check=False).strip()
 
 
 PROVIDER_PRESETS = {
@@ -2983,6 +2990,7 @@ def setup_main(argv: list[str]) -> int:
         answer = _ask(f"GitHub owner(s) to watch, comma-separated [{default_owner}]: ")
         chosen = [part.strip() for part in re.split(r"[,\s]+", answer) if part.strip()]
         owners = chosen or ([default_owner] if default_owner else [])
+    previous_owners = list(existing_owners)
     if owners:
         config["workspace"]["owners"] = owners
         config["workspace"]["discovery"] = True
@@ -2991,11 +2999,15 @@ def setup_main(argv: list[str]) -> int:
         owners = existing_owners
         print(f"Owners:   {', '.join(existing_owners)}")
     else:
-        # Fail closed: automatic discovery over a directory without an owner
-        # allowlist would review any pushable repository it finds.
+        # Fail closed: discovery over a directory without an owner allowlist
+        # would review any pushable repository it finds. An install that already
+        # ran with discovery is told, not silently changed.
         config["workspace"]["discovery"] = False
         print("Owners:   none — automatic discovery stays off until one is set")
         print("          sutest-bot config workspace owners <owner,...>")
+        if config_path().exists() and not args.dry_run:
+            print("WARNING:  an existing configuration now has discovery off; "
+                  "add an owner to turn it back on.")
 
     interval = args.interval if args.interval is not None else int(
         config["workspace"].get("interval") or 120)

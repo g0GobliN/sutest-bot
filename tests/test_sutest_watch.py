@@ -218,7 +218,8 @@ class Lifecycle(unittest.TestCase):
                 mock.patch.object(watch, "discover_active", return_value=[]), \
                 mock.patch.object(watch, "paused_repos", return_value=[]), \
                 mock.patch.object(watch, "workspace_config",
-                                  return_value={"owners": ["owner"], "require_push": True}), \
+                                  return_value={"owners": ["owner", "maybe", "upstream"],
+                                                "require_push": True}), \
                 mock.patch.object(watch, "can_review", return_value=True), \
                 mock.patch.object(watch, "open_pulls", return_value=pulls), \
                 mock.patch.object(watch, "save_state"), \
@@ -257,6 +258,18 @@ class Lifecycle(unittest.TestCase):
         for _ in range(watch.FAIL_AFTER):
             self.run_pass(state, None)
         self.assertEqual(state, {})
+
+    def test_a_remembered_repo_under_a_removed_owner_is_forgotten(self):
+        state = {"gone/repo#1": "old"}
+        with mock.patch.object(watch, "active_repos", return_value=[]), \
+                mock.patch.object(watch, "paused_repos", return_value=[]), \
+                mock.patch.object(watch, "workspace_config",
+                                  return_value={"owners": ["owner"], "require_push": True}), \
+                mock.patch.object(watch, "open_pulls") as pulls, \
+                mock.patch.object(watch, "save_state"):
+            watch.pass_once(state, dry_run=False, limit=5, bots=False, hours=24,
+                            auto=False, issues=False)
+        self.assertFalse(pulls.called)
 
     def test_auto_discovery_is_off_without_an_owner(self):
         state = {}
