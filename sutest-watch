@@ -47,7 +47,6 @@ LOCK_DIR = HOME / ".cache/sutest-bot"
 # an upgrade must not look like a fresh install, or the watcher re-reviews every
 # open pull request and re-triages every issue it already handled.
 LEGACY_STATE = HOME / ".local/share/pr-reviewer/state.json"
-LEGACY_LOG = HOME / ".local/share/pr-reviewer/reviewer.log"
 LEGACY_REPOS = HOME / ".config/pr-reviewer/repos"
 LEGACY_LOCK_DIRS = (HOME / ".cache/sutra-review",)
 # A watcher from before the rename locks only the legacy directory, so both are

@@ -161,6 +161,13 @@ def latest_report_before(repo: str, number: str, sha: str) -> tuple[str, str]:
     return commit, body
 
 
+# Locations that describe the pull request's own shape rather than the diff.
+# ``review_shape`` recomputes every one of them for the current head, so carrying
+# them forward is what made a finding permanent: "does not close an issue" stayed
+# open after `Closes #16` was added, because the model only sees the diff.
+SHAPE_WHERE = frozenset({"pull request body", "body", "branch", "review", "tests"})
+
+
 def previous_findings(body: str) -> list[dict]:
     """Read the findings table of an earlier report back into the reviewer's items."""
     found: list[dict] = []
@@ -174,6 +181,13 @@ def previous_findings(body: str) -> list[dict]:
         if where.startswith("CI") or cells[2].startswith("check finished"):
             # A check's state describes one commit: ``check_ci`` reads it again
             # for this head, so carrying it would make one red run permanent.
+            continue
+        if where in SHAPE_WHERE or where.startswith("issue #"):
+            # The same argument applies to every finding about the pull request's
+            # own shape: ``review_shape`` reads the body, the branch and the title
+            # again for this head. Carrying one made it permanent — a "does not
+            # close an issue" finding outlived the `Closes #16` that answered it,
+            # because the model only ever sees the diff and cannot see a body edit.
             continue
         found.append({"severity": cells[0], "where": where,
                       "problem": cells[2], "fix": cells[3]})
@@ -2411,8 +2425,10 @@ def pr_lock(repo: str, number: str):
     # handles, so every caller keeps its single ``close()``.
     name = f"{repo.replace('/', '-')}-{number}.lock"
     handles = []
-    for root in (pathlib.Path.home() / ".cache/sutest-bot",
-                 pathlib.Path.home() / ".cache/sutra-review"):
+    # Sorted, so every process takes these locks in the same order and two of them
+    # cannot deadlock waiting on each other.
+    for root in sorted((pathlib.Path.home() / ".cache/sutest-bot",
+                        pathlib.Path.home() / ".cache/sutra-review")):
         root.mkdir(parents=True, exist_ok=True)
         handle = (root / name).open("w")
         fcntl.flock(handle, fcntl.LOCK_EX)
