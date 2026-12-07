@@ -91,7 +91,7 @@ def review_rows(state: dict, limit: int = 100) -> list[tuple[str, str, str]]:
     """Reviewed heads, newest key first: repository, pull request, commit."""
     rows: list[tuple[str, str, str]] = []
     for key in reversed(list(state)):
-        if "#" not in key:
+        if "#" not in key or "!" in key:
             continue
         repo, _, number = key.rpartition("#")
         if not repo:
@@ -106,7 +106,7 @@ def issue_rows(state: dict, limit: int = 100) -> list[tuple[str, str, str]]:
     """Triaged issues, recognised by the ``!`` marker the watcher stores."""
     rows: list[tuple[str, str, str]] = []
     for key in reversed(list(state)):
-        if "!" not in key:
+        if "!" not in key or "#" in key:
             continue
         repo, _, number = key.partition("!")
         if not repo:
@@ -138,7 +138,7 @@ def doctor_report() -> list[str]:
                               text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as error:
         return [f"doctor could not run: {error}"]
-    return (proc.stdout or proc.stderr).splitlines()
+    return (proc.stdout + proc.stderr).splitlines()
 
 
 def shutil_which(name: str) -> str:
@@ -165,7 +165,7 @@ def summary(state: dict) -> list[str]:
     ]
 
 
-def panel_lines(tab: str, state: dict) -> list[str]:
+def panel_lines(tab: str, state: dict, doctor: bool = True) -> list[str]:
     if tab == "Dashboard":
         return summary(state)
     if tab == "Projects":
@@ -185,7 +185,7 @@ def panel_lines(tab: str, state: dict) -> list[str]:
         lines = tail(LOG, 500)
         return lines or ["No activity recorded yet."]
     if tab == "Doctor":
-        return doctor_report()
+        return doctor_report() if doctor else ["Run `sutest-bot doctor --check` for the live report."]
     return []
 
 
@@ -193,18 +193,34 @@ def plain(state: dict) -> str:
     out: list[str] = []
     for tab in TABS:
         out.append(f"== {tab} ==")
-        out.extend(panel_lines(tab, state))
+        out.extend(panel_lines(tab, state, doctor=False))
         out.append("")
     return "\n".join(out)
 
 
-def draw(stdscr, state: dict, active: int, offset: int) -> None:
-    curses.curs_set(0)
+def setup_screen() -> None:
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
     if curses.has_colors():
-        curses.start_color()
-        curses.use_default_colors()
-        curses.init_pair(1, curses.COLOR_CYAN, -1)
-        curses.init_pair(2, curses.COLOR_BLACK, curses.COLOR_CYAN)
+        try:
+            curses.start_color()
+            curses.use_default_colors()
+            curses.init_pair(2, curses.COLOR_BLACK, curses.COLOR_CYAN)
+        except curses.error:
+            pass
+
+
+def page_rows(stdscr) -> int:
+    return max(1, stdscr.getmaxyx()[0] - 4)
+
+
+def clamp(offset: int, body: list[str], stdscr) -> int:
+    return max(0, min(offset, max(0, len(body) - page_rows(stdscr))))
+
+
+def draw(stdscr, state: dict, active: int, offset: int, body: list[str]) -> None:
     height, width = stdscr.getmaxyx()
     stdscr.erase()
     title = " Sutra Bot Review — Your projects. Always reviewed. "
@@ -222,7 +238,6 @@ def draw(stdscr, state: dict, active: int, offset: int) -> None:
         except curses.error:
             break
         x += len(label)
-    body = panel_lines(TABS[active], state)
     usable = max(1, height - 4)
     for row in range(usable):
         index = row + offset
@@ -241,9 +256,11 @@ def draw(stdscr, state: dict, active: int, offset: int) -> None:
 
 
 def run(stdscr, state: dict) -> None:
+    setup_screen()
     active = 0
     offset = 0
-    draw(stdscr, state, active, offset)
+    body = panel_lines(TABS[active], state)
+    draw(stdscr, state, active, offset, body)
     while True:
         key = stdscr.getch()
         if key in (ord("q"), 27):
@@ -251,15 +268,19 @@ def run(stdscr, state: dict) -> None:
         if key in (ord("r"),):
             state = read_json(STATE)
             offset = 0
+            body = panel_lines(TABS[active], state)
         elif key in (curses.KEY_RIGHT, ord("\t")):
             active = (active + 1) % len(TABS)
             offset = 0
+            body = panel_lines(TABS[active], state)
         elif key in (curses.KEY_LEFT,):
             active = (active - 1) % len(TABS)
             offset = 0
+            body = panel_lines(TABS[active], state)
         elif ord("1") <= key <= ord("5"):
             active = key - ord("1")
             offset = 0
+            body = panel_lines(TABS[active], state)
         elif key in (curses.KEY_DOWN, ord("j")):
             offset += 1
         elif key in (curses.KEY_UP, ord("k")):
@@ -267,8 +288,9 @@ def run(stdscr, state: dict) -> None:
         elif key == ord("g"):
             offset = 0
         elif key == ord("G"):
-            offset = max(0, len(panel_lines(TABS[active], state)) - 1)
-        draw(stdscr, state, active, offset)
+            offset = max(0, len(body) - page_rows(stdscr))
+        offset = clamp(offset, body, stdscr)
+        draw(stdscr, state, active, offset, body)
 
 
 def main(argv: list[str]) -> int:
