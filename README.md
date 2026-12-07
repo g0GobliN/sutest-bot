@@ -10,7 +10,9 @@ pushed commit.
   reviewed yet it reads the diff, runs the deterministic checks, optionally asks a model
   to read the changed lines, and posts one report: `BLOCK`, `NEEDS_REVISION` or `PASS`.
   A failing check, a credential, a conflict marker or a source change without a test
-  blocks; real findings are listed by severity with a fix each.
+  blocks; real findings are listed by severity with a fix each. A cancelled check is
+  named as a rerun and never blocks, and an empty check list is a note rather than a
+  finding about the change, so a late-registering workflow does not fail a pull request.
 - **Answers the previous round.** A review that follows a push reads the commits
   added since the review before it, so a fix is judged from the lines that changed
   rather than searched for in the whole diff. It also reads the comments other
