@@ -25,6 +25,7 @@ import re
 import subprocess
 import time
 import sys
+import datetime
 from dataclasses import dataclass, field
 
 BLOCK = "blocker"
@@ -46,7 +47,8 @@ MARKER = re.compile(r"^(<<<<<<<|=======|>>>>>>>)", re.M)
 FORBIDDEN = re.compile(r"(^|/)(\.env(\.|$)|[^/]+\.pem$|[^/]+\.key$|id_rsa|\.npmrc$|\.pypirc$)")
 ARTIFACT = re.compile(r"(^|/)(node_modules|dist|build|\.venv|__pycache__)/")
 TODO = re.compile(r"\b(TODO|FIXME|XXX)\b")
-ESCAPE = re.compile(r"(--no-verify|--force\b|git push -f|danger-full-access|--skip-git-repo-check)")
+# `--force` bare is an escape hatch; `--force-review`/`--force-with-lease` are not.
+ESCAPE = re.compile(r"(--no-verify|--force(?![\w-])|git push -f|danger-full-access|--skip-git-repo-check)")
 
 
 @dataclass
@@ -55,6 +57,19 @@ class Finding:
     where: str
     problem: str
     fix: str
+    # An earlier round already opened this finding's thread, so this round reports
+    # it in the table and opens no second comment.
+    #
+    # A carried finding is always marked, including one whose first post was
+    # rejected or whose line was never added: a later round cannot tell "this never
+    # got a thread" from "it got one and the body drifted", and guessing wrong reopens
+    # the same problem on every push (c4f00ae). The cost is accepted: a carried
+    # finding whose first post never went out is reported in the table from then on
+    # and does not get a second chance at a thread. The model can still surface it as
+    # this round's own finding — unmarked, so allowed a thread — but only if it
+    # rewords the problem, because the add loop drops an item whose problem text
+    # matches one already carried.
+    threaded: bool = False
 
 
 @dataclass
@@ -67,8 +82,9 @@ class Report:
     carried: list[dict] = field(default_factory=list)
     carried_commit: str = ""
 
-    def add(self, severity: str, where: str, problem: str, fix: str) -> None:
-        self.findings.append(Finding(severity, where, problem, fix))
+    def add(self, severity: str, where: str, problem: str, fix: str,
+            threaded: bool = False) -> None:
+        self.findings.append(Finding(severity, where, problem, fix, threaded))
 
     @property
     def blockers(self) -> list[Finding]:
@@ -213,9 +229,21 @@ def collect(number: str | None) -> Report:
     args += [
         "--json",
         "number,title,state,isDraft,mergeable,mergeStateStatus,reviewDecision,body,"
-        "additions,deletions,changedFiles,headRefName,baseRefName,url,author",
+        "additions,deletions,changedFiles,headRefName,headRefOid,baseRefName,"
+        "url,author",
     ]
     report.pr = gh_json(*args)
+    # The base commit is asked of the REST API, not of `pr view`: `baseRefOid` in a
+    # `--json` field list needs a gh newer than 2.46, and on an older one the call is
+    # rejected whole, so the review never starts. A lookup that fails leaves the base
+    # empty, which drops only the base-comparison settle rule below.
+    url = str(report.pr.get("url") or "")
+    repo = url.split("/pull/")[0].split("github.com/")[-1] if "/pull/" in url else REPO
+    try:
+        report.pr["baseRefOid"] = gh(
+            "api", f"repos/{repo}/pulls/{number}", "--jq", ".base.sha").strip()
+    except (SystemExit, TypeError):
+        report.pr["baseRefOid"] = ""
     report.checks = [c for c in checks_of(number)
                      if str(c.get("name") or "").lower() not in OUR_CONTEXTS]
     return report
@@ -321,11 +349,19 @@ def review_diff(report: Report) -> None:
     diff = gh("pr", "diff", str(report.pr.get("number")))
     added: list[tuple[str, int, str]] = []
     path = ""
+    line = 0
     for raw in diff.splitlines():
         if raw.startswith("+++ b/"):
             path = raw[6:]
+            line = 0
+        elif raw.startswith("@@"):
+            match = HUNK_RE.match(raw)
+            line = int(match.group(3)) if match else 0
         elif raw.startswith("+") and not raw.startswith("+++"):
-            added.append((path, 0, raw[1:]))
+            added.append((path, line, raw[1:]))
+            line += 1
+        elif line and not raw.startswith(("-", "\\")):
+            line += 1
 
     tests_touched = any("test" in p for p, _, _ in added)
     source_touched = [p for p, _, _ in added if not any(k in p for k in ("test", ".md", ".yml", ".yaml", "docs/"))]
@@ -346,9 +382,24 @@ def review_diff(report: Report) -> None:
         if ARTIFACT.search(path):
             report.add(HIGH, path, "build output or dependency directory added", "untrack it and ignore it")
             break
-    for path, _, line in added:
-        if ESCAPE.search(line) and not path.startswith(("docs/", "tests/")):
-            report.add(MEDIUM, path, f"escape hatch in added code: {line.strip()[:80]}",
+    for path, offset, text in added:
+        # Prose is not code: a README documenting `--force-review` is describing the
+        # flag, not recommending the escape hatch, and source_touched above already
+        # draws the same line ("test", ".md", ".yml", ".yaml", "docs/"). A line that
+        # starts with a comment marker is skipped for the same reason, so markdown
+        # belongs on that list.
+        if (path.startswith(("docs/", "tests/"))
+                or path.rsplit(".", 1)[-1].lower() in ("md", "rst", "txt", "adoc")
+                or text.lstrip().startswith(("#", "//", "*", ">"))):
+            continue
+        # The line that defines the pattern names every flag it looks for, so the
+        # check would report itself on the one change that maintains it.
+        if text.lstrip().startswith("ESCAPE = re.compile("):
+            continue
+        if ESCAPE.search(text):
+            where = f"{path}:{offset}" if offset else path
+            report.add(MEDIUM, where,
+                       f"escape hatch in added code: {text.strip()[:80]}",
                        "justify it in the PR body or remove it")
             break
     todos = [(p, ln) for p, _, ln in added if TODO.search(ln)]
@@ -470,29 +521,148 @@ def existing_report(repo: str, number: str, sha: str) -> dict:
                f"repos/{repo}/pulls/{number}/reviews?per_page=100"),
               ("comment", marker(sha),
                f"repos/{repo}/issues/{number}/comments?per_page=100"))
+    best: dict = {"channel": "", "id": "", "url": "", "body": "", "created": ""}
     for channel, stamp, endpoint in wanted:
         try:
             rows = json.loads(gh("api", endpoint, check=False) or "[]")
-        except (SystemExit, ValueError):
+        except (SystemExit, GhError, ValueError):
             continue
-        for row in rows if isinstance(rows, list) else []:
-            body = str(row.get("body") or "")
-            if stamp in body:
-                return {"channel": channel, "id": str(row.get("id") or ""),
-                        "url": str(row.get("html_url") or ""), "body": body}
-    return {"channel": "", "id": "", "url": "", "body": ""}
+        found = [row for row in (rows if isinstance(rows, list) else [])
+                 if stamp in str(row.get("body") or "")]
+        # A head can collect more than one report when a reply reopens the pass, or
+        # when a `--comment` run answers a watcher review, and the newest one is the
+        # round that answered. Choosing per channel made the channel win instead of
+        # the timestamp: the newer PASS sat behind an older NEEDS_REVISION that had
+        # been read first, and the commit kept the failing status it no longer
+        # deserved. The newest across both channels is the report.
+        for row in found:
+            when = str(row.get("submitted_at") or row.get("created_at") or "")
+            if when > best["created"]:
+                best = {"channel": channel, "id": str(row.get("id") or ""),
+                        "url": str(row.get("html_url") or ""),
+                        "body": str(row.get("body") or ""), "created": when}
+    return best
 
 
 def stored_verdict(body: str) -> str:
     """The verdict a posted report states, so a rerun can exit with it."""
-    # A passing report is one paragraph with no verdict line, so it is recognised
-    # by its opening sentence.
-    if body.lstrip().startswith("**BOT-REVIEW**") and "all good to go" in body:
+    # A passing report opens with its verdict instead of a findings table, so the
+    # opening line names it. The older paragraph shape said "all good to go".
+    # The opening line carries the verdict, and the dash between the two words is
+    # an em dash in one shape and a plain hyphen in another; matching the exact
+    # string made an older PASS report read as NEEDS_REVISION.
+    head = body.lstrip().split("\n", 1)[0].replace("\u2014", "-")
+    head = re.sub(r"\s+", " ", head)
+    if head.startswith("**BOT-REVIEW - PASS**"):
+        return "PASS"
+    if head.startswith("**BOT-REVIEW**") and "all good to go" in body:
         return "PASS"
     for name in ("BLOCK", "NEEDS_REVISION", "PASS"):
         if f"verdict **{name}**" in body:
             return name
     return "NEEDS_REVISION"
+
+
+def _author_comments(repo: str, number: str, since: str = "") -> list[dict]:
+    """Comments a trusted person left on the pull request conversation.
+
+    Own artifacts are dropped, everything below OWNER/MEMBER/COLLABORATOR is
+    dropped, and a failed read returns an empty list rather than raising: the
+    caller decides what a missing answer means.
+    """
+    if not repo or not number:
+        return []
+    out = gh("api", f"repos/{repo}/issues/{number}/comments?per_page=100", check=False)
+    try:
+        rows = json.loads(out or "[]")
+    except ValueError:
+        return []
+    found: list[dict] = []
+    for row in rows if isinstance(rows, list) else []:
+        body = str(row.get("body") or "")
+        if not body.strip() or _own_artifact(body):
+            continue
+        if str(row.get("author_association") or "").upper() not in TRUSTED_ASSOCIATIONS:
+            continue
+        when = _instant(str(row.get("created_at") or ""))
+        if since and when <= since:
+            continue
+        found.append({"body": body, "created": when})
+    return found
+
+
+def _instant(stamp: str) -> str:
+    """A GitHub timestamp as a string that sorts chronologically.
+
+    GitHub writes UTC times with a trailing Z and sub-second digits, and also
+    accepts an explicit offset; comparing those as raw text is right only while
+    every stamp has the same shape and length, which is not a property the API
+    promises. Parsing to a UTC timestamp means one file and one minute ordering
+    the same way whatever the offset.
+    """
+    text = str(stamp or "").strip()
+    if not text:
+        return ""
+    try:
+        when = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=datetime.timezone.utc)
+    return when.astimezone(datetime.timezone.utc).isoformat()
+
+
+def _answered_since(repo: str, number: str, created: str) -> bool:
+    """Whether a person answered the report after it was posted.
+
+    A reply is evidence the round could not weigh: somebody read the findings and
+    said something about them. Reusing the stored report would ignore that answer,
+    so a head that was reviewed before the reply gets one more pass. The pass that
+    follows is newer than the reply, which bounds the loop to one review per answer.
+
+    Only an issue comment counts. A reply inside a review thread is about one
+    finding, and one finding being discussed does not invalidate the round; the
+    review body the author writes to answer the report is on the pull request
+    conversation. A failed read also counts as no answer: the report is reused and
+    a broken request cannot make the same head review itself forever.
+    """
+    if not repo or not number or not created:
+        return False
+    posts = _author_comments(repo, number, since=_instant(created))
+    return bool(posts)
+
+
+def republish_report(repo: str, sha: str, body: str, with_status: bool) -> int:
+    """Exit with the report a commit already has, publishing its verdict again.
+
+    A --status rerun used to review the head a second time, and the watcher passes
+    --status on every pass, so one commit could collect two reviews. The report is
+    the record; republishing its verdict is the whole job of the rerun.
+    """
+    verdict = stored_verdict(body)
+    state = "success" if verdict == "PASS" else "failure"
+    # A rerun that only repeats the verdict must not rewrite the same status: each
+    # POST is a new entry in the commit's status history, and the watcher calls this
+    # on every pass. Publishing is for a state the commit does not carry yet.
+    if with_status and repo and sha and current_status(repo, sha) != state:
+        post_status(repo, sha, state,
+                    f"already reviewed at this commit — {verdict.lower()}")
+    return {"PASS": 0, "NEEDS_REVISION": 1, "BLOCK": 2}[verdict]
+
+
+def current_status(repo: str, sha: str) -> str:
+    """The review state this account already published on the commit, or ''."""
+    if not repo or not sha:
+        return ""
+    out = gh("api", f"repos/{repo}/commits/{sha}/status", check=False)
+    try:
+        statuses = json.loads(out or "{}").get("statuses") or []
+    except ValueError:
+        return ""
+    for item in statuses:
+        if item.get("context") == OUR_CONTEXT:
+            return str(item.get("state") or "")
+    return ""
 
 
 CODE_SUFFIX = {".py": "python", ".js": "js", ".mjs": "js", ".cjs": "js", ".ts": "ts", ".tsx": "ts", ".jsx": "js"}
@@ -529,8 +699,14 @@ def changed_lines(report: Report) -> dict[str, set[int]]:
 
 
 def head_text(repo: str, sha: str, path: str) -> str:
+    """The text of one file at one commit, or "" when it cannot be read.
+
+    An unknown ref answers with a JSON error whose ``.content`` is null, not with
+    empty output, so the literal null has to be refused: decoding it produced
+    mojibake that read as a file and let a settle check compare nonsense.
+    """
     raw = gh("api", f"repos/{repo}/contents/{path}?ref={sha}", "--jq", ".content", check=False)
-    if not raw.strip():
+    if not raw.strip() or raw.strip() == "null":
         return ""
     try:
         return base64.b64decode("".join(raw.split())).decode("utf-8", "replace")
@@ -765,6 +941,7 @@ COMMENT_MAX_CHARS = 1200  # characters kept from one such comment
 MODEL_MAX_INCREMENT = 40_000  # characters of the fix diff handed to the model
 OWN_INLINE_HEADS = ("**blocker**", "**high**", "**medium**", "**low**")
 MODEL_MAX_FINDINGS = 8
+MAX_INLINE = 6  # threads one round may open, so a round cannot flood the diff
 
 
 def api_key(name: str = "COMMANDCODE_API_KEY") -> str:
@@ -900,6 +1077,10 @@ def _own_artifact(body: str) -> bool:
     )
 
 
+TRUSTED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
+HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
 def _comment_row(item: dict, kind: str) -> dict | None:
     """One third-party comment as the review sees it, or None when unusable."""
     body = str(item.get("body") or "").strip()
@@ -918,7 +1099,288 @@ def _comment_row(item: dict, kind: str) -> dict | None:
         "state": str(item.get("state") or "").upper(),
         "when": str(item.get("submitted_at") or item.get("created_at") or ""),
         "body": body,
+        "trusted": str(item.get("author_association") or "").upper() in TRUSTED_ASSOCIATIONS,
     }
+
+
+
+
+def diff_hunks(diff_text: str) -> dict[str, list[dict]]:
+    """Per file, the line ranges a diff replaces and the code it removes.
+
+    A carried finding names the lines it judged. When the fix commit rewrites one of
+    them, the claim is about code that is no longer there, and answering it needs the
+    removed lines rather than the model's memory of them.
+    """
+    files: dict[str, list[dict]] = {}
+    path = ""
+    hunk: dict | None = None
+    for line in (diff_text or "").splitlines():
+        if line.startswith("diff --git "):
+            parts = line.split(" b/")
+            path = parts[1].strip() if len(parts) == 2 else ""
+            hunk = None
+            continue
+        match = HUNK_RE.match(line)
+        if match:
+            start = int(match.group(1))
+            count = int(match.group(2) or 1)
+            hunk = {"start": start, "end": start + max(count, 1) - 1,
+                    "removed": [], "added": []}
+            files.setdefault(path, []).append(hunk)
+            continue
+        if hunk is None:
+            continue
+        if line.startswith("-") and not line.startswith("---"):
+            hunk["removed"].append(re.sub(r"\s+", " ", line[1:]).strip())
+        elif line.startswith("+") and not line.startswith("+++"):
+            hunk["added"].append(re.sub(r"\s+", " ", line[1:]).strip())
+    return files
+
+
+def _code_spans(text: str) -> list[str]:
+    """Backticked code in a comment, long enough to be a whole statement."""
+    return [re.sub(r"\s+", " ", span).strip()
+            for span in re.findall(r"`([^`]{20,})`", text or "")]
+
+
+def _flat(text: object) -> str:
+    """Text on one line, so a wrapped quote still matches the code it quotes."""
+    return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def _deleted_here(item: dict, repo: str, base_sha: str, sha: str,
+                  diff_text: str = "") -> str:
+    """The reason a finding is about code this pull request deletes.
+
+    A finding describes the code it saw. When the sentence it quotes is in the file
+    before the change and gone from the file after it, the finding is answered by
+    the pull request itself; asking a later round the same question can only repeat
+    it.
+    """
+    where = str(item.get("where") or "")
+    path = where.rpartition(":")[0] or where
+    if not path or not repo or not base_sha:
+        return ""
+    before = head_text(repo, base_sha, path)
+    after = head_text(repo, sha, path)
+    if not before or not after:
+        return ""
+    before = re.sub(r"\s+", " ", before).strip()
+    after = re.sub(r"\s+", " ", after).strip()
+    text = " ".join(str(item.get(k) or "") for k in ("problem", "fix"))
+    spans = _quoted_spans(text) + _code_spans(text)
+    if not spans:
+        return ""
+    if not all(span not in after for span in spans):
+        return ""
+    if not any(span in before for span in spans):
+        return ""
+    # A sentence missing from the head file can also have moved to another file, so
+    # the diff has to show it on a removed line of the cited path before the finding
+    # counts as answered. Without this a refactor that relocates code settles every
+    # finding that quotes it while the code it describes is still there to answer for.
+    if diff_text:
+        hunks = diff_hunks(diff_text).get(path) or []
+        removed = " ".join(line for hunk in hunks for line in hunk["removed"])
+        removed = re.sub(r"\s+", " ", removed).strip()
+        if removed and not any(span in removed for span in spans):
+            return ""
+    return "the sentence it quotes is deleted by this pull request"
+
+
+def _words(text: str) -> set[str]:
+    """The words a claim is made of, for a restatement test."""
+    return {word for word in re.findall(r"[a-z_]{4,}", text.lower())}
+
+
+def _repeats_settled(item: dict, carried: list[dict]) -> bool:
+    """Whether a new finding restates a claim an earlier round already answered.
+
+    The model re-derives a refuted sentence from the code the pull request replaced
+    and reports it again as new. Answering it a second time only keeps the thread
+    open, so the repeat is dropped — but only a real restatement counts: the same
+    problem in the same file, or one whose wording is mostly the same words. Citing
+    one shared line is not enough, because two findings can argue different problems
+    about the same long condition, and dropping those loses real reports.
+    """
+    answered = [entry for entry in carried if entry.get("status") == "fixed"]
+    if not answered:
+        return False
+    key = _problem_key(str(item.get("problem") or ""))
+    path = str(item.get("where") or "").rpartition(":")[0]
+    quotes = set(_code_spans(str(item.get("problem") or "") + " "
+                             + str(item.get("fix") or "")))
+    for entry in answered:
+        if str(entry.get("where") or "").rpartition(":")[0] != path:
+            continue
+        if _problem_key(str(entry.get("problem") or "")) == key:
+            return True
+        # Wording alone is not enough: two defects can be phrased alike and one of
+        # them is new. A restatement also quotes the same code and shares most of
+        # its wording, so both have to hold before a report is thrown away.
+        said = set(_code_spans(str(entry.get("problem") or "") + " "
+                               + str(entry.get("fix") or "")))
+        if not quotes or quotes != said:
+            continue
+        words = _words(str(item.get("problem") or ""))
+        before = _words(str(entry.get("problem") or ""))
+        if not words or not before:
+            continue
+        if len(words & before) / len(words | before) >= 0.6:
+            return True
+    return False
+
+
+def _changed_paths(repo: str, earlier: str, sha: str) -> list[str] | None:
+    """Paths the commits between two refs touch, or None when they cannot be read.
+
+    Used to ask whether a name still exists anywhere in the head: a definition
+    that moved to another file is not deleted, and only a name that is gone from
+    the whole change can answer a finding. None is not an empty list: it says the
+    question could not be asked, and a caller must not read that as "moved
+    nowhere". The call is made once per run because the answer does not depend on
+    the finding.
+    """
+    if not repo or not earlier or not sha:
+        return None
+    out = gh("api", f"repos/{repo}/compare/{earlier}...{sha}", check=False)
+    try:
+        rows = json.loads(out or "{}")
+    except ValueError:
+        return None
+    if not isinstance(rows, dict):
+        return None
+    return [str(row.get("filename") or "") for row in rows.get("files") or []
+            if row.get("filename")]
+
+
+def _removed_since(item: dict, repo: str, earlier: str, sha: str,
+                   moved: list[str] | None = None) -> str:
+    """The reason a finding describes a name the previous round deleted.
+
+    The whole-pull-request diff shows the net change, so a function that one round
+    added and the next removed appears in neither its added nor its removed lines.
+    Comparing the two publishes shows it directly: the name the finding argues about
+    was there last round and is gone now.
+    """
+    where = str(item.get("where") or "")
+    path = where.rpartition(":")[0] or where
+    if not path or not repo or not earlier or not sha:
+        return ""
+    before = head_text(repo, earlier, path)
+    after = head_text(repo, sha, path)
+    if not before or not after:
+        return ""
+    for name in _symbols(item):
+        definition = re.compile(r"(?:async\s+)?(?:def|class)\s+" + re.escape(name) + r"\b")
+        if not definition.search(before) or re.search(
+                r"\b" + re.escape(name) + r"\b", after):
+            continue
+        # A rename or a move to another file keeps the code, so the finding still
+        # has something to answer for; only a name that exists nowhere in the head
+        # is gone. When the changed paths cannot be read the question is open, and
+        # an open question must not settle a finding.
+        if moved is None:
+            return ""
+        elsewhere = " ".join(head_text(repo, sha, other) for other in moved)
+        if re.search(r"\b" + re.escape(name) + r"\b", elsewhere):
+            continue
+        # A rename keeps the body and only changes the name, so the finding still
+        # has something to answer for; only a removed definition is answered.
+        body = re.search(r"(?:async\s+)?(?:def|class)\s+" + re.escape(name)
+                         + r"\b[^\n]*\n((?:[ \t]+[^\n]*\n?)+)", before)
+        kept = re.sub(r"\s+", " ", body.group(1)).strip() if body else ""
+        if kept and kept in re.sub(r"\s+", " ", after):
+            return ""
+        return f"the last round removed `{name}`, which this finding names"
+    return ""
+
+
+def _named_removed(item: dict, diff_text: str, head: str) -> str:
+    """The reason a finding is about code this pull request deletes outright.
+
+    Only a definition counts. A finding that names a function whose definition the
+    change deletes, and that survives in no added line and in no copy of the cited
+    file, describes a version the change replaces; a name that merely appears as a
+    call can have moved into another file, so it is left alone. Saying which
+    definition is gone is checkable; asking a later round the same question repeats
+    the sentence.
+    """
+    defs = [code for hunks in diff_hunks(diff_text).values()
+            for hunk in hunks for code in hunk["removed"]
+            if re.match(r"(?:async\s+)?(?:def|class)\s", code.lstrip())]
+    remainder = [code for hunks in diff_hunks(diff_text).values()
+                 for hunk in hunks for code in hunk["removed"]
+                 if code not in defs]
+    removed = defs
+    added = [code for hunks in diff_hunks(diff_text).values()
+             for hunk in hunks for code in hunk["added"]]
+    if not removed or not head:
+        return ""
+    gone = "\n".join(removed)
+    stays = "\n".join(added + remainder) + "\n" + head
+    for name in _symbols(item):
+        if re.search(r"\b" + re.escape(name) + r"\b", gone) \
+                and not re.search(r"\b" + re.escape(name) + r"\b", stays):
+            return f"the pull request deletes `{name}`, which this finding names"
+    return ""
+
+
+def _symbols(item: dict) -> list[str]:
+    """The identifiers a finding names in backticks, longest first."""
+    text = " ".join(str(item.get(k) or "") for k in ("problem", "fix"))
+    names = [span.strip() for span in re.findall(r"`([^`]{3,60})`", text)]
+    return sorted({n for n in names if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", n)},
+                  key=len, reverse=True)
+
+
+def _shared_prefix(left: str, right: str) -> int:
+    """How many opening characters two lines of code have in common."""
+    return len(os.path.commonprefix([left, right]))
+
+
+def _refuted(item: dict, comments: list[dict], diff_text: str) -> str:
+    """The reason a carried finding is settled by an answer that quotes this diff.
+
+    A reviewer can be wrong, and repeating a wrong claim every round makes it
+    permanent. The author of the change is the authority on what the diff does: when
+    a comment quotes a line this pull request deletes, any carried finding about the
+    same file that argues from that same line is answered — the code it describes is
+    the code before the change, so there is nothing left to fix.
+
+    The finding has to quote the line it argues about. A shared prefix is not enough:
+    two findings can argue about different clauses of one long condition, and only the
+    clause the author quoted has been answered.
+    """
+    where = str(item.get("where") or "")
+    path = where.rpartition(":")[0] or where
+    hunks = diff_hunks(diff_text).get(path) or []
+    removed = [code for hunk in hunks for code in hunk["removed"]]
+    if not removed:
+        return ""
+    stems = [span.rstrip(":… ").strip()
+             for span in _code_spans(" ".join(str(item.get(k) or "")
+                                              for k in ("problem", "fix")))]
+    stems = [stem for stem in stems if len(stem) >= 20]
+    if not stems:
+        return ""
+    for row in comments:
+        if not row.get("trusted"):
+            continue
+        body = _flat(row.get("body"))
+        for code in removed:
+            if code not in body:
+                continue
+            for stem in stems:
+                # The quoted stretch may be the head of the removed line or its
+                # tail (a condition that continues previous lines), so both ends
+                # count as the same line.
+                shown, said = code.strip(), stem.strip()
+                if shown.startswith(said) or shown.endswith(said):
+                    return ("the author quoted the line this pull request removes: "
+                            + code[:80])
+    return ""
 
 
 def other_review_comments(repo: str, number: str) -> list[dict]:
@@ -999,9 +1461,14 @@ def model_prompt(pr: dict, previous: list[dict] | None, ci: str,
         "You are a strict senior reviewer of an agent-authored pull request. "
         "Read the diff and report only problems this diff introduces. "
         "Answer with JSON only: {\"summary\": \"one sentence about what the change does and its main risk\", "
-        "\"findings\": [{\"file\": \"path\", \"line\": 1, \"severity\": \"blocker|high|medium|low\", "
+        "\"findings\": [{\"file\": \"path\", \"line\": 12, \"severity\": \"blocker|high|medium|low\", "
         "\"problem\": \"what is wrong\", \"fix\": \"the concrete change\"}]}. "
-        "No style nitpicks, no praise, at most " + str(MODEL_MAX_FINDINGS) + " findings. "
+        "Put the line number the problem is on. A problem that belongs to the file as a "
+        "whole gets the nearest line this diff adds; never send 1 as a placeholder, "
+        "because a comment on line 1 hides where the problem is. "
+        "No style nitpicks, no praise, at most " + str(MODEL_MAX_FINDINGS) + " findings, "
+        "and at most three of them low: a low finding must name a concrete defect, not "
+        "an improvement worth considering. "
         "Report a blocker only for data loss, credential exposure, a security hole, or code that cannot run."
         " When your reading of the code finds no defect, return no finding for it: a "
         "finding states a defect and the concrete change that fixes it."
@@ -1185,7 +1652,8 @@ def trim_diff(diff_text: str, previous: list[dict] | None,
 
 def review_with_model(report: Report, previous: list[dict] | None = None,
                       repo: str = "", number: str = "", sha: str = "",
-                      previous_commit: str = "") -> None:
+                      previous_commit: str = "", comments: list[dict] | None = None,
+                      increment: str = "", diff_text: str = "") -> None:
     """Add the model's findings to the report, failing open and saying so.
 
     A previous finding stays a finding unless the model says this diff fixed it, so an
@@ -1194,11 +1662,15 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
     last review, so a fix is judged from the lines it changed and a third-party comment
     is answered instead of ignored.
     """
-    comments = other_review_comments(repo, number) if repo and number else []
-    increment = ""
+    comments = comments if comments is not None else (
+        other_review_comments(repo, number) if repo and number else [])
     try:
-        diff_text = gh("pr", "diff", str(report.pr.get("number")))
-        increment = changes_since(repo, previous_commit, sha) if previous_commit else ""
+        diff_text = diff_text or gh("pr", "diff", str(report.pr.get("number")))
+        # Kept before trimming: the settle checks below ask about the net change of
+        # the whole pull request, and trim_diff drops files nobody cited.
+        whole = diff_text
+        if not increment and previous_commit:
+            increment = changes_since(repo, previous_commit, sha)
         diff_text = trim_diff(diff_text, previous, MODEL_MAX_DIFF)
     except (SystemExit, GhError) as error:
         print(f"model review unavailable: {error}", file=sys.stderr)
@@ -1235,14 +1707,41 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
                 print(f"dropped a carried finding whose fix asks for nothing: "
                       f"{item['where']}", file=sys.stderr)
                 continue
-            report.add(item["severity"], item["where"], item["problem"], item["fix"])
+            # A thread belongs to the round that first reported the finding. From
+            # then on the table is the report: the item is listed every round until
+            # it is fixed, with the reason, and the author reads the same table. A
+            # second comment for one problem is what buried a pull request in more
+            # than a hundred of them.
+            #
+            # Whether a thread actually exists is asked of the pull request, not
+            # remembered in the report: a carried finding that was never filed (its
+            # line was not an added one, or the post was rejected) stays unthreaded
+            # and can still get its one comment when a later push touches the line.
+            # The lookup is cached for the run, so this costs no extra request.
+            report.add(item["severity"], item["where"], item["problem"], item["fix"],
+                       threaded=_has_thread(item, report.findings, repo, number))
+        # The thread is marked as filed even when the round that first reported
+        # it had nowhere to put it: the comment needs a line the diff adds, and a
+        # finding about unchanged code has none. Such a finding is reported in
+        # the table from the first round; opening its thread later, on a push
+        # that happens to touch the line, is what re-filed it on every push.
             unfixed += 1
     seen = {f.where + "|" + f.problem for f in report.findings}
     carried = {_problem_key(item["problem"]) for item in report.carried}
+    # A settled claim must not come back as a new finding: the model re-derives the
+    # same sentence from the code the pull request replaced, and posting it again is
+    # what makes a wrong finding permanent.
     added = 0
     for item in findings:
         key = item["where"] + "|" + item["problem"]
         if key in seen or _problem_key(item["problem"]) in carried:
+            continue
+        # Only a repeat of a claim an earlier round already answered is dropped
+        # here. Settling a brand-new finding from the same evidence would also
+        # settle one that correctly reports code this change should not delete.
+        if _repeats_settled(item, report.carried):
+            print(f"dropped a finding that repeats a settled one: {item['where']}",
+                  file=sys.stderr)
             continue
         if _states_no_defect(item["problem"], item["fix"]):
             print(f"dropped a finding whose fix asks for nothing: {item['where']}",
@@ -1356,9 +1855,61 @@ def render_pass(report: Report) -> str:
     return "\n".join(lines)
 
 
+def _thread_note(report: Report) -> str:
+    """A line for the findings whose line is not part of the change.
+
+    An inline comment needs an added line. A finding about code the pull request
+    does not change has nowhere to attach, and dropping it silently made a real
+    problem look like a display quirk; the table says so instead.
+    """
+    changed = changed_lines(report)
+    missed = []
+    for finding in report.findings:
+        path, _, hint = finding.where.rpartition(":")
+        line = int(hint) if hint.isdigit() else 0
+        if line and line not in changed.get(path or finding.where, set()):
+            missed.append(finding)
+    if not missed:
+        return ""
+    places = ", ".join("`" + finding.where + "`" for finding in missed[:4])
+    more = " and more" if len(missed) > 4 else ""
+    return ("Inline comments are filed on the lines this pull request adds. "
+            f"{places}{more} describe code the change does not touch, so they stay "
+            "in the table.")
+
+
+# Finding.severity holds the lowercase word the table prints, so the rank has to
+# be looked up the same way; ranking uppercase keys against it ranked nothing.
+# Keyed on the constants, not on hand-typed strings: ``BLOCK`` is "blocker", so a
+# literal "block" key never matched it, every blocker scored the default 3 and
+# sorted last, and the eight-finding cap dropped it while eight "high" findings
+# survived — the one finding that must reach the reader was the first to go.
+SEVERITY_ORDER = {BLOCK: 0, HIGH: 1, MEDIUM: 2, LOW: 3}
+
+
+def _capped(findings: list[Finding]) -> list[Finding]:
+    """The findings worth one round's attention, worst first.
+
+    The prompt asks for at most eight and the model sometimes returns eighteen.
+    A table that long is not a review, it is a wall: the two or three that matter
+    are buried between restatements of the same point. The cap keeps the worst
+    and says below how many were left out, so nothing is lost silently.
+    """
+    if len(findings) <= MODEL_MAX_FINDINGS:
+        return findings
+    ranked = sorted(findings, key=lambda f: (SEVERITY_ORDER.get(
+        str(f.severity).lower(), len(SEVERITY_ORDER)), f.where))
+    return ranked[:MODEL_MAX_FINDINGS]
+
+
 def render(report: Report) -> str:
     pr = report.pr
-    report.findings = dedupe_findings(report.findings)
+    before = len(dedupe_findings(report.findings))
+    report.findings = _capped(dedupe_findings(report.findings))
+    if len(report.findings) < before:
+        report.notes.append(
+            f"{before - len(report.findings)} further finding(s) fell outside this "
+            f"round's {MODEL_MAX_FINDINGS}; the worst are listed above")
     if report.verdict() == "PASS":
         return render_pass(report)
     out = [f"**BOT-REVIEW** · #{pr.get('number')} {pr.get('title')}", ""]
@@ -1426,6 +1977,11 @@ def render(report: Report) -> str:
         out.append("```")
 
     notes = [n for n in report.notes if not n.startswith("code review:")]
+    # Only a report with a pull request can answer which lines are added; a report
+    # rendered without one (an offline dry run) has no diff to compare against.
+    thread_note = _thread_note(report) if report.pr.get("number") and report.pr.get("headRefOid") else ""
+    if thread_note:
+        notes.insert(0, thread_note)
     if notes:
         out.append("")
         out.append("**Notes**")
@@ -1790,7 +2346,9 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--wait-seconds", type=float, default=600.0,
                         help="wait this long for running checks before writing the verdict")
     parser.add_argument("--status", action="store_true",
-                        help="publish a sutra-review commit status: pending while reviewing, then success/failure")
+                        help="publish the bot-review commit status: pending while reviewing, "
+                             "then success/failure. A head that already has a report keeps it: "
+                             "republish its verdict, never review it twice (use --force-review)")
     args = parser.parse_args(argv)
     global REPO
     REPO = (args.repo or "").strip()
@@ -1847,20 +2405,141 @@ def viewer_login() -> str:
         return ""
 
 
-def inline_comments(report: Report) -> list[dict]:
-    """Findings that can be attached to a changed line, one comment per finding."""
-    files = set(changed_lines(report))
-    comments = []
+def _body_key(body: str) -> str:
+    """The text of a comment, normalised for comparison."""
+    return " ".join(body.split()).lower()
+
+
+def _comment_key(path: str, line: object, body: str) -> str:
+    """What makes two inline comments the same thread, not just the same sentence.
+
+    The whole normalised body is part of the identity. Cutting it short made two
+    different findings that open with the same sentence look like one thread, so
+    the second one was never posted. A reworded repeat is not matched here: the
+    carried-finding path knows that the finding persisted and keeps it in the
+    table instead of opening a second thread for it.
+    """
+    return f"{path}:{line}:{_body_key(body)}"
+
+
+_POSTED_CACHE: dict[tuple[str, str], list[dict]] = {}
+
+
+def own_inline_comments(repo: str, number: str) -> list[dict]:
+    """The inline comments this account already posted on the pull request.
+
+    The result is cached for the run: a review fetches it once, and the paginated
+    call used to be repeated for every round on a thread with a hundred comments.
+    With no known login every comment counts, whatever its author: the check then
+    errs towards not repeating a sentence that is already on the pull request,
+    instead of switching itself off exactly when it cannot tell whose it is.
+    """
+    if not repo or not number:
+        return []
+    key = (repo, number)
+    if key in _POSTED_CACHE:
+        return _POSTED_CACHE[key]
+    login = REVIEW_LOGIN or viewer_login()
+    # The login is compared here, not inside the jq program: gh api has no --arg,
+    # and interpolating it into jq breaks on a quote and matches nothing on an
+    # empty string, which would silently disable the check this cache feeds.
+    raw = gh("api", f"repos/{repo}/pulls/{number}/comments", "--paginate",
+             "--jq", '.[] | [.user.login, .path, (.line // .original_line // 0),'
+                     ' .body] | @json', check=False)
+    found: list[dict] = []
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        try:
+            author, path, number_at, body = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if login and str(author) != login:
+            continue
+        found.append({"path": str(path), "line": number_at, "body": str(body)})
+    _POSTED_CACHE[key] = found
+    return found
+
+
+def _has_thread(item: dict, findings: list[Finding], repo: str, number: str) -> bool:
+    """Whether this account already opened an inline thread for a carried finding.
+
+    Asked of the pull request rather than stored in the report. The body is what a
+    thread is keyed on, and the body here is the one ``inline_comments`` builds, so
+    a finding whose fix moved it to a new line still matches the comment it already
+    has. No login, no number or a failed read answers False only in the sense that
+    the finding may be filed once more; the body dedupe in ``inline_comments`` is
+    the second guard against that.
+    """
+    if not repo or not number:
+        return False
+    body = (f"**{item['severity']}** — {item['problem']}\n\n"
+            f"→ {item['fix']}")[:1500]
+    wanted = _body_key(body)
+    # Same key as inline_comments: a thread counts only when it is on the file the
+    # finding names, because the same sentence about another file is another claim.
+    path = str(item.get("where") or "").rpartition(":")[0] or str(item.get("where") or "")
+    return any(_body_key(str(post.get("body") or "")) == wanted
+               and str(post.get("path") or "") == path
+               for post in own_inline_comments(repo, number))
+
+
+def inline_comments(
+    report: Report, repo: str = "", number: str = ""
+) -> list[tuple[Finding, dict]]:
+    """New findings, each on a line this pull request actually adds.
+
+    A finding the earlier round already opened a thread for is reported in the
+    table and not posted again: a push must not add a second comment for the same
+    problem, which is what buried one pull request under more than a hundred
+    comments. A finding that never got a thread still can get one here. A line
+    outside the added set makes GitHub reject the whole review, so such a finding
+    stays in the table instead of failing the post. A body this account already
+    posted is never posted twice. Each comment is returned with the finding it
+    answers, so the caller marks exactly the findings that opened a thread.
+    """
+    changed = changed_lines(report)
+    posted = own_inline_comments(repo, number)
+    # Keyed by path and body, not body alone: a finding on another file that renders
+    # the same sentence is a different claim and must still be posted. The line is
+    # deliberately not part of the key — a thread whose code moved keeps its comment
+    # on the old line, and matching on the line would re-file it on the new one.
+    posted_bodies = {(str(item.get("path") or ""), _body_key(item["body"]))
+                     for item in posted}
+    comments: list[tuple[Finding, dict]] = []
+    seen: set[str] = set()
     for finding in report.findings:
+        if len(comments) >= MAX_INLINE:
+            # The cap bounds one post. The findings past it are not threaded, which
+            # is correct: they were never posted, so a later round may still file
+            # one. `continue` here read as "skip this one" but ran for every
+            # remaining finding, which just walked the list to no effect.
+            break
+        if finding.threaded:
+            continue
         match = re.match(r"^(?P<path>[^\s:]+):(?P<line>\d+)$", finding.where.strip())
         if not match:
             continue
         path, line = match.group("path"), int(match.group("line"))
-        if path not in files:
+        if line not in changed.get(path, set()):
+            # Not an added line, so nothing can be attached to it. Filing it on a
+            # nearby added line would read as a problem with that line, which is a
+            # different claim; the table names it instead (see _thread_note).
             continue
         body = (f"**{finding.severity}** — {finding.problem}\n\n"
                 f"→ {finding.fix}")[:1500]
-        comments.append({"path": path, "line": line, "side": "RIGHT", "body": body})
+        key = _body_key(body)
+        if (path, key) in posted_bodies or key in seen:
+            # The same sentence is already on this file, on this line or on the one
+            # the fix moved it away from: the finding has its thread, so a later
+            # round must not open a second one for it.
+            finding.threaded = True
+            continue
+        seen.add(key)
+        # The finding travels with its thread: two findings on one line open two
+        # comments, and only the ones that really went out may be marked.
+        comments.append((finding, {"path": path, "line": line, "side": "RIGHT",
+                                   "body": body}))
     return comments
 
 
@@ -1882,19 +2561,36 @@ def post_review(report: Report, repo: str, number: str, sha: str) -> str:
     else:
         event = "REQUEST_CHANGES"
     body = render(report) + "\n\n" + REVIEW_STAMP.format(sha=sha)
-    comments = inline_comments(report)
+    pairs = inline_comments(report, repo, number)
+    # A post that was refused still changed what the pull request holds as soon as
+    # the fallback lands, so the snapshot is dropped after any attempt, not only
+    # after a clean one.
+    comments = [comment for _, comment in pairs]
     payload: dict = {"commit_id": sha, "body": body, "event": event}
     if comments:
         payload["comments"] = comments
     ok, message = _gh_api_post(f"repos/{repo}/pulls/{number}/reviews", payload)
+    if ok:
+        # Only the findings whose thread really went out are marked, and the cache
+        # is dropped after the post: a later round in this process must see the
+        # threads this one opened, and a rejected post must be able to try again.
+        for finding, _comment in pairs:
+            finding.threaded = True
+        _POSTED_CACHE.clear()
     if not ok and comments:
         # A line outside the diff rejects the whole review; keep the summary.
         payload.pop("comments", None)
         ok, message = _gh_api_post(f"repos/{repo}/pulls/{number}/reviews", payload)
         if ok:
+            # No thread went out, so the findings stay unthreaded and the next
+            # round can still try: a rejected line is not a posted comment.
+            _POSTED_CACHE.clear()
             return f"posted {event} review (summary only — inline comments rejected: {message})"
     if not ok:
         fallback = create_comment(repo, number, body)
+        # The summary landed as a comment even though the review did not, so the
+        # snapshot of what the pull request holds is stale from here on.
+        _POSTED_CACHE.clear()
         return f"review rejected ({message}); posted as comment {fallback}"
     return f"posted {event} review with {len(comments)} inline comment(s)"
 
@@ -1917,22 +2613,73 @@ def review(args) -> int:
     # Read after the lock: the run that held it may have posted while this one
     # waited, and a commit is reviewed once.
     posted = existing_report(repo, number, sha) if repo and sha else empty
-    if posted["channel"] and not args.force_review and not args.status:
+    answered = bool(posted["channel"]) and _answered_since(
+        repo, number, posted.get("created", "") or "")
+    if answered:
+        print(f"A person answered the report on {sha[:7]}; this pass answers it.",
+              file=sys.stderr)
+    if posted["channel"] and not args.force_review and not answered:
         print(f"This commit ({sha[:7]}) already has a report: "
               f"{posted['url'] or posted['channel']}\n"
               f"Not reviewing it again; pass --force-review to redo it.",
               file=sys.stderr)
+        code = republish_report(repo, sha, posted["body"], bool(args.status))
         if lock is not None:
             lock.close()
-        return {"PASS": 0, "NEEDS_REVISION": 1, "BLOCK": 2}[stored_verdict(posted["body"])]
+        return code
     already = posted["id"] if posted["channel"] == "comment" else ""
     # The round this one answers: without it every push gets a fresh opinion and
     # nothing the coder fixed is ever acknowledged.
     previous_commit, previous_body = (
         latest_report_before(repo, number, sha) if repo and sha else ("", ""))
     prior = [] if args.no_carry else (previous_findings(previous_body) if previous_body else [])
-    settled = [item for item in prior if _quote_gone(item)]
-    prior = [item for item in prior if item not in settled]
+    # Two ways a carried finding stops being carried: the sentence it quotes is gone
+    # from the file, or the author answered it by quoting the line this diff removes.
+    # The second needs the comments and the diff, so both are read here once and
+    # handed to the model as well instead of being fetched twice.
+    comments = other_review_comments(repo, number) if repo and number else []
+    increment = changes_since(repo, previous_commit, sha) if previous_commit else ""
+    whole = ""
+    if repo and number:
+        try:
+            whole = gh("pr", "diff", str(report.pr.get("number")))
+        except SystemExit:
+            whole = ""
+    # A claim about a line the pull request deletes can also be checked against the
+    # base: if the sentence the finding quotes is gone from the base copy of the file,
+    # the finding describes text that this change removes.
+    base_sha = str(report.pr.get("baseRefOid") or "")
+    # Asked once per run: whether a name still exists at the head is a property of
+    # the change, not of the finding, and None means the question could not be
+    # asked, which no settle rule may read as "it moved nowhere".
+    moved = (_changed_paths(repo, previous_commit, sha)
+             if previous_commit and any(_symbols(item) for item in prior) else None)
+    settled = []
+    kept = []
+    for item in prior:
+        if _quote_gone(item):
+            settled.append({**item, "reason":
+                            "the sentence it quotes is no longer in the file"})
+            continue
+        reason = _refuted(item, comments, whole) if comments else ""
+        if not reason and base_sha:
+            reason = _deleted_here(item, repo, base_sha, sha, whole)
+        if not reason and whole:
+            cited = str(item["where"]).rpartition(":")[0] or str(item["where"])
+            reason = _named_removed(item, whole, head_text(repo, sha, cited))
+        if not reason:
+            reason = _removed_since(item, repo, previous_commit, sha, moved)
+            if not reason and previous_commit and moved is None and _symbols(item):
+                # The move question could not be answered. Staying quiet would
+                # read as "the name survives", which is the opposite of what an
+                # unreadable compare tells us.
+                print(f"could not read the changed paths, so `{item['where']}` "
+                      "keeps its round", file=sys.stderr)
+        if reason:
+            settled.append({**item, "reason": reason})
+        else:
+            kept.append(item)
+    prior = kept
     report.carried_commit = previous_commit[:7]
     if args.status:
         post_status(repo, sha, "pending", "reviewing this pull request…")
@@ -1944,12 +2691,12 @@ def review(args) -> int:
     review_diff(report)
     review_code(report)
     if not args.no_model_review:
-        review_with_model(report, prior, repo, number, sha, previous_commit)
+        review_with_model(report, prior, repo, number, sha, previous_commit,
+                          comments, increment, whole)
     else:
         _carry_unchecked(report, prior)
     for item in settled:
-        report.carried.insert(0, {**item, "status": "fixed",
-                                 "reason": "the sentence it quotes is no longer in the file"})
+        report.carried.insert(0, {**item, "status": "fixed"})
     text = render(report)
     if repo and sha:
         text = f"{text}\n\n{marker(sha)}"
