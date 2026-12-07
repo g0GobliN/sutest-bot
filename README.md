@@ -246,11 +246,14 @@ issue reads `bug, ready-for-agent, area:tests` instead of a lone status label.
 
 - Authentication is delegated: `gh` holds the GitHub token, and this project never reads
   or stores it.
-- The model key comes from `COMMANDCODE_API_KEY` or `~/.dsh/.credentials.yaml`. It is
-  never written to a project directory, a report, a log line or the dashboard.
-- The deterministic checks run locally. When a model pass runs, the pull-request diff,
-  the tests' cited files and the other reviewers' comments are sent to the configured
-  endpoint; the model id and token counts stay on stderr.
+- The model provider's own names are used: the environment variable is
+  `COMMANDCODE_API_KEY` and the fallback file is `~/.dsh/.credentials.yaml`. (The
+  project's own data uses the `sutest-bot` paths below.) The key is never printed,
+  written to state, or included in a report, a log message or the dashboard.
+- The deterministic checks run locally. When a model pass runs, the configured endpoint
+  receives the pull-request title and body, the diff, the cited files and the other
+  reviewers' comments; issue triage sends the issue title and body, its labels and the
+  repository documents used as context. The model id and token counts stay on stderr.
 - State, logs and locks live under your home directory, not in a repository.
 - Report a vulnerability privately through the repository's Security tab; see
   `SECURITY.md`.
@@ -277,6 +280,9 @@ thing that reopens it. There is no hosted service and no database.
 | Pinned projects | `~/.config/sutest-bot/repos` |
 | Paused projects | `~/.config/sutest-bot/paused` |
 | Lock | `~/.cache/sutest-bot/reviewer.lock` |
+
+These are the constants in `sutest-bot` and `sutest-watch`. A pre-rename install is
+read from the `pr-reviewer` equivalents, and the first save writes the new path.
 
 ## Limitations
 
