@@ -2397,13 +2397,14 @@ def service_path() -> pathlib.Path:
     return pathlib.Path.home() / ".config/systemd/user" / SERVICE_NAME
 
 
-def service_unit_text(interval: int = 120) -> str:
+def service_unit_text(interval: int = 120, watcher: str = "") -> str:
+    command = watcher or "%h/.local/bin/sutest-watch"
     return (
         "[Unit]\n"
         "Description=bot review watcher for GitHub pull requests\n"
         "\n"
         "[Service]\n"
-        f"ExecStart=%h/.local/bin/sutest-watch --interval {int(interval)}\n"
+        f"ExecStart={command} --interval {int(interval)}\n"
         "Restart=always\n"
         "RestartSec=30\n"
         "\n"
@@ -2418,7 +2419,15 @@ def register_project(project: str, dry_run: bool = False) -> tuple[bool, str]:
     if not watcher:
         return False, "sutest-watch is not on PATH and not next to sutest-bot"
     if dry_run:
-        return True, f"would register {project}"
+        try:
+            proc = subprocess.run([watcher, "check", project], capture_output=True,
+                                  text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return False, f"{project}: {error}"
+        if proc.returncode != 0:
+            return False, (proc.stderr.strip() or proc.stdout.strip()
+                           or f"{project}: not a project")
+        return True, f"would register {proc.stdout.strip()}"
     try:
         proc = subprocess.run([watcher, "add", project], capture_output=True,
                               text=True, timeout=60)
@@ -2433,7 +2442,10 @@ def register_project(project: str, dry_run: bool = False) -> tuple[bool, str]:
 def install_service(interval: int = 120, dry_run: bool = False) -> tuple[str, str]:
     """Install the watcher unit only when there is none; start it either way."""
     path = service_path()
-    text = service_unit_text(interval)
+    watcher = watcher_path()
+    if not watcher:
+        return "failed", "sutest-watch is not on PATH and not next to sutest-bot"
+    text = service_unit_text(interval, watcher)
     kept = False
     if path.exists():
         current = path.read_text(encoding="utf-8")
@@ -2460,7 +2472,8 @@ def install_service(interval: int = 120, dry_run: bool = False) -> tuple[str, st
         if proc.returncode != 0:
             return "failed", f"systemctl --user {' '.join(args)}: {proc.stderr.strip()}"
     if kept:
-        return "started", f"{path} was kept as written; {SERVICE_NAME} is running"
+        return "started", (f"{path} was kept as written (its interval is unchanged); "
+                           f"{SERVICE_NAME} is running")
     return "started", f"{SERVICE_NAME} is enabled and running"
 
 
@@ -2487,6 +2500,8 @@ def setup_main(argv: list[str]) -> int:
                         help="non-interactive; accept the shown plan")
     parser.add_argument("--no-service", action="store_true",
                         help="do not install or start the user service")
+    parser.add_argument("--service", action="store_true",
+                        help="install and start the user service without a prompt")
     parser.add_argument("--interval", type=int, default=120,
                         help="seconds between watcher passes")
     parser.add_argument("--dry-run", action="store_true",
@@ -2516,6 +2531,7 @@ def setup_main(argv: list[str]) -> int:
             projects.append(entry)
     if not projects:
         print("No project given; you can add one later with `sutest-watch add <folder>`.")
+    projects = list(dict.fromkeys(project for project in projects if project))
     failed = 0
     for project in projects:
         ok, message = register_project(project, dry_run=args.dry_run)
@@ -2526,7 +2542,7 @@ def setup_main(argv: list[str]) -> int:
     if args.no_service:
         print("Service: skipped (--no-service).")
     else:
-        proceed = args.yes
+        proceed = args.service
         if interactive and not args.dry_run:
             proceed = _confirm("Install and start the watcher user service now? [y/N] ")
         if proceed:
@@ -2534,7 +2550,7 @@ def setup_main(argv: list[str]) -> int:
             print(f"Service: {state} — {detail}")
             failed += 1 if state == "failed" else 0
         else:
-            print("Service: skipped. Run `sutest-bot setup --yes` when ready.")
+            print("Service: not started (pass --service to install it).")
     print()
     print(f"Registered: {', '.join(projects) if projects else 'none'}")
     print("Check the installation any time with `sutest-bot doctor`.")

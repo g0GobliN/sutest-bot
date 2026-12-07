@@ -1331,6 +1331,8 @@ class Setup(unittest.TestCase):
         text = prcheck.service_unit_text(45)
         self.assertIn("sutest-watch --interval 45", text)
         self.assertIn("WantedBy=default.target", text)
+        resolved = prcheck.service_unit_text(45, "/opt/bin/sutest-watch")
+        self.assertIn("ExecStart=/opt/bin/sutest-watch --interval 45", resolved)
 
     def test_a_missing_unit_is_written_and_a_missing_systemctl_is_reported(self):
         with tempfile.TemporaryDirectory() as tmp:

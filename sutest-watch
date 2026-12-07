@@ -435,7 +435,7 @@ def single_instance():
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", nargs="?", default="watch",
-                        choices=["watch", "add", "remove", "list", "pause", "resume"])
+                        choices=["watch", "add", "remove", "list", "pause", "resume", "check"])
     parser.add_argument("repo", nargs="?",
                         help="owner/name or a project folder for add, remove, pause and resume")
     parser.add_argument("--once", action="store_true", help="run a single pass and exit")
@@ -467,7 +467,7 @@ def main(argv: list[str]) -> int:
             mark = "paused" if repo in paused else "detected"
             print(f"{mark:8} {repo}  (commit within {args.active_hours:g}h)")
         return 0
-    if args.command in {"add", "remove", "pause", "resume"}:
+    if args.command in {"check", "add", "remove", "pause", "resume"}:
         if not args.repo:
             print("usage: sutest-watch add|remove|pause|resume <owner/name|folder>",
                   file=sys.stderr)
@@ -487,6 +487,10 @@ def main(argv: list[str]) -> int:
         elif target.count("/") != 1:
             print(f"{target}: expected owner/name or a project folder", file=sys.stderr)
             return 2
+        if args.command == "check":
+            # Validation only: setup uses this for a truthful --dry-run preview.
+            print(target + (f" ({root})" if root else ""))
+            return 0
         repos = active_repos()
         paused = paused_repos()
         if args.command == "add":
