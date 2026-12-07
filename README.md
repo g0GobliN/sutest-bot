@@ -57,6 +57,29 @@ chmod +x ~/.local/bin/sutest-bot ~/.local/bin/sutest-watch
 `sutest-watch` runs `~/.local/bin/sutest-bot`, so keep both in that directory or put it
 first on `PATH`.
 
+## First run
+
+```bash
+sutest-bot setup
+```
+
+The wizard shows the two credentials the tool needs (`gh` authentication and an
+optional model key), asks for project folders, validates each as a Git checkout
+with a GitHub origin by calling `sutest-watch add`, and offers to install and
+start the `sutest-watch` user service. It never prints or stores the API key, and
+it leaves an existing service unit untouched.
+
+For a scripted install:
+
+```bash
+sutest-bot setup --project ~/projects/example --yes
+sutest-bot setup --project owner/name --yes --interval 300
+sutest-bot setup --project ~/projects/example --dry-run
+```
+
+`--no-service` registers projects without touching the service; `--dry-run`
+prints the plan and writes nothing.
+
 ## Usage
 
 ```bash

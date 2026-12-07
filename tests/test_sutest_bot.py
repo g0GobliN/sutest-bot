@@ -1326,5 +1326,31 @@ class Doctor(unittest.TestCase):
             self.assertEqual(prcheck._model_key_check().status, prcheck.WARNING)
 
 
+class Setup(unittest.TestCase):
+    def test_the_unit_runs_the_watcher_at_the_chosen_interval(self):
+        text = prcheck.service_unit_text(45)
+        self.assertIn("sutest-watch --interval 45", text)
+        self.assertIn("WantedBy=default.target", text)
+
+    def test_a_missing_unit_is_written_and_a_missing_systemctl_is_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sutest-watch.service"
+            with mock.patch.object(prcheck, "service_path", return_value=path), \
+                    mock.patch.object(prcheck.shutil, "which", return_value=None):
+                state, _ = prcheck.install_service(30)
+            self.assertEqual(state, "manual")
+            self.assertIn("--interval 30", path.read_text(encoding="utf-8"))
+
+    def test_an_existing_unit_is_never_overwritten(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sutest-watch.service"
+            path.write_text("custom\n", encoding="utf-8")
+            with mock.patch.object(prcheck, "service_path", return_value=path), \
+                    mock.patch.object(prcheck.shutil, "which", return_value=None):
+                state, _ = prcheck.install_service(30)
+            self.assertEqual(state, "manual")
+            self.assertEqual(path.read_text(encoding="utf-8"), "custom\n")
+
+
 if __name__ == "__main__":
     unittest.main()
