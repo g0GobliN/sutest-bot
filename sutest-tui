@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""A terminal dashboard over the sutest-bot state.
+
+The reviewer and the watcher do the work; this reads what they recorded and
+shows it in one place: the service, the registered projects, the reviewed
+heads, recent activity and the Doctor report. It writes nothing.
+
+    sutest-tui              # the interactive dashboard
+    sutest-tui --plain      # print every panel and exit (pipes, logs)
+"""
+
+from __future__ import annotations
+
+import argparse
+import curses
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+HOME = Path.home()
+STATE = HOME / ".local/share/sutest-bot/state.json"
+REPOS = HOME / ".config/sutest-bot/repos"
+PAUSED = HOME / ".config/sutest-bot/paused"
+LOG = HOME / ".local/share/sutest-bot/reviewer.log"
+
+TABS = ("Dashboard", "Projects", "Reviews", "Activity", "Doctor")
+
+
+def read_json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def read_lines(path: Path) -> list[str]:
+    try:
+        return path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+
+
+def entries(path: Path) -> list[str]:
+    """Owner/name lines, ignoring comments and blanks, in file order."""
+    out: list[str] = []
+    for line in read_lines(path):
+        entry = line.split("#", 1)[0].strip()
+        if entry and entry not in out:
+            out.append(entry)
+    return out
+
+
+def parse_watch_list(text: str) -> list[tuple[str, str]]:
+    """Read ``sutest-watch list`` output: (repository, pinned/paused/detected)."""
+    rows: list[tuple[str, str]] = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] in ("pinned", "paused", "detected"):
+            rows.append((parts[1], parts[0]))
+    return rows
+
+
+def detected_projects() -> list[str]:
+    command = shutil_which("sutest-watch") or str(Path(__file__).resolve().with_name("sutest-watch"))
+    try:
+        proc = subprocess.run([command, "list"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return [repo for repo, state in parse_watch_list(proc.stdout) if state == "detected"]
+
+
+def project_rows(detected: list[str] | None = None) -> list[tuple[str, str]]:
+    """Each project and its state: pinned, paused, or both."""
+    pinned = entries(REPOS)
+    paused = set(entries(PAUSED))
+    rows = []
+    for repo in pinned:
+        rows.append((repo, "paused" if repo in paused else "pinned"))
+    for repo in sorted(p for p in paused if p not in pinned):
+        rows.append((repo, "paused"))
+    seen = {repo for repo, _ in rows}
+    for repo in detected or []:
+        if repo not in seen:
+            rows.append((repo, "paused" if repo in paused else "detected"))
+    return rows
+
+
+def review_rows(state: dict, limit: int = 100) -> list[tuple[str, str, str]]:
+    """Reviewed heads, newest key first: repository, pull request, commit."""
+    rows: list[tuple[str, str, str]] = []
+    for key in reversed(list(state)):
+        if "#" not in key:
+            continue
+        repo, _, number = key.rpartition("#")
+        if not repo:
+            continue
+        rows.append((repo, number, str(state[key])[:12]))
+        if len(rows) >= limit:
+            break
+    return rows
+
+
+def issue_rows(state: dict, limit: int = 100) -> list[tuple[str, str, str]]:
+    """Triaged issues, recognised by the ``!`` marker the watcher stores."""
+    rows: list[tuple[str, str, str]] = []
+    for key in reversed(list(state)):
+        if "!" not in key:
+            continue
+        repo, _, number = key.partition("!")
+        if not repo:
+            continue
+        rows.append((repo, number, str(state[key])[:12]))
+        if len(rows) >= limit:
+            break
+    return rows
+
+
+def tail(path: Path, limit: int = 200) -> list[str]:
+    return read_lines(path)[-limit:]
+
+
+def service_state() -> str:
+    try:
+        proc = subprocess.run(["systemctl", "--user", "is-active", "sutest-watch.service"],
+                              capture_output=True, text=True, timeout=5)
+        state = proc.stdout.strip()
+        return state or "unknown"
+    except (OSError, subprocess.TimeoutExpired):
+        return "unknown"
+
+
+def doctor_report() -> list[str]:
+    command = shutil_which("sutest-bot") or str(Path(__file__).resolve().with_name("sutest-bot"))
+    try:
+        proc = subprocess.run([command, "doctor", "--check"], capture_output=True,
+                              text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return [f"doctor could not run: {error}"]
+    return (proc.stdout or proc.stderr).splitlines()
+
+
+def shutil_which(name: str) -> str:
+    import shutil
+    return shutil.which(name) or ""
+
+
+def summary(state: dict) -> list[str]:
+    pinned = entries(REPOS)
+    paused = entries(PAUSED)
+    reviews = review_rows(state)
+    issues = issue_rows(state)
+    return [
+        "Sutra Bot Review — Your projects. Always reviewed.",
+        "",
+        f"Service      {service_state()}",
+        f"Projects     {len(pinned)} registered, {len(paused)} paused",
+        f"Reviewed     {len(reviews)} head(s)",
+        f"Triaged      {len(issues)} issue(s)",
+        f"State        {STATE}",
+        f"Log          {LOG}",
+        "",
+        "Press r to refresh, q to quit, 1-5 or Tab for a panel.",
+    ]
+
+
+def panel_lines(tab: str, state: dict) -> list[str]:
+    if tab == "Dashboard":
+        return summary(state)
+    if tab == "Projects":
+        rows = project_rows(detected_projects())
+        if not rows:
+            return ["No project registered.",
+                    "Add one with: sutest-watch add <folder>"]
+        width = max(len(repo) for repo, _ in rows)
+        return [f"{repo:<{width}}  {status}" for repo, status in rows]
+    if tab == "Reviews":
+        rows = review_rows(state)
+        if not rows:
+            return ["No pull request reviewed yet."]
+        width = max(len(repo) for repo, _, _ in rows)
+        return [f"{repo:<{width}}  #{number:<6} {sha}" for repo, number, sha in rows]
+    if tab == "Activity":
+        lines = tail(LOG, 500)
+        return lines or ["No activity recorded yet."]
+    if tab == "Doctor":
+        return doctor_report()
+    return []
+
+
+def plain(state: dict) -> str:
+    out: list[str] = []
+    for tab in TABS:
+        out.append(f"== {tab} ==")
+        out.extend(panel_lines(tab, state))
+        out.append("")
+    return "\n".join(out)
+
+
+def draw(stdscr, state: dict, active: int, offset: int) -> None:
+    curses.curs_set(0)
+    if curses.has_colors():
+        curses.start_color()
+        curses.use_default_colors()
+        curses.init_pair(1, curses.COLOR_CYAN, -1)
+        curses.init_pair(2, curses.COLOR_BLACK, curses.COLOR_CYAN)
+    height, width = stdscr.getmaxyx()
+    stdscr.erase()
+    title = " Sutra Bot Review — Your projects. Always reviewed. "
+    try:
+        stdscr.addnstr(0, 0, title.ljust(width), width,
+                       curses.color_pair(2) if curses.has_colors() else curses.A_REVERSE)
+    except curses.error:
+        pass
+    x = 1
+    for index, tab in enumerate(TABS):
+        label = f" {index + 1}:{tab} "
+        style = curses.A_BOLD if index == active else curses.A_NORMAL
+        try:
+            stdscr.addnstr(1, x, label, max(0, width - x), style)
+        except curses.error:
+            break
+        x += len(label)
+    body = panel_lines(TABS[active], state)
+    usable = max(1, height - 4)
+    for row in range(usable):
+        index = row + offset
+        if index >= len(body):
+            break
+        try:
+            stdscr.addnstr(2 + row, 1, body[index], max(0, width - 2))
+        except curses.error:
+            break
+    footer = " q quit · j/k scroll · Tab/arrows switch · r refresh "
+    try:
+        stdscr.addnstr(height - 1, 0, footer.ljust(width), width, curses.A_REVERSE)
+    except curses.error:
+        pass
+    stdscr.refresh()
+
+
+def run(stdscr, state: dict) -> None:
+    active = 0
+    offset = 0
+    draw(stdscr, state, active, offset)
+    while True:
+        key = stdscr.getch()
+        if key in (ord("q"), 27):
+            return
+        if key in (ord("r"),):
+            state = read_json(STATE)
+            offset = 0
+        elif key in (curses.KEY_RIGHT, ord("\t")):
+            active = (active + 1) % len(TABS)
+            offset = 0
+        elif key in (curses.KEY_LEFT,):
+            active = (active - 1) % len(TABS)
+            offset = 0
+        elif ord("1") <= key <= ord("5"):
+            active = key - ord("1")
+            offset = 0
+        elif key in (curses.KEY_DOWN, ord("j")):
+            offset += 1
+        elif key in (curses.KEY_UP, ord("k")):
+            offset = max(0, offset - 1)
+        elif key == ord("g"):
+            offset = 0
+        elif key == ord("G"):
+            offset = max(0, len(panel_lines(TABS[active], state)) - 1)
+        draw(stdscr, state, active, offset)
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="sutest-tui", description=__doc__)
+    parser.add_argument("--plain", action="store_true",
+                        help="print every panel and exit")
+    args = parser.parse_args(argv)
+    state = read_json(STATE)
+    if args.plain or not sys.stdout.isatty():
+        print(plain(state))
+        return 0
+    try:
+        curses.wrapper(run, state)
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

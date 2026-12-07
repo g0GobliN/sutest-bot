@@ -28,7 +28,7 @@ jobs:
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
           mkdir -p "dist/sutest-bot-${TAG}"
-          cp -r sutest-bot sutest-watch tests README.md LICENSE CHANGELOG.md \
+          cp -r sutest-bot sutest-watch sutest-tui tests README.md LICENSE CHANGELOG.md \
              SECURITY.md CONTRIBUTING.md CODE_OF_CONDUCT.md SUPPORT.md \
              "dist/sutest-bot-${TAG}/"
           tar -C dist -czf "sutest-bot-${TAG}.tar.gz" "sutest-bot-${TAG}"

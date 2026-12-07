@@ -1,0 +1,83 @@
+"""Tests for the dashboard's data layer; the curses drawing itself is not tested."""
+
+import importlib.machinery
+import importlib.util
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+LOADER = importlib.machinery.SourceFileLoader(
+    "sutesttui", str(Path(__file__).resolve().parent.parent / "sutest-tui"))
+SPEC = importlib.util.spec_from_loader("sutesttui", LOADER)
+tui = importlib.util.module_from_spec(SPEC)
+sys.modules["sutesttui"] = tui
+LOADER.exec_module(tui)
+
+
+class WatchList(unittest.TestCase):
+    def test_pinned_paused_and_detected_rows_are_read(self):
+        text = ("pinned   owner/one\n"
+                "paused   owner/two\n"
+                "detected owner/three  (commit within 24h)\n")
+        self.assertEqual(tui.parse_watch_list(text),
+                         [("owner/one", "pinned"), ("owner/two", "paused"),
+                          ("owner/three", "detected")])
+
+    def test_no_project_is_an_empty_list(self):
+        self.assertEqual(tui.parse_watch_list("no active repository (file: x)"), [])
+
+
+class Projects(unittest.TestCase):
+    def test_pinned_paused_and_detected_are_merged_in_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repos = Path(tmp) / "repos"
+            paused = Path(tmp) / "paused"
+            repos.write_text("# header\nowner/one\nowner/two\n", encoding="utf-8")
+            paused.write_text("# header\nowner/two\n", encoding="utf-8")
+            old_repos, old_paused = tui.REPOS, tui.PAUSED
+            tui.REPOS, tui.PAUSED = repos, paused
+            try:
+                rows = tui.project_rows(detected=["owner/three", "owner/one"])
+            finally:
+                tui.REPOS, tui.PAUSED = old_repos, old_paused
+        self.assertEqual(rows, [("owner/one", "pinned"), ("owner/two", "paused"),
+                                ("owner/three", "detected")])
+
+
+class StateRows(unittest.TestCase):
+    def test_reviews_are_newest_key_first(self):
+        state = {"owner/name#1": "a" * 40, "owner/name#2": "b" * 40}
+        self.assertEqual(tui.review_rows(state),
+                         [("owner/name", "2", "b" * 12), ("owner/name", "1", "a" * 12)])
+
+    def test_issues_use_the_bang_marker(self):
+        state = {"owner/name!7": "c" * 40}
+        self.assertEqual(tui.issue_rows(state), [("owner/name", "7", "c" * 12)])
+
+    def test_an_unrelated_key_is_ignored(self):
+        self.assertEqual(tui.review_rows({"plain": "x"}), [])
+        self.assertEqual(tui.issue_rows({"owner/name#1": "x"}), [])
+
+
+class Summary(unittest.TestCase):
+    def test_summary_counts_projects_and_reviews(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repos = Path(tmp) / "repos"
+            paused = Path(tmp) / "paused"
+            repos.write_text("owner/one\nowner/two\n", encoding="utf-8")
+            paused.write_text("owner/two\n", encoding="utf-8")
+            old = (tui.REPOS, tui.PAUSED, tui.service_state)
+            tui.REPOS, tui.PAUSED = repos, paused
+            tui.service_state = lambda: "active"
+            try:
+                lines = tui.summary({"owner/one#1": "a" * 40, "owner/one!2": "b" * 40})
+            finally:
+                tui.REPOS, tui.PAUSED, tui.service_state = old
+        self.assertTrue(any("2 registered, 1 paused" in line for line in lines))
+        self.assertTrue(any("1 head(s)" in line for line in lines))
+        self.assertTrue(any("1 issue(s)" in line for line in lines))
+
+
+if __name__ == "__main__":
+    unittest.main()
