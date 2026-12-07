@@ -59,7 +59,9 @@ first on `PATH`.
 
 `sutest-tui` is the optional dashboard; it reads the same state and writes
 nothing. `sutest-tui --plain` prints every panel and exits, for pipes and logs;
-it also falls back to that output when stdout is not a TTY.
+it also falls back to that output when stdin or stdout is not a TTY. The Doctor
+panel is live only in the interactive dashboard; in plain mode it prints the
+command to run.
 
 ## First run
 

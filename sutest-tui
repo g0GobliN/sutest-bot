@@ -6,7 +6,7 @@ shows it in one place: the service, the registered projects, the reviewed
 heads, recent activity and the Doctor report. It writes nothing.
 
     sutest-tui              # the interactive dashboard
-    sutest-tui --plain      # print every panel and exit (pipes, logs)
+    sutest-tui --plain      # print the data panels and exit (pipes, logs)
 
 When stdout is not a TTY the plain panels are printed instead of starting curses.
 """
@@ -28,6 +28,10 @@ PAUSED = HOME / ".config/sutest-bot/paused"
 LOG = HOME / ".local/share/sutest-bot/reviewer.log"
 
 TABS = ("Dashboard", "Projects", "Reviews", "Activity", "Doctor")
+
+# The exact marks `sutest-watch list` prints (its `list` branch sets
+# mark = "pinned" | "paused" | "detected" and formats it to eight columns).
+PROJECT_STATES = ("pinned", "paused", "detected")
 
 _CACHE: dict[str, list] = {}
 
@@ -64,16 +68,15 @@ def parse_watch_list(text: str) -> list[tuple[str, str]]:
     branch: ``f"{mark:8} {repo}"``), but the token order is not relied on: each
     line is read for the state word and the repository token independently.
     """
-    states = ("pinned", "paused", "detected")
     owner_name = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
     rows: list[tuple[str, str]] = []
     for line in text.splitlines():
         parts = line.split()
         if len(parts) < 2:
             continue
-        if parts[0] in states:
+        if parts[0] in PROJECT_STATES:
             state, repo = parts[0], parts[1]
-        elif parts[1] in states:
+        elif parts[1] in PROJECT_STATES:
             state, repo = parts[1], parts[0]
         else:
             continue
@@ -339,7 +342,7 @@ def main(argv: list[str]) -> int:
                         help="print every panel and exit")
     args = parser.parse_args(argv)
     state = read_json(STATE)
-    if args.plain or not sys.stdout.isatty():
+    if args.plain or not sys.stdout.isatty() or not sys.stdin.isatty():
         print(plain(state))
         return 0
     try:
