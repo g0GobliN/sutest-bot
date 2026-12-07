@@ -26,6 +26,7 @@ import subprocess
 import time
 import sys
 import datetime
+import urllib.parse
 from dataclasses import dataclass, field
 
 BLOCK = "blocker"
@@ -335,8 +336,14 @@ def wait_for_checks(report: Report, seconds: float, interval: float = 20.0) -> N
 def repo_of(report: Report) -> str:
     """The `owner/name` of the pull request's repository, from its URL."""
     url = str(report.pr.get("url") or "")
-    if "/pull/" in url:
-        return url.split("/pull/")[0].split("github.com/")[-1]
+    path = urllib.parse.urlparse(url).path
+    if "/pull/" in path:
+        # Every GitHub host (github.com, a GitHub Enterprise install) puts the
+        # owner and name in the two path segments before /pull/; splitting on
+        # "github.com/" left an Enterprise hostname glued to the owner.
+        segments = path.split("/pull/")[0].strip("/").split("/")
+        if len(segments) >= 2:
+            return "/".join(segments[-2:])
     # A pull request always carries its URL. Only an offline report built without
     # one falls back to --repo; anything else is not this pull request's
     # repository, and answering with the wrong one would describe a stranger's CI.
@@ -1047,9 +1054,10 @@ def ci_sentence(report: "Report") -> str:
     """What the checks say about this exact commit, in one line."""
     if not report.checks:
         return "no checks reported for this commit"
-    count = {bucket: 0 for bucket in ("pass", "fail", "cancel", "skipping", "pending")}
+    count = {bucket: 0 for bucket in ("pass", "fail", "cancel", "skipping", "pending", "other")}
     for check in report.checks:
-        count[check.get("bucket", "pass")] = count.get(check.get("bucket", "pass"), 0) + 1
+        bucket = check.get("bucket", "pass")
+        count[bucket if bucket in count else "other"] += 1
     line = f"{count['pass']} passing, {count['fail']} failing, {count['skipping']} skipped"
     if count["cancel"]:
         # A cancellation does not decide the code, so it is reported next to the
@@ -1057,6 +1065,8 @@ def ci_sentence(report: "Report") -> str:
         line += f", {count['cancel']} cancelled"
     if count["pending"]:
         line += f", {count['pending']} still running"
+    if count["other"]:
+        line += f", {count['other']} in an unknown state"
     return line
 
 
@@ -1908,6 +1918,7 @@ def render_pass(report: Report) -> str:
             ci += f" ({skipped} skipped)"
     else:
         ci = "no checks reported"
+    pending = len([c for c in report.checks if c.get("bucket") == "pending"])
     number = pr.get("number")
     title = " ".join((pr.get("title") or "").split()).replace("`", "'")
     title = title or "(untitled)"
@@ -1940,6 +1951,10 @@ def render_pass(report: Report) -> str:
     elif fails:
         assessment = ("**Final assessment:** CI has failing checks; this report does not "
                       "certify the pull request. Resolve them and push again.")
+    elif pending:
+        assessment = (f"**Final assessment:** No blocking issues identified, but "
+                      f"{pending} check(s) were still running when this report was written. "
+                      "Merge once they pass.")
     elif cancelled:
         assessment = ("**Final assessment:** No blocking issues identified. "
                       f"{cancelled} check(s) were cancelled before finishing; rerun them "

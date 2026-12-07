@@ -1185,6 +1185,22 @@ class NoChecksIsNotAHighFinding(unittest.TestCase):
             self.assertEqual(prcheck.repo_of(report(url="https://example.test/x")), "")
             self.assertEqual(prcheck.repo_of(report()), "other/place")
 
+    def test_an_enterprise_url_yields_the_owner_and_name(self):
+        url = "https://ghe.example.test/git/o/r/pull/1"
+        self.assertEqual(prcheck.repo_of(report(url=url)), "o/r")
+
+    def test_an_unknown_bucket_is_still_named(self):
+        r = report(checks=[{"name": "odd", "bucket": "mystery", "state": "mystery"}])
+        self.assertIn("1 in an unknown state", prcheck.ci_sentence(r))
+
+    def test_pending_checks_keep_a_pass_from_certifying_the_merge(self):
+        r = report(number=7, title="fix: x", changedFiles=1, baseRefName="main",
+                   headRefName="fix/x", additions=1, deletions=1,
+                   checks=[{"name": "unit", "bucket": "pending", "state": "in_progress"}])
+        body = prcheck.render(r)
+        self.assertIn("still running when this report was written", body)
+        self.assertNotIn("eligible for merge", body)
+
     def test_an_http_workflow_count_is_read(self):
         with mock.patch.object(prcheck, "gh", return_value="2\n"):
             self.assertTrue(prcheck.repo_has_workflows("o/r"))
