@@ -27,6 +27,11 @@ class WatchList(unittest.TestCase):
     def test_no_project_is_an_empty_list(self):
         self.assertEqual(tui.parse_watch_list("no active repository (file: x)"), [])
 
+    def test_the_order_of_the_state_and_repository_is_not_assumed(self):
+        text = "owner/one  pinned\nowner/two  detected  (commit within 24h)\n"
+        self.assertEqual(tui.parse_watch_list(text),
+                         [("owner/one", "pinned"), ("owner/two", "detected")])
+
 
 class Projects(unittest.TestCase):
     def test_pinned_paused_and_detected_are_merged_in_order(self):
