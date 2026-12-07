@@ -79,7 +79,10 @@ def parse_watch_list(text: str) -> list[tuple[str, str]]:
         elif parts[1] in PROJECT_STATES:
             state, repo = parts[1], parts[0]
         else:
-            continue
+            # A future mark must not make a repository disappear silently: keep
+            # the owner/name and show the state as unknown.
+            state = "unknown"
+            repo = next((part for part in parts if owner_name.fullmatch(part)), "")
         # Only the token next to the state word is the repository, and it must
         # look like owner/name; a path or URL in the detected suffix is ignored.
         if owner_name.fullmatch(repo):
