@@ -58,9 +58,14 @@ class Finding:
     problem: str
     fix: str
     # An earlier round already opened this finding's thread, so this round reports
-    # it in the table and opens no second comment. A carried finding that never got
-    # a thread (its line was not added, or the post was rejected) keeps this false
-    # and is allowed to open one.
+    # it in the table and opens no second comment.
+    #
+    # A carried finding is always marked, including one whose first post was
+    # rejected or whose line was never added: a later round cannot tell "this never
+    # got a thread" from "it got one and the body drifted", and guessing wrong reopens
+    # the same problem on every push. The retry happens through the model instead —
+    # if the finding is still true, the model reports it as a finding of this round,
+    # which is unmarked and may open a thread.
     threaded: bool = False
 
 
