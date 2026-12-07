@@ -27,6 +27,8 @@ project files and automation.
   keeps a quiet repository with an open pull request in the rotation.
 - Automatic discovery only watches repositories the authenticated account can
   push to; pinned repositories bypass the check.
+- `workspace.owners` restricts discovery to named GitHub owners; `sutest-bot
+  config workspace owners <owner,...>` sets it.
 - Locking is portable: `fcntl` on POSIX, `msvcrt` on native Windows.
 
 ### Added

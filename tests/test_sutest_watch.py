@@ -299,6 +299,32 @@ class Lifecycle(unittest.TestCase):
             self.assertIsNone(watch.can_review("owner/name"))
         self.assertNotIn("owner/name", watch._push_access)
 
+    def test_an_owner_outside_the_allowlist_is_skipped(self):
+        state = {}
+        with mock.patch.object(watch, "active_repos", return_value=[]), \
+                mock.patch.object(watch, "discover_active", return_value=["other/repo"]), \
+                mock.patch.object(watch, "paused_repos", return_value=[]), \
+                mock.patch.object(watch, "workspace_config",
+                                  return_value={"owners": ["g0goblin"], "require_push": False}), \
+                mock.patch.object(watch, "open_pulls") as pulls, \
+                mock.patch.object(watch, "save_state"):
+            watch.pass_once(state, dry_run=False, limit=5, bots=False, hours=24,
+                            auto=True, issues=False)
+        self.assertFalse(pulls.called)
+
+    def test_an_owner_inside_the_allowlist_is_kept(self):
+        state = {}
+        with mock.patch.object(watch, "active_repos", return_value=[]), \
+                mock.patch.object(watch, "discover_active", return_value=["g0goblin/repo"]), \
+                mock.patch.object(watch, "paused_repos", return_value=[]), \
+                mock.patch.object(watch, "workspace_config",
+                                  return_value={"owners": ["g0goblin"], "require_push": False}), \
+                mock.patch.object(watch, "open_pulls", return_value=[]) as pulls, \
+                mock.patch.object(watch, "save_state"):
+            watch.pass_once(state, dry_run=False, limit=5, bots=False, hours=24,
+                            auto=True, issues=False)
+        self.assertTrue(pulls.called)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -178,6 +178,15 @@ upstream clones too, and a review bot must never post on someone else's pull req
 An explicitly pinned repository bypasses the check, because pinning is the user's
 decision.
 
+Set `workspace.owners` to restrict discovery to a set of GitHub owners:
+
+```bash
+sutest-bot config workspace owners g0GobliN
+```
+
+An empty list means any owner the account can push to. With an owner list, a
+repository under any other owner is skipped before an API call is made.
+
 Activity means a recent commit or reflog entry, or uncommitted tracked work. A quiet
 repository with an open pull request stays in the rotation until that pull request is
 closed; then it is forgotten. `sutest-watch add|pause|resume|remove` remains for

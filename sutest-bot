@@ -1734,6 +1734,35 @@ def _named_removed(item: dict, diff_text: str, head: str) -> str:
     return ""
 
 
+def _names_absent_code(item: dict, repo: str, sha: str) -> str:
+    """The reason a *new* finding describes a name that is not at the head.
+
+    The model is shown the increment — the diff since the review it answers — so a
+    line this pull request *removed* arrives with a leading ``-``. Read as current
+    code, that produces a finding against a symbol or a table the change deleted,
+    and a finding that cannot be true of the head is noise the author has to argue
+    with.
+
+    Only a symbol the finding puts in backticks counts, and only when it appears
+    nowhere in the cited file at this head: a name that is merely mentioned, or
+    that moved, still has something to answer for. A finding that names no symbol
+    is left alone.
+    """
+    where = str(item.get("where") or "")
+    path = where.rpartition(":")[0] or where
+    if not path or not repo or not sha:
+        return ""
+    head = head_text(repo, sha, path)
+    if not head:
+        return ""
+    for name in _symbols(item):
+        bare = name.split(".")[-1]
+        if not re.search(r"\b" + re.escape(bare) + r"\b", head):
+            return (f"`{name}` is not in {path} at this commit; the finding "
+                    "describes code the change removed")
+    return ""
+
+
 def _symbols(item: dict) -> list[str]:
     """The identifiers a finding names in backticks, longest first."""
     text = " ".join(str(item.get(k) or "") for k in ("problem", "fix"))
@@ -2125,6 +2154,11 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
         if _states_no_defect(item["problem"], item["fix"]):
             print(f"dropped a finding whose fix asks for nothing: {item['where']}",
                   file=sys.stderr)
+            continue
+        absent = _names_absent_code(item, repo, sha)
+        if absent:
+            print(f"dropped a finding about code not at the head: {item['where']} "
+                  f"({absent})", file=sys.stderr)
             continue
         seen.add(key)
         report.add(item["severity"], item["where"], item["problem"], item["fix"])
@@ -3024,8 +3058,8 @@ def config_main(argv: list[str]) -> int:
     provider.add_argument("--key-env")
     provider.add_argument("--timeout", type=int)
     workspace = sub.add_parser("workspace")
-    workspace.add_argument("operation", nargs="?", choices=["list", "add", "remove"],
-                           default="list")
+    workspace.add_argument("operation", nargs="?",
+                           choices=["list", "add", "remove", "owners"], default="list")
     workspace.add_argument("path", nargs="?")
     args = parser.parse_args(argv)
     config = load_config()
@@ -3070,6 +3104,16 @@ def config_main(argv: list[str]) -> int:
         print(f"provider: {config['provider'].get('name')} "
               f"({config['provider'].get('interface')}) "
               f"{config['provider'].get('model')}")
+        return 0
+    if args.operation == "owners":
+        owners = list(config["workspace"].get("owners") or [])
+        if not args.path:
+            print("\n".join(owners))
+            return 0
+        config["workspace"]["owners"] = [name.strip() for name in args.path.split(",")
+                                         if name.strip()]
+        save_config(config)
+        print("\n".join(config["workspace"]["owners"]))
         return 0
     roots = list(config["workspace"].get("roots") or [])
     if args.operation == "list" or not args.path:

@@ -144,7 +144,8 @@ def default_config() -> dict:
                      "model": "deepseek/deepseek-v4.1-flash"},
         "workspace": {"roots": [str(HOME)], "discovery": True,
                       "activity_hours": 24, "interval": 120,
-                      "github_hosts": ["github.com"], "require_push": True},
+                      "github_hosts": ["github.com"], "require_push": True,
+                      "owners": []},
         "watch": {"limit": 5, "bots": False, "issues": True, "issue_limit": 3},
     }
 
@@ -585,15 +586,24 @@ def pass_once(state: dict, *, dry_run: bool, limit: int, bots: bool,
         # with outstanding pull requests.
         discovered = [repo for repo in discover_active(hours)
                       if repo not in repos and repo not in paused]
-        if bool(workspace_config().get("require_push", True)):
-            pinned = set(active_repos())
-            kept = []
-            for repo in discovered:
-                if repo in pinned or can_review(repo) is not False:
-                    kept.append(repo)
-                else:
-                    log(f"skipping {repo}: no push access (pinned repositories bypass this)")
-            discovered = kept
+        workspace = workspace_config()
+        pinned = set(active_repos())
+        owners = {str(owner).lower() for owner in workspace.get("owners") or [] if str(owner).strip()}
+        require_push = bool(workspace.get("require_push", True))
+        kept = []
+        for repo in discovered:
+            if repo in pinned:
+                kept.append(repo)
+                continue
+            owner = repo.split("/", 1)[0].lower()
+            if owners and owner not in owners:
+                log(f"skipping {repo}: owner is not in workspace.owners {sorted(owners)}")
+                continue
+            if require_push and can_review(repo) is False:
+                log(f"skipping {repo}: no push access (pinned repositories bypass this)")
+                continue
+            kept.append(repo)
+        discovered = kept
         repos.extend(discovered)
     if not repos:
         log(f"no repository has a commit in the last {hours:g}h — nothing to watch")
