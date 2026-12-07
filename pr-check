@@ -211,7 +211,8 @@ def collect(number: str | None) -> Report:
     args += [
         "--json",
         "number,title,state,isDraft,mergeable,mergeStateStatus,reviewDecision,body,"
-        "additions,deletions,changedFiles,headRefName,headRefOid,baseRefName,url,author",
+        "additions,deletions,changedFiles,headRefName,headRefOid,baseRefName,"
+        "baseRefOid,url,author",
     ]
     report.pr = gh_json(*args)
     report.checks = [c for c in checks_of(number)
@@ -507,8 +508,12 @@ def stored_verdict(body: str) -> str:
     """The verdict a posted report states, so a rerun can exit with it."""
     # A passing report opens with its verdict instead of a findings table, so the
     # opening line names it. The older paragraph shape said "all good to go".
-    head = body.lstrip()
-    if head.startswith("**BOT-REVIEW — PASS**"):
+    # The opening line carries the verdict, and the dash between the two words is
+    # an em dash in one shape and a plain hyphen in another; matching the exact
+    # string made an older PASS report read as NEEDS_REVISION.
+    head = body.lstrip().split("\n", 1)[0].replace("\u2014", "-")
+    head = re.sub(r"\s+", " ", head)
+    if head.startswith("**BOT-REVIEW - PASS**"):
         return "PASS"
     if head.startswith("**BOT-REVIEW**") and "all good to go" in body:
         return "PASS"
@@ -1828,7 +1833,9 @@ def _thread_note(report: Report) -> str:
             "in the table.")
 
 
-SEVERITY_ORDER = {"BLOCK": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+# Finding.severity holds the lowercase word the table prints, so the rank has to
+# be looked up the same way; ranking uppercase keys against it ranked nothing.
+SEVERITY_ORDER = {"block": 0, "high": 1, "medium": 2, "low": 3}
 
 
 def _capped(findings: list[Finding]) -> list[Finding]:
@@ -1841,8 +1848,8 @@ def _capped(findings: list[Finding]) -> list[Finding]:
     """
     if len(findings) <= MODEL_MAX_FINDINGS:
         return findings
-    ranked = sorted(findings,
-                    key=lambda f: (SEVERITY_ORDER.get(f.severity, 3), f.where))
+    ranked = sorted(findings, key=lambda f: (SEVERITY_ORDER.get(
+        str(f.severity).lower(), 3), f.where))
     return ranked[:MODEL_MAX_FINDINGS]
 
 
@@ -2564,7 +2571,7 @@ def review(args) -> int:
     # A claim about a line the pull request deletes can also be checked against the
     # base: if the sentence the finding quotes is gone from the base copy of the file,
     # the finding describes text that this change removes.
-    base_sha = str((report.pr.get("base") or {}).get("sha") or "")
+    base_sha = str(report.pr.get("baseRefOid") or "")
     # Asked once per run: whether a name still exists at the head is a property of
     # the change, not of the finding, and None means the question could not be
     # asked, which no settle rule may read as "it moved nowhere".

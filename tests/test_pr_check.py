@@ -44,6 +44,20 @@ class StoredVerdict(unittest.TestCase):
         self.assertEqual(prcheck.stored_verdict(prcheck.render(r)), "NEEDS_REVISION")
 
 
+class StoredPassShapes(unittest.TestCase):
+    def test_a_hyphen_dash_still_reads_as_a_pass(self):
+        self.assertEqual(prcheck.stored_verdict("**BOT-REVIEW - PASS**\n\nbody"),
+                         "PASS")
+
+    def test_extra_spaces_still_read_as_a_pass(self):
+        self.assertEqual(prcheck.stored_verdict("**BOT-REVIEW  —  PASS**\nbody"),
+                         "PASS")
+
+    def test_a_findings_report_is_not_a_pass(self):
+        self.assertEqual(prcheck.stored_verdict("**BOT-REVIEW** x\nverdict **NEEDS_REVISION**"),
+                         "NEEDS_REVISION")
+
+
 class PassReport(unittest.TestCase):
     def test_green_ci_has_the_report_shape(self):
         r = report(number=7, title="fix: x", changedFiles=1,
@@ -580,11 +594,13 @@ class OutsideTheChange(unittest.TestCase):
 
 class CappedFindings(unittest.TestCase):
     def test_a_flood_is_capped_worst_first(self):
-        findings = [prcheck.Finding("LOW", f"a.py:{n}", "p", "f") for n in range(20)]
-        findings.append(prcheck.Finding("HIGH", "a.py:1", "p", "f"))
+        # The real code stores the lowercase word the table prints, so the test
+        # uses it too: a test with uppercase severities hid the ranking bug.
+        findings = [prcheck.Finding("low", f"a.py:{n}", "p", "f") for n in range(20)]
+        findings.append(prcheck.Finding("high", "a.py:1", "p", "f"))
         capped = prcheck._capped(findings)
         self.assertEqual(len(capped), prcheck.MODEL_MAX_FINDINGS)
-        self.assertEqual(capped[0].severity, "HIGH")
+        self.assertEqual(capped[0].severity, "high")
 
     def test_a_short_round_is_untouched(self):
         findings = [prcheck.Finding("LOW", "a.py:1", "p", "f")]
