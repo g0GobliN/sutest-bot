@@ -10,6 +10,7 @@ and an empty report means the change is ready. Nothing is posted unless
     sutest-bot 142             # that PR number in the current repository
     sutest-bot 142 --comment    # post the report as a review comment
     sutest-bot issue 7 --repo owner/name       # triage one issue
+    sutest-bot setup                            # register projects and start the watcher
     sutest-bot doctor --check                   # diagnose the installation
 """
 
@@ -2376,6 +2377,173 @@ def doctor_main(argv: list[str]) -> int:
     return doctor_exit(checks)
 
 
+# --- Setup ------------------------------------------------------------------
+# The wizard registers projects, checks the two credentials the tool needs, and
+# offers the watcher unit. It writes only the unit, and never the API key.
+
+SERVICE_NAME = "sutest-watch.service"
+
+
+def watcher_path() -> str:
+    """The watcher to register projects with: PATH first, then this checkout."""
+    found = shutil.which("sutest-watch")
+    if found:
+        return found
+    sibling = pathlib.Path(__file__).resolve().with_name("sutest-watch")
+    return str(sibling) if sibling.exists() else ""
+
+
+def service_path() -> pathlib.Path:
+    return pathlib.Path.home() / ".config/systemd/user" / SERVICE_NAME
+
+
+def service_unit_text(interval: int = 120) -> str:
+    return (
+        "[Unit]\n"
+        "Description=bot review watcher for GitHub pull requests\n"
+        "\n"
+        "[Service]\n"
+        f"ExecStart=%h/.local/bin/sutest-watch --interval {int(interval)}\n"
+        "Restart=always\n"
+        "RestartSec=30\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+def register_project(project: str, dry_run: bool = False) -> tuple[bool, str]:
+    """Register one folder or owner/name through the watcher, which validates it."""
+    watcher = watcher_path()
+    if not watcher:
+        return False, "sutest-watch is not on PATH and not next to sutest-bot"
+    if dry_run:
+        return True, f"would register {project}"
+    try:
+        proc = subprocess.run([watcher, "add", project], capture_output=True,
+                              text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return False, f"{project}: {error}"
+    if proc.returncode != 0:
+        return False, (proc.stderr.strip() or proc.stdout.strip()
+                       or f"{project}: registration failed")
+    return True, proc.stdout.strip() or f"registered {project}"
+
+
+def install_service(interval: int = 120, dry_run: bool = False) -> tuple[str, str]:
+    """Install the watcher unit only when there is none; start it either way."""
+    path = service_path()
+    text = service_unit_text(interval)
+    kept = False
+    if path.exists():
+        current = path.read_text(encoding="utf-8")
+        if current != text:
+            kept = True
+    elif dry_run:
+        return "would", f"would write {path}"
+    else:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        except OSError as error:
+            return "failed", f"cannot write {path}: {error}"
+    if dry_run:
+        return "would", "would reload and start the user service"
+    if not shutil.which("systemctl"):
+        return "manual", "systemctl is not available; start sutest-watch yourself"
+    for args in (["daemon-reload"], ["enable", "--now", SERVICE_NAME]):
+        try:
+            proc = subprocess.run(["systemctl", "--user", *args], capture_output=True,
+                                  text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return "failed", f"systemctl --user {' '.join(args)}: {error}"
+        if proc.returncode != 0:
+            return "failed", f"systemctl --user {' '.join(args)}: {proc.stderr.strip()}"
+    if kept:
+        return "started", f"{path} was kept as written; {SERVICE_NAME} is running"
+    return "started", f"{SERVICE_NAME} is enabled and running"
+
+
+def _ask(prompt: str) -> str:
+    try:
+        return input(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return ""
+
+
+def _confirm(prompt: str) -> bool:
+    answer = _ask(prompt)
+    return answer.lower() in ("y", "yes")
+
+
+def setup_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="sutest-bot setup",
+        description="Register projects, check credentials, and start the watcher.")
+    parser.add_argument("--project", action="append", default=[],
+                        help="a folder or owner/name to register; repeatable")
+    parser.add_argument("--yes", action="store_true",
+                        help="non-interactive; accept the shown plan")
+    parser.add_argument("--no-service", action="store_true",
+                        help="do not install or start the user service")
+    parser.add_argument("--interval", type=int, default=120,
+                        help="seconds between watcher passes")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="show the plan and write nothing")
+    args = parser.parse_args(argv)
+    interactive = sys.stdin.isatty() and not args.yes
+
+    print("Sutra Bot Review — Your projects. Always reviewed.")
+    print("A local reviewer for pull requests and issues. Nothing leaves this")
+    print("machine except the diff sent to the model provider you configure.")
+    print()
+
+    gh_state = _gh_check()
+    print(f"{gh_state.status:<8} GitHub CLI: {gh_state.detail}")
+    key_state = _model_key_check()
+    print(f"{key_state.status:<8} model: {key_state.detail}")
+    print()
+
+    projects = list(args.project)
+    if interactive:
+        print("Register project folders. A Git checkout with a GitHub origin is")
+        print("validated before it is added; press Enter with no value to finish.")
+        while True:
+            entry = _ask("Project folder: ")
+            if not entry:
+                break
+            projects.append(entry)
+    if not projects:
+        print("No project given; you can add one later with `sutest-watch add <folder>`.")
+    failed = 0
+    for project in projects:
+        ok, message = register_project(project, dry_run=args.dry_run)
+        print(f"{'ADDED' if ok else 'FAIL':<8} {message}")
+        failed += 0 if ok else 1
+    print()
+
+    if args.no_service:
+        print("Service: skipped (--no-service).")
+    else:
+        proceed = args.yes
+        if interactive and not args.dry_run:
+            proceed = _confirm("Install and start the watcher user service now? [y/N] ")
+        if proceed:
+            state, detail = install_service(args.interval, dry_run=args.dry_run)
+            print(f"Service: {state} — {detail}")
+            failed += 1 if state == "failed" else 0
+        else:
+            print("Service: skipped. Run `sutest-bot setup --yes` when ready.")
+    print()
+    print(f"Registered: {', '.join(projects) if projects else 'none'}")
+    print("Check the installation any time with `sutest-bot doctor`.")
+    if key_state.status == WARNING:
+        print("The model pass stays off until COMMANDCODE_API_KEY is set; the")
+        print("deterministic checks still run.")
+    return 1 if failed else 0
+
+
 # --- Issue triage -----------------------------------------------------------
 # An issue is labelled with one canonical triage role. A reply is posted only
 # when the bot can answer the question from the repository context; otherwise
@@ -2713,6 +2881,8 @@ def issue_main(argv: list[str]) -> int:
 
 
 def main(argv: list[str]) -> int:
+    if argv and argv[0] == "setup":
+        return setup_main(argv[1:])
     if argv and argv[0] == "doctor":
         return doctor_main(argv[1:])
     if argv and argv[0] == "issue":
