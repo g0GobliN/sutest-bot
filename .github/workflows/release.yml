@@ -1,0 +1,43 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to attach the archive to
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Run the test suite before building
+        run: python3 -m unittest discover -s tests -v
+      - name: Build the source archive
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          mkdir -p dist/sutest-bot
+          cp sutest-bot sutest-watch README.md LICENSE CHANGELOG.md \
+             SECURITY.md CONTRIBUTING.md CODE_OF_CONDUCT.md SUPPORT.md dist/sutest-bot/
+          tar -C dist -czf "sutest-bot-${TAG}.tar.gz" sutest-bot
+          sha256sum "sutest-bot-${TAG}.tar.gz" > "sutest-bot-${TAG}.tar.gz.sha256"
+      - name: Publish the archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --title "$TAG" --generate-notes
+          gh release upload "$TAG" "sutest-bot-${TAG}.tar.gz" \
+            "sutest-bot-${TAG}.tar.gz.sha256" --clobber
