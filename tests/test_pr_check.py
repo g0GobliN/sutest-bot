@@ -957,3 +957,39 @@ class ProseIsNotAnEscapeHatch(unittest.TestCase):
 
     def test_a_source_line_is_still_flagged(self):
         self.assertTrue(self._review("deploy.sh", "git push --force origin main"))
+
+
+class NewestReportWins(unittest.TestCase):
+    """The latest report on a head decides, whichever channel posted it.
+
+    Choosing per channel meant a review from 04:51 beat a comment from 04:53, so a
+    newer PASS sat unused behind a NEEDS_REVISION the commit had already outgrown.
+    """
+
+    def _rows(self, channel_when):
+        review_at, comment_at = channel_when
+        return {
+            "reviews": [{"id": 1, "html_url": "r", "submitted_at": review_at,
+                         "body": "x " + prcheck.REVIEW_STAMP.format(sha="abc1234")}],
+            "comments": [{"id": 2, "html_url": "c", "created_at": comment_at,
+                          "body": "y " + prcheck.marker("abc1234")}] if comment_at else [],
+        }
+
+    def _report(self, rows):
+        def fake_gh(*args, **kwargs):
+            endpoint = args[1] if len(args) > 1 else ""
+            return json.dumps(rows["comments"] if "comments" in endpoint else rows["reviews"])
+        with mock.patch.object(prcheck, "gh", side_effect=fake_gh):
+            return prcheck.existing_report("o/r", "12", "abc1234")
+
+    def test_a_newer_comment_beats_an_older_review(self):
+        got = self._report(self._rows(("2026-12-07T04:51:12Z", "2026-12-07T04:53:22Z")))
+        self.assertEqual(got["channel"], "comment")
+
+    def test_a_newer_review_beats_an_older_comment(self):
+        got = self._report(self._rows(("2026-12-07T05:00:00Z", "2026-12-07T04:00:00Z")))
+        self.assertEqual(got["channel"], "review")
+
+    def test_a_review_alone_is_returned(self):
+        got = self._report(self._rows(("2026-12-07T04:51:12Z", "")))
+        self.assertEqual(got["channel"], "review")

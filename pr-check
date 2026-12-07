@@ -508,23 +508,27 @@ def existing_report(repo: str, number: str, sha: str) -> dict:
                f"repos/{repo}/pulls/{number}/reviews?per_page=100"),
               ("comment", marker(sha),
                f"repos/{repo}/issues/{number}/comments?per_page=100"))
+    best: dict = {"channel": "", "id": "", "url": "", "body": "", "created": ""}
     for channel, stamp, endpoint in wanted:
         try:
             rows = json.loads(gh("api", endpoint, check=False) or "[]")
-        except (SystemExit, ValueError):
+        except (SystemExit, GhError, ValueError):
             continue
         found = [row for row in (rows if isinstance(rows, list) else [])
                  if stamp in str(row.get("body") or "")]
-        # A head can collect more than one report when a reply reopens the pass, and
-        # the newest one is the round that answered. Taking the oldest would keep an
-        # answered report looking fresh and reopen the pass on every watcher run.
-        if found:
-            row = max(found, key=lambda r: str(r.get("submitted_at") or r.get("created_at") or ""))
-            return {"channel": channel, "id": str(row.get("id") or ""),
-                    "url": str(row.get("html_url") or ""),
-                    "body": str(row.get("body") or ""),
-                    "created": str(row.get("submitted_at") or row.get("created_at") or "")}
-    return {"channel": "", "id": "", "url": "", "body": "", "created": ""}
+        # A head can collect more than one report when a reply reopens the pass, or
+        # when a `--comment` run answers a watcher review, and the newest one is the
+        # round that answered. Choosing per channel made the channel win instead of
+        # the timestamp: the newer PASS sat behind an older NEEDS_REVISION that had
+        # been read first, and the commit kept the failing status it no longer
+        # deserved. The newest across both channels is the report.
+        for row in found:
+            when = str(row.get("submitted_at") or row.get("created_at") or "")
+            if when > best["created"]:
+                best = {"channel": channel, "id": str(row.get("id") or ""),
+                        "url": str(row.get("html_url") or ""),
+                        "body": str(row.get("body") or ""), "created": when}
+    return best
 
 
 def stored_verdict(body: str) -> str:
