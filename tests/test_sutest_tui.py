@@ -140,6 +140,34 @@ class Panels(unittest.TestCase):
                 tui.REPOS, tui.PAUSED, tui.service_state = old
         self.assertTrue(any("sutest-bot setup" in line for line in lines))
 
+    def test_a_comment_or_empty_credential_is_not_a_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / ".dsh").mkdir()
+            credentials = home / ".dsh/.credentials.yaml"
+            old_home = tui.HOME
+            tui.HOME = home
+            try:
+                credentials.write_text("COMMANDCODE_API_KEY:\n", encoding="utf-8")
+                self.assertFalse(tui.key_present())
+                credentials.write_text("# COMMANDCODE_API_KEY: abc\n", encoding="utf-8")
+                self.assertFalse(tui.key_present())
+                credentials.write_text("COMMANDCODE_API_KEY: abc\n", encoding="utf-8")
+                self.assertTrue(tui.key_present())
+            finally:
+                tui.HOME = old_home
+
+    def test_the_reviewer_source_is_read_from_a_sibling(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "sutest-bot"
+            script.write_text('MODEL_ID = "model/x"\n', encoding="utf-8")
+            old_file = tui.__file__
+            tui.__file__ = str(Path(tmp) / "sutest-tui")
+            try:
+                self.assertEqual(tui.model_id(tui.reviewer_source()), "model/x")
+            finally:
+                tui.__file__ = old_file
+
 
 if __name__ == "__main__":
     unittest.main()
