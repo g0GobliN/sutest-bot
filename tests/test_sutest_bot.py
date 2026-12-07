@@ -3,6 +3,7 @@
 import importlib.machinery
 import json
 import importlib.util
+import os
 import sys
 import contextlib
 import tempfile
@@ -16,6 +17,17 @@ SPEC = importlib.util.spec_from_loader("prcheck", LOADER)
 prcheck = importlib.util.module_from_spec(SPEC)
 sys.modules["prcheck"] = prcheck
 LOADER.exec_module(prcheck)
+
+
+@contextlib.contextmanager
+def working_directory(path):
+    """Temporary chdir; ``contextlib.chdir`` exists only from Python 3.11."""
+    previous = os.getcwd()
+    os.chdir(path)
+    try:
+        yield
+    finally:
+        os.chdir(previous)
 
 
 def report(checks=(), findings=(), **pr):
@@ -189,7 +201,7 @@ class OwnArtifacts(unittest.TestCase):
 
 class CitedFiles(unittest.TestCase):
     def test_output_is_capped(self):
-        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+        with tempfile.TemporaryDirectory() as tmp, working_directory(tmp):
             for index in range(12):
                 Path(f"file{index}.py").write_text("x = 1\n" * 3000, encoding="utf-8")
             previous = [{"where": f"file{index}.py:1", "problem": "p", "fix": "f"}
