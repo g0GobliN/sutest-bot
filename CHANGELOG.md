@@ -30,8 +30,8 @@ project files and automation.
   commands and `python -m build` produces an sdist/wheel with the tests and
   public documents.
 - `sutest-tui`: a read-only terminal dashboard with Dashboard, Projects,
-  Reviews, Activity and Doctor panels, keyboard navigation, and a `--plain`
-  mode for pipes. It writes nothing.
+  Reviews, Issues, Activity, Settings and Doctor panels, keyboard navigation,
+  and a `--plain` mode for pipes. It writes nothing.
 
 ### Changed
 

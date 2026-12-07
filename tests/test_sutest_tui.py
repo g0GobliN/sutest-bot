@@ -115,5 +115,31 @@ class Summary(unittest.TestCase):
         self.assertTrue(any("1 issue(s)" in line for line in lines))
 
 
+class Panels(unittest.TestCase):
+    def test_the_model_id_is_read_from_the_reviewer_source(self):
+        text = 'MODEL_URL = "x"\nMODEL_ID = "deepseek/deepseek-v4.1-flash"\n'
+        self.assertEqual(tui.model_id(text), "deepseek/deepseek-v4.1-flash")
+        self.assertEqual(tui.model_id("no model here"), "unknown")
+
+    def test_the_issues_panel_lists_triaged_issues(self):
+        lines = tui.panel_lines("Issues", {"owner/name!7": "c" * 40})
+        self.assertTrue(any("#7" in line for line in lines))
+
+    def test_the_dashboard_hints_at_setup_when_nothing_is_registered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repos = Path(tmp) / "repos"
+            paused = Path(tmp) / "paused"
+            repos.write_text("", encoding="utf-8")
+            paused.write_text("", encoding="utf-8")
+            old = (tui.REPOS, tui.PAUSED, tui.service_state)
+            tui.REPOS, tui.PAUSED = repos, paused
+            tui.service_state = lambda: "active"
+            try:
+                lines = tui.summary({})
+            finally:
+                tui.REPOS, tui.PAUSED, tui.service_state = old
+        self.assertTrue(any("sutest-bot setup" in line for line in lines))
+
+
 if __name__ == "__main__":
     unittest.main()
