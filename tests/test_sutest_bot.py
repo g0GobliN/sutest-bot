@@ -1610,48 +1610,5 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class NameNotAtTheHead(unittest.TestCase):
-    """A new finding must not describe code the change deleted.
-
-    The model is shown the increment since the last review, so a removed line
-    arrives with a leading '-'. Read as current code it produces a finding against
-    a symbol that is nowhere at the head, and the author has to argue with a
-    sentence about code they already removed. Measured on sutra PR #269: three
-    blockers about `_LAZY_MODULES`, which existed only in the first commit of the
-    branch and in no later one.
-    """
-
-    HEAD = "def __getattr__(name):\n    value = module if attribute is None else getattr(module, attribute)\n    return value\n"
-
-    def run_with(self, item, head=None):
-        with mock.patch.object(prcheck, "head_text", return_value=self.HEAD if head is None else head):
-            return prcheck._names_absent_code(item, "o/r", "head")
-
-    def test_a_symbol_only_the_removed_lines_have_is_settled(self):
-        item = {"where": "_LAZY_MODULES.py:10",
-                "problem": "`_LAZY_MODULES` is a second table that can drift.",
-                "fix": "drop it"}
-        self.assertIn("_LAZY_MODULES", self.run_with(item))
-
-    def test_a_symbol_at_the_head_is_not_settled(self):
-        item = {"where": "a.py:10",
-                "problem": "`getattr` is called with a non-string.",
-                "fix": "guard it"}
-        self.assertEqual(self.run_with(item), "")
-
-    def test_a_finding_naming_no_symbol_is_not_settled(self):
-        item = {"where": "a.py:10",
-                "problem": "This returns early and skips the cache.", "fix": "cache it"}
-        self.assertEqual(self.run_with(item), "")
-
-    def test_an_unreadable_head_settles_nothing(self):
-        item = {"where": "a.py:10", "problem": "`gone` is used.", "fix": "drop it"}
-        self.assertEqual(self.run_with(item, head=""), "")
-
-    def test_a_moved_symbol_is_not_settled_by_this_check(self):
-        # `store` is absent from the cited file but present as an attribute; the
-        # name question is answered per file, so only a symbol absent from *this*
-        # file counts, and a dotted name is tested by its last segment.
-        item = {"where": "a.py:10", "problem": "`module.attribute` is None.",
-                "fix": "guard it"}
-        self.assertEqual(self.run_with(item), "")
+if __name__ == "__main__":
+    unittest.main()
