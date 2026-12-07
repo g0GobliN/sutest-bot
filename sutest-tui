@@ -43,7 +43,7 @@ def user_data_dir() -> Path:
 
 
 CONFIG = user_config_dir() / "config.json"
-CREDENTIALS = user_config_dir() / "credentials.json"
+CREDENTIALS = user_config_dir() / "key"
 STATE = user_data_dir() / "state.json"
 REPOS = user_config_dir() / "repos"
 PAUSED = user_config_dir() / "paused"
@@ -247,11 +247,11 @@ def key_present() -> bool:
     if os.environ.get(name, "").strip():
         return True
     try:
-        stored = json.loads(CREDENTIALS.read_text(encoding="utf-8")).get("api_key")
-    except (OSError, json.JSONDecodeError):
-        stored = ""
-    if str(stored or "").strip():
-        return True
+        if (CREDENTIALS.exists() and (CREDENTIALS.stat().st_mode & 0o077) == 0
+                and CREDENTIALS.read_text(encoding="utf-8").strip()):
+            return True
+    except OSError:
+        pass
     try:
         for line in key_file.read_text(encoding="utf-8").splitlines():
             stripped = line.strip()

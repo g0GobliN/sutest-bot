@@ -91,9 +91,9 @@ The wizard:
 4. asks where you keep your projects, with your home directory as the default;
 5. writes `~/.config/sutest-bot/config.json` and offers the watcher service.
 
-It never prints the key, and an existing service unit is never overwritten. A key
-entered interactively is saved only if you agree, to
-`~/.config/sutest-bot/credentials.json` with mode 600.
+It never prints or writes the key: a key typed at the prompt is used for that run
+only, and the wizard prints the `export` line to make it permanent. An existing
+service unit is never overwritten.
 
 For a scripted install, `--service` installs and starts the unit; an interactive
 run asks instead:
@@ -142,8 +142,9 @@ The settings live in `~/.config/sutest-bot/config.json`:
 }
 ```
 
-No secret belongs in this file. The key is read from `key_env`, then
-`~/.config/sutest-bot/credentials.json`, then `key_file`. An installation with no
+No secret belongs in this file. The key is read from `key_env`, then a
+`~/.config/sutest-bot/key` file you create yourself (mode 600, the key as its only
+line), then the legacy `key_file`. An installation with no
 configuration keeps using CommandCode with `COMMANDCODE_API_KEY` or
 `~/.dsh/.credentials.yaml`, so an upgrade does not change provider or model.
 
@@ -321,10 +322,10 @@ issue reads `bug, ready-for-agent, area:tests` instead of a lone status label.
 
 - Authentication is delegated: `gh` holds the GitHub token, and this project never reads
   or stores it.
-- The key is read from the configured environment variable, then
-  `~/.config/sutest-bot/credentials.json` (mode 600), then the legacy
-  `~/.dsh/.credentials.yaml` for a CommandCode install. It is never printed,
-  written to state, or included in a report, a log message or the dashboard.
+- The key is read from the configured environment variable, then a
+  `~/.config/sutest-bot/key` file you create yourself (mode 600), then the legacy
+  `~/.dsh/.credentials.yaml` for a CommandCode install. This tool never writes a
+  key; it is never printed, stored in state, posted, logged or shown.
 - The deterministic checks run locally. When a model pass runs, the configured endpoint
   receives the pull-request title and body, the diff, the cited files and the other
   reviewers' comments; issue triage sends the issue title and body, its labels and the

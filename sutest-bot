@@ -1109,7 +1109,8 @@ def config_path() -> pathlib.Path:
 
 
 def credentials_path() -> pathlib.Path:
-    return config_dir() / "credentials.json"
+    """A user-created key file. It is read, never written by this tool."""
+    return config_dir() / "key"
 
 
 def default_config() -> dict:
@@ -1181,25 +1182,19 @@ def provider_config(config: dict | None = None) -> dict:
     return (config or load_config())["provider"]
 
 
-def load_credentials() -> dict:
-    try:
-        data = json.loads(credentials_path().read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return data if isinstance(data, dict) else {}
 
 
-def save_api_key(key: str) -> None:
-    """Store a key only when the user asked setup to keep it, with mode 600."""
-    if not key:
-        return
+def key_file_hint(provider: dict | None = None) -> str:
+    """How to supply a key without this tool ever writing a secret.
+
+    A credentials store is not assumed and no plaintext file is created here:
+    the user exports the variable or creates a ``chmod 600`` key file.
+    """
+    provider = provider or provider_config()
+    name = str(provider.get("key_env") or "SUTEST_API_KEY")
     path = credentials_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"api_key": key}, indent=2) + "\n", encoding="utf-8")
-    try:
-        path.chmod(0o600)
-    except OSError:
-        pass
+    return (f"export {name}=...   # or create {path} yourself with mode 600 "
+            f"and the key as its only line")
 
 
 def configured_key(provider: dict | None = None) -> str:
@@ -1210,9 +1205,16 @@ def configured_key(provider: dict | None = None) -> str:
     value = os.environ.get(name, "").strip()
     if value:
         return value
-    stored = str(load_credentials().get("api_key") or "").strip()
-    if stored:
-        return stored
+    # A user-managed key file. It is read, never created, and a file that other
+    # users can read is refused rather than trusted.
+    path = credentials_path()
+    try:
+        if path.exists() and (os.stat(path).st_mode & 0o077) == 0:
+            stored = path.read_text(encoding="utf-8").strip()
+            if stored:
+                return stored
+    except OSError:
+        pass
     legacy = str(provider.get("key_file") or "").strip()
     if not legacy:
         return ""
@@ -2879,14 +2881,19 @@ def setup_main(argv: list[str]) -> int:
     provider = dict(config["provider"])
 
     if args.interface:
+        keep = str(provider.get("interface") or "") == args.interface
         provider.update({
             "name": args.provider_name or provider.get("name") or "Custom",
             "interface": args.interface,
-            "base_url": args.base_url or provider.get("base_url") or "",
-            "model": args.model or provider.get("model") or "",
-            "key_env": args.key_env or provider.get("key_env") or "SUTEST_API_KEY",
+            # A different interface keeps nothing of the other one: an OpenAI
+            # base URL with the Anthropic path is a broken provider that passes
+            # a scheme-only check.
+            "base_url": args.base_url or (provider.get("base_url") if keep else "") or "",
+            "model": args.model or (provider.get("model") if keep else "") or "",
+            "key_env": args.key_env or (provider.get("key_env") if keep else "")
+                       or "SUTEST_API_KEY",
         })
-        if args.key_env:
+        if args.key_env or not keep:
             provider["key_file"] = ""
     elif interactive:
         print("Which AI API will you use? The same prompt works with every choice.")
@@ -2905,10 +2912,11 @@ def setup_main(argv: list[str]) -> int:
             entered = getpass.getpass(
                 f"API key for {provider['name']} (empty to set {provider['key_env']} later): ")
             if entered:
-                if _confirm("Save it to ~/.config/sutest-bot/credentials.json (mode 600)? [Y/n] "):
-                    save_api_key(entered)
-                else:
-                    print(f"Not saved. Export {provider['key_env']} before running a review.")
+                # Never write a secret: the process only needs it for the test.
+                os.environ[provider["key_env"]] = entered
+                print(f"Used for this run only. To make it permanent: {key_file_hint(provider)}")
+            else:
+                print(f"The model pass stays off until {provider['key_env']} is set.")
     errors = validate_provider(provider, require_key=False)
     if errors:
         print("Provider: " + "; ".join(errors))
@@ -3018,9 +3026,24 @@ def config_main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     config = load_config()
     if args.action in (None, "show"):
-        print(json.dumps({**config,
-                          "credentials": {"api_key": "set" if configured_key() else "not set"}},
-                         indent=2, sort_keys=True))
+        safe = json.loads(json.dumps(config))
+        # Only values that could be a secret. key_env names a variable and
+        # key_file names a path; hiding those makes the output useless.
+        secret_names = {"key", "api_key", "apikey", "token", "secret", "password",
+                        "authorization", "access_token", "client_secret"}
+        for provider in (safe.get("provider") or {},):
+            for name in list(provider):
+                if name.lower() in secret_names:
+                    provider[name] = "<redacted>" if provider.get(name) else ""
+            params = provider.get("params")
+            if isinstance(params, dict):
+                provider["params"] = {name: ("<redacted>" if str(name).lower() in secret_names
+                                             else value) for name, value in params.items()}
+            headers = provider.get("headers")
+            if isinstance(headers, dict):
+                provider["headers"] = {name: "<redacted>" for name in headers}
+        safe["credentials"] = {"api_key": "set" if configured_key() else "not set"}
+        print(json.dumps(safe, indent=2, sort_keys=True))
         return 0
     if args.action == "provider":
         if args.name:
@@ -3265,6 +3288,7 @@ def issue_triage(issue: dict, context: str) -> tuple[list[str], str, str, str]:
     answer, _, error = model_chat(system, user, 1200)
     if error:
         label, reason = rule_triage(issue)
+        # The provider detail goes to the note, not into the posted reason.
         return [label], "", f"issue triage unavailable: {error}", reason
     text = answer.strip()
     if text.startswith("```"):
