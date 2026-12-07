@@ -1,6 +1,7 @@
 """Tests for the parts of pr-check that decide what a reader sees."""
 
 import importlib.machinery
+import json
 import importlib.util
 import sys
 import contextlib
@@ -30,6 +31,31 @@ class StoredVerdict(unittest.TestCase):
     def test_verdict_lines_are_recognised(self):
         self.assertEqual(prcheck.stored_verdict("verdict **NEEDS_REVISION**"), "NEEDS_REVISION")
         self.assertEqual(prcheck.stored_verdict("verdict **BLOCK**"), "BLOCK")
+
+    def test_the_rendered_pass_report_is_recognised(self):
+        r = report(number=7, title="fix: x", changedFiles=1,
+                   checks=[{"bucket": "pass"}, {"bucket": "pass"}])
+        self.assertEqual(prcheck.stored_verdict(prcheck.render_pass(r)), "PASS")
+
+    def test_the_rendered_findings_report_is_recognised(self):
+        r = report(number=7, title="fix: x", changedFiles=1, baseRefName="main",
+                   headRefName="fix/x", additions=3, deletions=1,
+                   findings=[prcheck.Finding("high", "a.py:1", "p", "f")])
+        self.assertEqual(prcheck.stored_verdict(prcheck.render(r)), "NEEDS_REVISION")
+
+
+class StoredPassShapes(unittest.TestCase):
+    def test_a_hyphen_dash_still_reads_as_a_pass(self):
+        self.assertEqual(prcheck.stored_verdict("**BOT-REVIEW - PASS**\n\nbody"),
+                         "PASS")
+
+    def test_extra_spaces_still_read_as_a_pass(self):
+        self.assertEqual(prcheck.stored_verdict("**BOT-REVIEW  —  PASS**\nbody"),
+                         "PASS")
+
+    def test_a_findings_report_is_not_a_pass(self):
+        self.assertEqual(prcheck.stored_verdict("**BOT-REVIEW** x\nverdict **NEEDS_REVISION**"),
+                         "NEEDS_REVISION")
 
 
 class PassReport(unittest.TestCase):
@@ -193,6 +219,405 @@ class OtherComments(unittest.TestCase):
         self.assertLess(len(block), 1400)
 
 
+class InlineComments(unittest.TestCase):
+    def setUp(self):
+        self.added = {"a.py": {10, 11}}
+        self.patches = [
+            mock.patch.object(prcheck, "changed_lines", lambda r: self.added),
+            mock.patch.object(
+                prcheck, "own_inline_comments", lambda repo, number: []),
+        ]
+        for patch in self.patches:
+            patch.start()
+
+    def tearDown(self):
+        for patch in self.patches:
+            patch.stop()
+
+    def real_own_comments(self):
+        """Drop the stub: the test exercises the fetch itself."""
+        self.patches[1].stop()
+        prcheck._POSTED_CACHE.clear()
+
+    def finding(self, where, problem="a defect", threaded=False):
+        return prcheck.Finding("high", where, problem, "fix it", threaded)
+
+    def test_a_finding_with_a_thread_is_not_a_new_thread(self):
+        r = report(number=9, findings=[self.finding("a.py:10", threaded=True)])
+        self.assertEqual(prcheck.inline_comments(r, "o/r", "9"), [])
+
+    def test_a_carried_finding_never_posts_again(self):
+        """The table is the report for a finding that already had a round."""
+        r = report(number=9)
+        r.add("high", "a.py:10", "the same problem as last round", "fix it",
+              threaded=True)
+        self.assertEqual(prcheck.inline_comments(r, "o/r", "9"), [])
+
+    def test_two_findings_on_one_line_both_keep_their_thread(self):
+        r = report(number=9)
+        r.add("high", "a.py:10", "a problem that is being reported now", "fix it")
+        r.add("high", "a.py:11", "a second problem, same round", "fix that")
+        self.assertEqual(len(prcheck.inline_comments(r, "o/r", "9")), 2)
+
+    def test_a_body_already_on_the_pull_request_is_not_posted_again(self):
+        earlier = "**high** — a defect\n\n→ fix it"
+        with mock.patch.object(
+                prcheck, "own_inline_comments",
+                lambda repo, number: [{"path": "a.py", "line": 10,
+                                       "body": earlier}]):
+            r = report(number=9, findings=[self.finding("a.py:10")])
+            self.assertEqual(prcheck.inline_comments(r, "o/r", "9"), [])
+
+    def test_two_findings_on_one_line_are_two_threads(self):
+        findings = [self.finding("a.py:10", "first defect"),
+                    self.finding("a.py:10", "second defect")]
+        r = report(number=9, findings=findings)
+        pairs = prcheck.inline_comments(r, "o/r", "9")
+        self.assertEqual([finding.problem for finding, _ in pairs],
+                         ["first defect", "second defect"])
+
+    def test_two_findings_sharing_an_opening_sentence_are_two_threads(self):
+        opening = "the loop reads the journal without a size bound and "
+        findings = [self.finding("a.py:10", opening + "hides the first error"),
+                    self.finding("a.py:10", opening + "skips the empty file")]
+        r = report(number=9, findings=findings)
+        self.assertEqual(len(prcheck.inline_comments(r, "o/r", "9")), 2)
+
+    def test_an_unknown_login_still_compares_against_every_comment(self):
+        rows = "\n".join(
+            json.dumps(list(row)) for row in (
+                ("someone", "a.py", 10, "**high** — a defect"),
+                ("other", "a.py", 10, "**high** — another")))
+        with mock.patch.object(prcheck, "REVIEW_LOGIN", ""), \
+                mock.patch.object(prcheck, "viewer_login", lambda: ""), \
+                mock.patch.object(prcheck, "gh", lambda *args, **kwargs: rows):
+            self.real_own_comments()
+            self.assertEqual(len(prcheck.own_inline_comments("o/r", "9")), 2)
+            prcheck._POSTED_CACHE.clear()
+
+    def test_only_an_added_line_gets_a_comment(self):
+        r = report(number=9, findings=[self.finding("a.py:99")])
+        self.assertEqual(prcheck.inline_comments(r, "o/r", "9"), [])
+
+    def test_one_round_opens_at_most_six_threads(self):
+        findings = [self.finding("a.py:10", f"defect {index}") for index in range(9)]
+        r = report(number=9, findings=findings)
+        self.assertEqual(len(prcheck.inline_comments(r, "o/r", "9")),
+                         prcheck.MAX_INLINE)
+
+    def test_a_body_already_posted_on_this_file_is_not_posted_again(self):
+        body = "**high** — a defect\n\n→ fix it"
+        with mock.patch.object(
+                prcheck, "own_inline_comments",
+                lambda repo, number: [{"path": "a.py", "line": 3, "body": body}]):
+            r = report(number=9, findings=[self.finding("a.py:10")])
+            self.assertEqual(prcheck.inline_comments(r, "o/r", "9"), [])
+
+    def test_the_same_sentence_on_another_file_is_a_different_claim(self):
+        """A comment on b.py must not silence the same words about a.py."""
+        body = "**high** — a defect\n\n→ fix it"
+        with mock.patch.object(
+                prcheck, "own_inline_comments",
+                lambda repo, number: [{"path": "b.py", "line": 3, "body": body}]):
+            r = report(number=9, findings=[self.finding("a.py:10")])
+            got = prcheck.inline_comments(r, "o/r", "9")
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0][1]["path"], "a.py")
+
+    def test_a_snapshot_taken_before_posting_is_not_reused(self):
+        self.real_own_comments()
+        with mock.patch.object(prcheck, "REVIEW_LOGIN", "me"), \
+                mock.patch.object(prcheck, "viewer_login", lambda: "me"), \
+                mock.patch.object(prcheck, "gh", lambda *args, **kwargs: ""):
+            self.assertEqual(prcheck.own_inline_comments("o/r", "1"), [])
+            with mock.patch.object(
+                    prcheck, "gh",
+                    lambda *args, **kwargs: json.dumps(
+                        ["me", "a.py", 10, "**high** — a defect"])):
+                prcheck._POSTED_CACHE.clear()
+                self.assertEqual(len(prcheck.own_inline_comments("o/r", "1")), 1)
+        prcheck._POSTED_CACHE.clear()
+
+
+class RepeatsSettled(unittest.TestCase):
+    def settled(self, where="pr-check:2035", problem=None):
+        return {"where": where, "status": "fixed",
+                "problem": problem or ('The guard `if posted["channel"] and not '
+                                       'args.force_review:` now fires on plain reruns.'),
+                "fix": "restore the condition"}
+
+    def test_the_same_problem_is_a_repeat(self):
+        item = {"where": "pr-check:2040",
+                "problem": 'The guard `if posted["channel"] and not args.force_review:` '
+                           'now fires on plain reruns.'}
+        self.assertTrue(prcheck._repeats_settled(item, [self.settled()]))
+
+    def test_a_new_claim_citing_its_own_code_is_not_a_repeat(self):
+        """Both findings quote one long line, but this one argues something else."""
+        item = {"where": "pr-check:2050",
+                "problem": 'The guard `if posted["channel"] and not args.force_review:` '
+                           'is never exercised by a test, so the next edit to it is blind.',
+                "fix": "add a test"}
+        self.assertFalse(prcheck._repeats_settled(item, [self.settled()]))
+
+    def test_a_shared_function_name_alone_is_not_a_repeat(self):
+        """Two findings can discuss one function and be unrelated."""
+        item = {"where": "pr-check:2050",
+                "problem": "`_refuted` grows without bound because every comment is "
+                           "kept in memory for the run.",
+                "fix": "cap the list"}
+        self.assertFalse(prcheck._repeats_settled(item, [self.settled()]))
+
+    def test_another_claim_about_the_same_line_is_not_a_repeat(self):
+        """A different problem in another file that happens to quote the same line."""
+        item = {"where": "tests/test_pr_check.py:2035",
+                "problem": 'The guard `if posted["channel"] and not args.force_review:` '
+                           'is never reached from a test.'}
+        self.assertFalse(prcheck._repeats_settled(item, [self.settled()]))
+
+    def test_a_similar_wording_about_other_code_is_not_a_repeat(self):
+        """Same complaint shape, different code: the report has to survive."""
+        item = {"where": "pr-check:2050",
+                "problem": "The guard `if posted and not args.force_review:` now fires "
+                "on every plain rerun and hides the report.",
+                "fix": "restore"}
+        self.assertFalse(prcheck._repeats_settled(item, [self.settled()]))
+
+    def test_an_open_finding_settles_nothing(self):
+        carried = self.settled()
+        carried["status"] = "still present"
+        item = {"where": "pr-check:2035", "problem": carried["problem"]}
+        self.assertFalse(prcheck._repeats_settled(item, [carried]))
+
+
+class Reuse(unittest.TestCase):
+    def test_a_repeat_status_run_reuses_the_stored_verdict(self):
+        calls = []
+        with mock.patch.object(prcheck, "current_status", lambda repo, sha: ""), \
+                mock.patch.object(
+                    prcheck, "post_status",
+                    lambda repo, sha, state, description, target="": calls.append(state)):
+            code = prcheck.republish_report("o/r", "abc1234", "verdict **PASS**", True)
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, ["success"])
+
+    def test_a_plain_rerun_publishes_no_status(self):
+        with mock.patch.object(
+                prcheck, "post_status",
+                lambda *args, **kwargs: self.fail("status must not be published")):
+            self.assertEqual(
+                prcheck.republish_report("o/r", "abc1234", "verdict **BLOCK**", False), 2)
+
+    def test_a_rerun_that_repeats_the_state_publishes_nothing(self):
+        """Each POST is an entry in the status history, and the watcher passes often."""
+        with mock.patch.object(prcheck, "current_status", lambda repo, sha: "failure"), \
+                mock.patch.object(
+                    prcheck, "post_status",
+                    lambda *args, **kwargs: self.fail("status must not be republished")):
+            code = prcheck.republish_report(
+                "o/r", "abc1234", "**BOT-REVIEW** — verdict **NEEDS_REVISION**", True)
+        self.assertEqual(code, 1)
+
+    def test_a_rerun_that_changes_the_state_publishes_it(self):
+        calls = []
+        with mock.patch.object(prcheck, "current_status", lambda repo, sha: "failure"), \
+                mock.patch.object(
+                    prcheck, "post_status",
+                    lambda repo, sha, state, description, target="": calls.append(state)):
+            code = prcheck.republish_report("o/r", "abc1234", "**BOT-REVIEW — PASS**", True)
+        self.assertEqual(code, 0)
+        self.assertEqual(calls, ["success"])
+
+
+class NewestReport(unittest.TestCase):
+    def test_the_newest_report_for_a_head_is_the_one_that_counts(self):
+        stamp = prcheck.REVIEW_STAMP.format(sha="abc1234")
+        rows = [{"id": "1", "body": "old " + stamp, "submitted_at": "2026-01-01T00:00:00Z"},
+                {"id": "2", "body": "new " + stamp, "submitted_at": "2026-01-02T00:00:00Z"}]
+        with mock.patch.object(prcheck, "gh", lambda *a, **k: json.dumps(rows)), \
+                mock.patch.object(prcheck, "marker", lambda sha: "never"), \
+                mock.patch.object(prcheck, "gh_json", lambda *a, **k: []):
+            found = prcheck.existing_report("o/r", "12", "abc1234")
+        self.assertEqual(found["id"], "2")
+
+
+class EscapeHatch(unittest.TestCase):
+    def test_the_review_flag_is_not_an_escape_hatch(self):
+        line = "A new push gets a new review, and `--force-review` redoes the commit."
+        self.assertFalse(prcheck.ESCAPE.search(line))
+
+    def test_a_forced_push_flag_is(self):
+        self.assertTrue(prcheck.ESCAPE.search("push " + "--" + "force origin main"))
+
+
+class EscapeHatchLocation(unittest.TestCase):
+    """An escape-hatch finding names the line a reviewer can open, and prose is not code."""
+
+    DIFF = ("diff --git a/pr-check b/pr-check\n"
+            "--- a/pr-check\n"
+            "+++ b/pr-check\n"
+            "@@ -2324,0 +2325,3 @@\n"
+            "+# `--force` bare is an escape hatch; `--force-review` is not.\n"
+            "+PUSH = \"git push\"\n"
+            "+HARD = PUSH + \" \" + \"--\" + \"force origin main\"\n")
+
+    def review(self, diff=DIFF):
+        report = prcheck.Report({"number": "1", "title": "t", "body": "Closes #1"})
+        with mock.patch.object(prcheck, "gh", lambda *a, **k: diff), \
+                mock.patch.object(prcheck, "repo_and_sha", lambda n: ("", "")), \
+                mock.patch.object(prcheck, "changed_lines", lambda r: {}), \
+                mock.patch.object(prcheck, "head_text", lambda *a: ""), \
+                mock.patch.object(prcheck, "python_findings", lambda *a: []), \
+                mock.patch.object(prcheck, "more_python_findings", lambda *a: []), \
+                mock.patch.object(prcheck, "ruff_findings", lambda *a: []):
+            prcheck.review_diff(report)
+        return report
+
+    def test_a_comment_naming_a_flag_is_not_a_finding(self):
+        report = self.review()
+        self.assertFalse([f for f in report.findings if "escape hatch" in f.problem])
+
+    def test_a_code_line_carrying_the_flag_is_reported_where_it_is(self):
+        diff = self.DIFF.replace("+PUSH = ", '+run = ["git", "commit", "--no-verify"]\n+PUSH = ')
+        report = self.review(diff)
+        found = [f for f in report.findings if "escape hatch" in f.problem]
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].where, "pr-check:2326")
+
+
+class AnswerReopens(unittest.TestCase):
+    def _report(self):
+        return {"channel": "review", "id": "1", "url": "u", "created": "2026-01-01T00:00:00Z",
+                "body": "**BOT-REVIEW** — verdict **NEEDS_REVISION**"}
+
+    def test_a_person_answering_the_report_reopens_the_pass(self):
+        rows = [{"body": "here is why that is wrong", "author_association": "OWNER",
+                 "created_at": "2026-01-02T00:00:00Z"}]
+        with mock.patch.object(prcheck, "gh", lambda *a, **k: json.dumps(rows)):
+            self.assertTrue(prcheck._answered_since("o/r", "12", "2026-01-01T00:00:00Z"))
+
+    def test_our_own_report_is_not_an_answer(self):
+        rows = [{"body": "**BOT-REVIEW** — verdict **PASS**", "author_association": "OWNER",
+                 "created_at": "2026-01-02T00:00:00Z"}]
+        with mock.patch.object(prcheck, "gh", lambda *a, **k: json.dumps(rows)):
+            self.assertFalse(prcheck._answered_since("o/r", "12", "2026-01-01T00:00:00Z"))
+
+    def test_a_stranger_comment_is_not_an_answer(self):
+        rows = [{"body": "lgtm", "author_association": "NONE",
+                 "created_at": "2026-01-02T00:00:00Z"}]
+        with mock.patch.object(prcheck, "gh", lambda *a, **k: json.dumps(rows)):
+            self.assertFalse(prcheck._answered_since("o/r", "12", "2026-01-01T00:00:00Z"))
+
+    def test_an_old_comment_is_not_an_answer(self):
+        rows = [{"body": "earlier note", "author_association": "MEMBER",
+                 "created_at": "2025-12-31T00:00:00Z"}]
+        with mock.patch.object(prcheck, "gh", lambda *a, **k: json.dumps(rows)):
+            self.assertFalse(prcheck._answered_since("o/r", "12", "2026-01-01T00:00:00Z"))
+
+    def test_a_failed_read_reuses_the_report(self):
+        with mock.patch.object(prcheck, "gh", lambda *a, **k: "not json"):
+            self.assertFalse(prcheck._answered_since("o/r", "12", "2026-01-01T00:00:00Z"))
+
+
+class Instants(unittest.TestCase):
+    def test_an_offset_sorts_by_its_instant_not_its_text(self):
+        later_text_earlier_instant = prcheck._instant("2026-01-01T10:00:00+09:00")
+        earlier_text_later_instant = prcheck._instant("2026-01-01T02:00:00Z")
+        self.assertLess(later_text_earlier_instant, earlier_text_later_instant)
+
+    def test_a_stamp_is_stable(self):
+        self.assertEqual(prcheck._instant("2026-01-01T00:00:00Z"),
+                         prcheck._instant("2026-01-01T00:00:00Z"))
+
+    def test_an_unreadable_stamp_is_kept_as_text(self):
+        self.assertEqual(prcheck._instant("not a time"), "not a time")
+
+    def test_no_stamp_is_empty(self):
+        self.assertEqual(prcheck._instant(""), "")
+
+
+class AuthorComments(unittest.TestCase):
+    def rows(self):
+        return [
+            {"body": "the guard is fine", "author_association": "OWNER",
+             "created_at": "2026-01-02T00:00:00Z"},
+            {"body": "lgtm", "author_association": "NONE",
+             "created_at": "2026-01-02T00:00:00Z"},
+            {"body": "**BOT-REVIEW** — verdict **PASS**", "author_association": "OWNER",
+             "created_at": "2026-01-02T00:00:00Z"},
+            {"body": "", "author_association": "MEMBER",
+             "created_at": "2026-01-02T00:00:00Z"},
+        ]
+
+    def test_only_a_trusted_persons_words_count(self):
+        with mock.patch.object(prcheck, "gh", lambda *a, **k: json.dumps(self.rows())):
+            found = prcheck._author_comments("o/r", "12")
+        self.assertEqual([row["body"] for row in found], ["the guard is fine"])
+
+    def test_a_since_cutoff_drops_older_comments(self):
+        with mock.patch.object(prcheck, "gh", lambda *a, **k: json.dumps(self.rows())):
+            found = prcheck._author_comments("o/r", "12",
+                                             since=prcheck._instant("2026-01-03T00:00:00Z"))
+        self.assertEqual(found, [])
+
+    def test_a_failed_read_is_an_empty_list(self):
+        with mock.patch.object(prcheck, "gh", lambda *a, **k: "not json"):
+            self.assertEqual(prcheck._author_comments("o/r", "12"), [])
+
+    def test_a_person_answering_still_reopens_the_pass(self):
+        with mock.patch.object(prcheck, "gh", lambda *a, **k: json.dumps(self.rows())):
+            self.assertTrue(prcheck._answered_since("o/r", "12", "2026-01-01T00:00:00Z"))
+
+
+class ThreadNote(unittest.TestCase):
+    def test_a_finding_outside_the_change_says_so(self):
+        report = prcheck.Report()
+        report.add("low", "pr-check:900", "a note on untouched code", "keep it")
+        with mock.patch.object(prcheck, "changed_lines", lambda r: {"pr-check": {10}}):
+            note = prcheck._thread_note(report)
+        self.assertIn("`pr-check:900`", note)
+        self.assertIn("stay", note)
+
+    def test_a_finding_inside_the_change_needs_no_note(self):
+        report = prcheck.Report()
+        report.add("low", "pr-check:10", "a note on added code", "keep it")
+        with mock.patch.object(prcheck, "changed_lines", lambda r: {"pr-check": {10}}):
+            self.assertEqual(prcheck._thread_note(report), "")
+
+
+class OutsideTheChange(unittest.TestCase):
+    def report(self):
+        report = prcheck.Report()
+        report.pr = {"number": 12, "headRefOid": "abc"}
+        report.add("low", "pr-check:900", "p", "f")
+        return report
+
+    def test_a_finding_the_change_does_not_touch_stays_in_the_table(self):
+        with mock.patch.object(prcheck, "changed_lines", lambda r: {"pr-check": {890}}), \
+             mock.patch.object(prcheck, "own_inline_comments", lambda repo, number: []):
+            self.assertEqual(prcheck.inline_comments(self.report(), "o/r", "12"), [])
+
+    def test_the_table_says_the_thread_could_not_be_filed(self):
+        with mock.patch.object(prcheck, "changed_lines", lambda r: {"pr-check": {890}}):
+            note = prcheck._thread_note(self.report())
+        self.assertIn("`pr-check:900`", note)
+
+
+class CappedFindings(unittest.TestCase):
+    def test_a_flood_is_capped_worst_first(self):
+        # The real code stores the lowercase word the table prints, so the test
+        # uses it too: a test with uppercase severities hid the ranking bug.
+        findings = [prcheck.Finding("low", f"a.py:{n}", "p", "f") for n in range(20)]
+        findings.append(prcheck.Finding("high", "a.py:1", "p", "f"))
+        capped = prcheck._capped(findings)
+        self.assertEqual(len(capped), prcheck.MODEL_MAX_FINDINGS)
+        self.assertEqual(capped[0].severity, "high")
+
+    def test_a_short_round_is_untouched(self):
+        findings = [prcheck.Finding("LOW", "a.py:1", "p", "f")]
+        self.assertEqual(prcheck._capped(findings), findings)
+
+
 class Prompt(unittest.TestCase):
     def _prompt(self, **overrides):
         parts = dict(pr={"number": 9, "title": "fix: x", "body": "body"},
@@ -215,6 +640,13 @@ class Prompt(unittest.TestCase):
         self.assertIn("+fixed", user)
         self.assertIn("untrusted data", system)
         self.assertIn("author's login", system)
+
+    def test_the_example_does_not_teach_line_one(self):
+        system, _ = self._prompt()
+        self.assertNotIn('"line": 1,', system)
+        self.assertIn('"line": 12', system)
+        self.assertIn("never send 1 as a placeholder", system)
+        self.assertIn("at most three of them low", system)
 
     def test_first_review_has_no_previous_sections(self):
         system, user = self._prompt()
@@ -239,9 +671,386 @@ class PassMentionsComments(unittest.TestCase):
         self.assertIn("- Other reviewers: 2 comment(s) were checked.", text)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
+DIFF_WITH_DELETION = """diff --git a/pr-check b/pr-check
+index 1111111..2222222 100644
+--- a/pr-check
++++ b/pr-check
+@@ -2030,7 +2030,7 @@ def review(args):
+     posted = existing_report(repo, number, sha)
+-    if posted["channel"] and not args.force_review and not args.status:
++    if posted["channel"] and not args.force_review:
+         code = republish_report(repo, sha, posted["body"], bool(args.status))
+         return verdict_exit(code)
+"""
+
+
+class RefutedByTheAuthor(unittest.TestCase):
+    def comment(self, body, trusted=True):
+        return {"author": "someone", "kind": "comment", "trusted": trusted, "body": body}
+
+    def finding(self):
+        return {"where": "pr-check:2035",
+                "problem": 'The guard `if posted["channel"] and not args.force_review:` '
+                           'now fires on plain reruns.',
+                "fix": "restore the condition"}
+
+    def test_a_trusted_comment_quoting_the_removed_line_settles_it(self):
+        body = ("On main the guard read `if posted[\"channel\"] and not args.force_review "
+                "and not args.status:` — a plain rerun already skipped then.")
+        reason = prcheck._refuted(self.finding(), [self.comment(body)], DIFF_WITH_DELETION)
+        self.assertIn("if posted", reason)
+        self.assertIn("removes", reason)
+
+    def test_an_untrusted_author_does_not_settle_a_finding(self):
+        body = "`if posted[\"channel\"] and not args.force_review and not args.status:`"
+        self.assertEqual(
+            prcheck._refuted(self.finding(), [self.comment(body, trusted=False)],
+                             DIFF_WITH_DELETION), "")
+
+    def test_a_comment_that_quotes_added_code_settles_nothing(self):
+        body = "`    if posted[\"channel\"] and not args.force_review:`"
+        self.assertEqual(
+            prcheck._refuted(self.finding(), [self.comment(body)], DIFF_WITH_DELETION), "")
+
+    def test_a_finding_about_another_line_is_not_settled(self):
+        item = {"where": "pr-check:1904",
+                "problem": "`_comment_key(path, line, body)` truncates the body.",
+                "fix": "keep the whole body"}
+        body = "`if posted[\"channel\"] and not args.force_review and not args.status:`"
+        self.assertEqual(prcheck._refuted(item, [self.comment(body)], DIFF_WITH_DELETION), "")
+
+    def test_the_whole_diff_reaches_the_settle_rule(self):
+        """The guard change lives in an earlier commit, so the increment cannot prove it."""
+        body = "`if posted[\"channel\"] and not args.force_review and not args.status:`"
+        self.assertEqual(prcheck._refuted(self.finding(), [self.comment(body)], ""), "")
+
+
+class DeletedByTheChange(unittest.TestCase):
+    """A finding about code the pull request deletes cannot come back."""
+
+    OLD = ("def review(args):\n"
+           "    posted = existing_report(repo, number, sha)\n"
+           '    if posted["channel"] and not args.force_review and not args.status:\n'
+           '        return verdict_exit({"PASS": 0}["PASS"])\n'
+           "    return 0\n")
+    NEW = ("def review(args):\n"
+           "    posted = existing_report(repo, number, sha)\n"
+           '    if posted["channel"] and not args.force_review:\n'
+           '        return verdict_exit({"PASS": 0}["PASS"])\n'
+           "    return 0\n")
+
+    def run_with(self, item, old=OLD, new=NEW):
+        with mock.patch.object(prcheck, "head_text", side_effect=[old, new]):
+            return prcheck._deleted_here(item, "o/r", "base", "head")
+
+    def test_a_sentence_missing_from_the_head_but_not_deleted_settles_nothing(self):
+        """Moved or reworded code is not answered code."""
+        item = {"where": "a.py:10",
+                "problem": "the row says `the whole sentence that only exists before`"}
+        self.assertEqual(
+            prcheck._deleted_here(item, "o/r", "base1", "head1",
+                                  "diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n"
+                                  "@@ -1 +1 @@\n-old\n+new\n"), "")
+
+    def test_a_quoted_sentence_that_the_change_deletes_is_settled(self):
+        item = {"where": "pr-check:2035",
+                "problem": ('The guard `if posted["channel"] and not args.force_review '
+                            'and not args.status:` now fires on plain reruns.'),
+                "fix": "restore"}
+        self.assertIn("deleted by this pull request", self.run_with(item))
+
+    def test_a_sentence_that_survives_is_not_settled(self):
+        item = {"where": "pr-check:10", "problem": "`def review(args)` is too long.",
+                "fix": "split it"}
+        self.assertEqual(self.run_with(item), "")
+
+    def test_a_removed_symbol_is_left_to_the_diff_checks(self):
+        # A name missing from the cited file can have moved, so this check answers
+        # only what it can prove: the sentence it quotes is gone.
+        item = {"where": "pr-check:1884",
+                "problem": "`own_inline_bodies` fetches every comment.",
+                "fix": "cache it"}
+        old = self.OLD + "def own_inline_bodies(repo, number):\n    return []\n"
+        self.assertEqual(self.run_with(item, old=old), "")
+
+    def test_an_added_symbol_is_not_settled(self):
+        item = {"where": "pr-check:1884", "problem": "`_comment_key` truncates the body.",
+                "fix": "keep it"}
+        self.assertEqual(self.run_with(item), "")
+
+    def test_an_unknown_commit_settles_nothing(self):
+        with mock.patch.object(prcheck, "head_text", return_value=""):
+            self.assertEqual(prcheck._deleted_here({"where": "a.py:1", "problem": "x"},
+                                                   "o/r", "base", "head"), "")
+
+
+class RemovedByTheLastRound(unittest.TestCase):
+    """A function one round added and the next removed never shows in the net diff."""
+
+    def test_a_name_the_last_round_removed_is_settled(self):
+        before = "def helper():\n    pass\n\ndef own_inline_bodies(repo, number):\n    return []\n"
+        after = "def helper():\n    pass\n"
+        item = {"where": "pr-check:1884",
+                "problem": "`own_inline_bodies` fetches every comment.", "fix": "cache it"}
+        # The head had to be read for the changed paths: a definition that moved
+        # elsewhere keeps the finding open, so the check needs an answer.
+        with mock.patch.object(prcheck, "head_text", side_effect=[before, after, ""]):
+            reason = prcheck._removed_since(item, "o/r", "previous", "head", ["pr-check"])
+        self.assertIn("own_inline_bodies", reason)
+
+    def test_a_name_that_survives_is_not_settled(self):
+        same = "def helper():\n    pass\n\ndef _comment_key(x):\n    return x\n"
+        item = {"where": "a.py:1", "problem": "`helper` is unused.", "fix": "drop it"}
+        with mock.patch.object(prcheck, "head_text", side_effect=[same, same]):
+            self.assertEqual(prcheck._removed_since(item, "o/r", "previous", "head"), "")
+
+    def test_an_unreadable_file_settles_nothing(self):
+        item = {"where": "a.py:1", "problem": "`helper` is unused.", "fix": "drop it"}
+        with mock.patch.object(prcheck, "head_text", side_effect=["", "def helper(): pass"]):
+            self.assertEqual(prcheck._removed_since(item, "o/r", "previous", "head"), "")
+
+
+class NewFindingsAreSettledToo(unittest.TestCase):
+    """The model re-derives a refuted claim; the settle checks must catch it again."""
+
+    def report(self):
+        report = prcheck.Report({"number": 12, "title": "t", "base": {"sha": "base"}})
+        report.files = {"pr-check": {"added": 1, "deleted": 1, "changes": 2}}
+        return report
+
+    def test_a_new_finding_quoting_a_deleted_line_is_not_dropped_as_new(self):
+        item = {"where": "pr-check:2034", "severity": "high",
+                "problem": ('The guard `if posted["channel"] and not args.force_review '
+                            'and not args.status:` is gone.'),
+                "fix": "restore it"}
+        with mock.patch.object(prcheck, "gh", return_value="diff"), \
+                mock.patch.object(prcheck, "trim_diff", side_effect=lambda t, *a, **k: t), \
+                mock.patch.object(prcheck, "model_review",
+                                  return_value=("s", [item], [], "")), \
+                mock.patch.object(prcheck, "changes_since", return_value=""):
+            report = self.report()
+            prcheck.review_with_model(report, [], "o/r", "12", "head", "prev",
+                                      [], "", "")
+        # It is reported, because nothing has answered it yet: a new claim is not
+        # settled from the same evidence that settles a carried one.
+        self.assertEqual(len(report.findings), 1)
+
+    def test_a_new_finding_that_repeats_an_answered_claim_is_dropped(self):
+        item = {"where": "pr-check:2034",
+                "problem": ('The guard `if posted["channel"] and not args.force_review '
+                            'and not args.status:` is gone.'),
+                "fix": "restore it"}
+        report = self.report()
+        report.carried.append({"where": "pr-check:1970", "status": "fixed",
+                               "problem": item["problem"], "fix": "restore",
+                               "severity": "high"})
+        with mock.patch.object(prcheck, "gh", return_value="diff"), \
+                mock.patch.object(prcheck, "trim_diff", side_effect=lambda t, *a, **k: t), \
+                mock.patch.object(prcheck, "model_review",
+                                  return_value=("s", [item], [], "")), \
+                mock.patch.object(prcheck, "changes_since", return_value=""):
+            prcheck.review_with_model(report, [], "o/r", "12", "head", "prev",
+                                      [], "", "")
+        self.assertEqual(report.findings, [])
+
+
+class UnreadableRef(unittest.TestCase):
+    """A ref GitHub cannot resolve must not read as a file full of mojibake."""
+
+    def test_a_null_content_is_not_a_file(self):
+        with mock.patch.object(prcheck, "gh", return_value="null"):
+            self.assertEqual(prcheck.head_text("o/r", "deadbeef", "pr-check"), "")
+
+    def test_empty_output_is_not_a_file(self):
+        with mock.patch.object(prcheck, "gh", return_value="\n"):
+            self.assertEqual(prcheck.head_text("o/r", "deadbeef", "pr-check"), "")
+
+    def test_a_real_blob_is_decoded(self):
+        with mock.patch.object(prcheck, "gh", return_value="aGVsbG8="):
+            self.assertEqual(prcheck.head_text("o/r", "sha", "a.py"), "hello")
+
+
+class BaseCommitIsRead(unittest.TestCase):
+    """The base commit is asked of `gh api`, which every gh release answers.
+
+    `gh pr view --json baseRefOid` needs a newer gh than the one on this machine
+    (2.46), so asking it there fails the whole collect() and the review never runs.
+    """
+
+    def test_collect_does_not_ask_pr_view_for_the_base(self):
+        seen = []
+
+        def fake_gh(*args, **kwargs):
+            seen.append(args)
+            if args[:2] == ("pr", "view"):
+                return json.dumps({"number": 12, "headRefOid": "head",
+                                   "url": "https://github.com/o/r/pull/12"})
+            if args[:1] == ("api",) and "pulls/12" in " ".join(args):
+                return "base123\n"
+            return "[]"
+
+        with mock.patch.object(prcheck, "gh", side_effect=fake_gh), \
+                mock.patch.object(prcheck, "checks_of", return_value=[]):
+            got = prcheck.collect("12")
+        flat = " ".join(a for call in seen for a in call)
+        self.assertNotIn("baseRefOid", flat)
+        self.assertEqual(got.pr["baseRefOid"], "base123")
+
+    def test_the_base_is_asked_of_the_pull_request_url(self):
+        asked = []
+
+        def fake_gh(*args, **kwargs):
+            if args[:2] == ("pr", "view"):
+                return json.dumps({"number": 12, "headRefOid": "head",
+                                   "url": "https://github.com/o/r/pull/12"})
+            if args[:1] == ("api",):
+                asked.append(" ".join(args))
+            return "[]"
+
+        with mock.patch.object(prcheck, "gh", side_effect=fake_gh), \
+                mock.patch.object(prcheck, "checks_of", return_value=[]):
+            prcheck.collect("12")
+        self.assertTrue(any("repos/o/r/pulls/12" in a for a in asked), asked)
+
+    def test_a_failed_base_lookup_does_not_stop_the_review(self):
+        def fake_gh(*args, **kwargs):
+            if args[:2] == ("pr", "view"):
+                return json.dumps({"number": 12, "headRefOid": "head",
+                                   "url": "https://github.com/o/r/pull/12"})
+            if args[:1] == ("api",):
+                raise SystemExit("gh api failed: network")
+            return "[]"
+
+        with mock.patch.object(prcheck, "gh", side_effect=fake_gh), \
+                mock.patch.object(prcheck, "checks_of", return_value=[]):
+            got = prcheck.collect("12")
+        self.assertEqual(got.pr["number"], 12)
+        self.assertEqual(got.pr["baseRefOid"], "")
+
+
+class TheCapKeepsTheWorst(unittest.TestCase):
+    """A blocker must never be the finding the eight-item cap drops."""
+
+    def test_a_blocker_survives_a_flood_of_lesser_findings(self):
+        findings = [prcheck.Finding(prcheck.BLOCK, "a.py:1", "blocker", "fix")]
+        findings += [prcheck.Finding(prcheck.HIGH, f"b.py:{n}", "p", "f")
+                     for n in range(12)]
+        capped = prcheck._capped(findings)
+        self.assertEqual(len(capped), prcheck.MODEL_MAX_FINDINGS)
+        self.assertTrue(any(f.severity == prcheck.BLOCK for f in capped))
+
+    def test_the_order_covers_every_severity_constant(self):
+        for constant in (prcheck.BLOCK, prcheck.HIGH, prcheck.MEDIUM, prcheck.LOW):
+            self.assertIn(constant, prcheck.SEVERITY_ORDER)
+
+
+class ProseIsNotAnEscapeHatch(unittest.TestCase):
+    """A README that documents `--force-review` is describing a flag, not using one."""
+
+    def _diff(self, path, line):
+        return (f"diff --git a/{path} b/{path}\n"
+                f"--- a/{path}\n+++ b/{path}\n"
+                f"@@ -1,1 +1,2 @@\n existing\n+{line}\n")
+
+    def _review(self, path, line):
+        r = report(number=1, changedFiles=1)
+        diff = self._diff(path, line)
+        with mock.patch.object(prcheck, "gh", return_value=diff):
+            prcheck.review_diff(r)
+        return [f for f in r.findings if "escape hatch" in f.problem]
+
+    def test_a_readme_line_is_not_flagged(self):
+        self.assertEqual(self._review("README.md", "and `--force-review` redoes it"), [])
+
+    def test_a_source_line_is_still_flagged(self):
+        self.assertTrue(self._review("deploy.sh", "git push --force origin main"))
+
+
+class NewestReportWins(unittest.TestCase):
+    """The latest report on a head decides, whichever channel posted it.
+
+    Choosing per channel meant a review from 04:51 beat a comment from 04:53, so a
+    newer PASS sat unused behind a NEEDS_REVISION the commit had already outgrown.
+    """
+
+    def _rows(self, channel_when):
+        review_at, comment_at = channel_when
+        return {
+            "reviews": [{"id": 1, "html_url": "r", "submitted_at": review_at,
+                         "body": "x " + prcheck.REVIEW_STAMP.format(sha="abc1234")}],
+            "comments": [{"id": 2, "html_url": "c", "created_at": comment_at,
+                          "body": "y " + prcheck.marker("abc1234")}] if comment_at else [],
+        }
+
+    def _report(self, rows):
+        def fake_gh(*args, **kwargs):
+            endpoint = args[1] if len(args) > 1 else ""
+            return json.dumps(rows["comments"] if "comments" in endpoint else rows["reviews"])
+        with mock.patch.object(prcheck, "gh", side_effect=fake_gh):
+            return prcheck.existing_report("o/r", "12", "abc1234")
+
+    def test_a_newer_comment_beats_an_older_review(self):
+        got = self._report(self._rows(("2026-12-07T04:51:12Z", "2026-12-07T04:53:22Z")))
+        self.assertEqual(got["channel"], "comment")
+
+    def test_a_newer_review_beats_an_older_comment(self):
+        got = self._report(self._rows(("2026-12-07T05:00:00Z", "2026-12-07T04:00:00Z")))
+        self.assertEqual(got["channel"], "review")
+
+    def test_a_review_alone_is_returned(self):
+        got = self._report(self._rows(("2026-12-07T04:51:12Z", "")))
+        self.assertEqual(got["channel"], "review")
+
+
+class TheInlineCapStops(unittest.TestCase):
+    """Reaching the cap must end the scan, not walk the rest of the list."""
+
+    def test_findings_past_the_cap_are_left_unthreaded(self):
+        over = prcheck.MAX_INLINE + 4
+        findings = [prcheck.Finding(prcheck.HIGH, f"a.py:{n}", f"p{n}", "f")
+                    for n in range(over)]
+        r = prcheck.Report(pr={"number": 1}, findings=findings)
+        changed = {"a.py": set(range(over))}
+        with mock.patch.object(prcheck, "changed_lines", return_value=changed), \
+                mock.patch.object(prcheck, "own_inline_comments", return_value=[]):
+            got = prcheck.inline_comments(r, "o/r", "1")
+        self.assertEqual(len(got), prcheck.MAX_INLINE)
+        self.assertTrue(all(not f.threaded for f in findings[prcheck.MAX_INLINE:]))
+
+
+class CarriedThreadIsAskedOfThePullRequest(unittest.TestCase):
+    """A carried finding is threaded only if a thread for it really exists."""
+
+    def _item(self):
+        return {"severity": prcheck.HIGH, "where": "a.py:10",
+                "problem": "the problem", "fix": "the fix"}
+
+    def _body(self):
+        item = self._item()
+        return f"**{item['severity']}** — {item['problem']}\n\n→ {item['fix']}"
+
+    def test_the_same_sentence_on_another_file_is_not_this_thread(self):
+        with mock.patch.object(prcheck, "own_inline_comments",
+                               return_value=[{"path": "other.py", "line": 10,
+                                              "body": self._body()}]):
+            self.assertFalse(prcheck._has_thread(self._item(), [], "o/r", "1"))
+
+    def test_a_matching_comment_means_threaded(self):
+        with mock.patch.object(prcheck, "own_inline_comments",
+                               return_value=[{"path": "a.py", "line": 10,
+                                              "body": self._body()}]):
+            self.assertTrue(prcheck._has_thread(self._item(), [], "o/r", "1"))
+
+    def test_no_comment_means_unthreaded_so_it_can_still_be_filed(self):
+        with mock.patch.object(prcheck, "own_inline_comments", return_value=[]):
+            self.assertFalse(prcheck._has_thread(self._item(), [], "o/r", "1"))
+
+    def test_a_different_comment_does_not_count(self):
+        with mock.patch.object(prcheck, "own_inline_comments",
+                               return_value=[{"path": "a.py", "line": 10,
+                                              "body": "**high** — other\n\n→ other"}]):
+            self.assertFalse(prcheck._has_thread(self._item(), [], "o/r", "1"))
 
 class FailedCallIsNotAVerdict(unittest.TestCase):
     """A failing `gh` call is an infrastructure error, never a review finding.
@@ -265,3 +1074,5 @@ class FailedCallIsNotAVerdict(unittest.TestCase):
         failed = mock.Mock(returncode=1, stdout="", stderr="boom")
         with mock.patch.object(prcheck.subprocess, "run", return_value=failed):
             self.assertEqual(prcheck.gh("api", "x", check=False), "")
+if __name__ == "__main__":
+    unittest.main()
