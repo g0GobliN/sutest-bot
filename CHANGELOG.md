@@ -6,6 +6,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+The review-engine entries below landed in #17; this branch adds the public
+project files and automation.
+
 ### Added
 
 - Public project documentation: security policy, contribution guide, code of
