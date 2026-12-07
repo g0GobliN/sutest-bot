@@ -65,7 +65,7 @@ def parse_watch_list(text: str) -> list[tuple[str, str]]:
 def detected_projects() -> list[str]:
     command = shutil_which("sutest-watch") or str(Path(__file__).resolve().with_name("sutest-watch"))
     try:
-        proc = subprocess.run([command, "list"], capture_output=True, text=True, timeout=30)
+        proc = subprocess.run([command, "list"], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return []
     return [repo for repo, state in parse_watch_list(proc.stdout) if state == "detected"]
@@ -135,10 +135,11 @@ def doctor_report() -> list[str]:
     command = shutil_which("sutest-bot") or str(Path(__file__).resolve().with_name("sutest-bot"))
     try:
         proc = subprocess.run([command, "doctor", "--check"], capture_output=True,
-                              text=True, timeout=60)
+                              text=True, timeout=20)
     except (OSError, subprocess.TimeoutExpired) as error:
         return [f"doctor could not run: {error}"]
-    return (proc.stdout + proc.stderr).splitlines()
+    text = proc.stdout + ("\n" if proc.stdout and proc.stderr else "") + proc.stderr
+    return text.splitlines()
 
 
 def shutil_which(name: str) -> str:
