@@ -150,6 +150,8 @@ class NoDefect(unittest.TestCase):
             "argued in circles", "No finding."))
         self.assertTrue(prcheck._states_no_defect(
             "argued in circles", "Not a defect."))
+        self.assertFalse(prcheck._states_no_defect(
+            "the constant is unset", "Name the constant in the config."))
 
     def test_a_fix_that_also_prescribes_something_is_kept(self):
         self.assertFalse(prcheck._states_no_defect(
