@@ -1701,10 +1701,15 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
             # then on the table is the report: the item is listed every round until
             # it is fixed, with the reason, and the author reads the same table. A
             # second comment for one problem is what buried a pull request in more
-            # than a hundred of them, and rewording the problem is enough for the
-            # body dedupe to let it through, so the rule is stated here instead.
+            # than a hundred of them.
+            #
+            # Whether a thread actually exists is asked of the pull request, not
+            # remembered in the report: a carried finding that was never filed (its
+            # line was not an added one, or the post was rejected) stays unthreaded
+            # and can still get its one comment when a later push touches the line.
+            # The lookup is cached for the run, so this costs no extra request.
             report.add(item["severity"], item["where"], item["problem"], item["fix"],
-                       threaded=True)
+                       threaded=_has_thread(item, report.findings, repo, number))
         # The thread is marked as filed even when the round that first reported
         # it had nowhere to put it: the comment needs a line the diff adds, and a
         # finding about unchanged code has none. Such a finding is reported in
@@ -2444,6 +2449,25 @@ def own_inline_comments(repo: str, number: str) -> list[dict]:
         found.append({"path": str(path), "line": number_at, "body": str(body)})
     _POSTED_CACHE[key] = found
     return found
+
+
+def _has_thread(item: dict, findings: list[Finding], repo: str, number: str) -> bool:
+    """Whether this account already opened an inline thread for a carried finding.
+
+    Asked of the pull request rather than stored in the report. The body is what a
+    thread is keyed on, and the body here is the one ``inline_comments`` builds, so
+    a finding whose fix moved it to a new line still matches the comment it already
+    has. No login, no number or a failed read answers False only in the sense that
+    the finding may be filed once more; the body dedupe in ``inline_comments`` is
+    the second guard against that.
+    """
+    if not repo or not number:
+        return False
+    body = (f"**{item['severity']}** — {item['problem']}\n\n"
+            f"→ {item['fix']}")[:1500]
+    wanted = _body_key(body)
+    return any(_body_key(str(post.get("body") or "")) == wanted
+               for post in own_inline_comments(repo, number))
 
 
 def inline_comments(

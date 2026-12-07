@@ -1009,3 +1009,31 @@ class TheInlineCapStops(unittest.TestCase):
             got = prcheck.inline_comments(r, "o/r", "1")
         self.assertEqual(len(got), prcheck.MAX_INLINE)
         self.assertTrue(all(not f.threaded for f in findings[prcheck.MAX_INLINE:]))
+
+
+class CarriedThreadIsAskedOfThePullRequest(unittest.TestCase):
+    """A carried finding is threaded only if a thread for it really exists."""
+
+    def _item(self):
+        return {"severity": prcheck.HIGH, "where": "a.py:10",
+                "problem": "the problem", "fix": "the fix"}
+
+    def _body(self):
+        item = self._item()
+        return f"**{item['severity']}** — {item['problem']}\n\n→ {item['fix']}"
+
+    def test_a_matching_comment_means_threaded(self):
+        with mock.patch.object(prcheck, "own_inline_comments",
+                               return_value=[{"path": "a.py", "line": 10,
+                                              "body": self._body()}]):
+            self.assertTrue(prcheck._has_thread(self._item(), [], "o/r", "1"))
+
+    def test_no_comment_means_unthreaded_so_it_can_still_be_filed(self):
+        with mock.patch.object(prcheck, "own_inline_comments", return_value=[]):
+            self.assertFalse(prcheck._has_thread(self._item(), [], "o/r", "1"))
+
+    def test_a_different_comment_does_not_count(self):
+        with mock.patch.object(prcheck, "own_inline_comments",
+                               return_value=[{"path": "a.py", "line": 10,
+                                              "body": "**high** — other\n\n→ other"}]):
+            self.assertFalse(prcheck._has_thread(self._item(), [], "o/r", "1"))
