@@ -462,20 +462,25 @@ def open_pulls(repo: str) -> list[dict] | None:
     return [row for row in rows if isinstance(row, dict) and row.get("number")]
 
 
-def can_review(repo: str) -> bool:
-    """Auto-discovered repositories need push access.
+def can_review(repo: str) -> bool | None:
+    """Whether the account may push, or None when that could not be decided.
 
     Discovery walks the home directory, so it finds forks and upstream clones
     the user can only read. Reviewing those would post on someone else's pull
-    request. An explicitly pinned repository is the user's decision and is not
-    filtered.
+    request. A pinned repository is the user's decision and is not filtered.
+    ``None`` must not be cached or treated as denial: a transient gh failure
+    would otherwise drop a repository the user does have access to.
     """
     if repo in _push_access:
         return _push_access[repo]
-    raw = gh("api", f"repos/{repo}", "--jq", ".permissions.push")
-    allowed = raw.strip() == "true"
-    _push_access[repo] = allowed
-    return allowed
+    raw = gh("api", f"repos/{repo}", "--jq", ".permissions.push").strip().lower()
+    if raw == "true":
+        _push_access[repo] = True
+        return True
+    if raw == "false":
+        _push_access[repo] = False
+        return False
+    return None
 
 
 def is_bot(pull: dict) -> bool:
@@ -581,15 +586,19 @@ def pass_once(state: dict, *, dry_run: bool, limit: int, bots: bool,
         for repo in discover_active(hours):
             if repo not in repos and repo not in paused:
                 repos.append(repo)
-    pinned = set(active_repos())
     require_push = bool(workspace_config().get("require_push", True))
     if require_push:
+        pinned = set(active_repos())
         allowed = []
         for repo in repos:
-            if repo in pinned or can_review(repo):
+            if repo in pinned:
                 allowed.append(repo)
-            else:
+                continue
+            access = can_review(repo)
+            if access is False:
                 log(f"skipping {repo}: no push access (pinned repositories bypass this)")
+                continue
+            allowed.append(repo)
         repos = allowed
     if not repos:
         log(f"no repository has a commit in the last {hours:g}h — nothing to watch")
