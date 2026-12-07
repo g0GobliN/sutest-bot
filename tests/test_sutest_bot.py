@@ -1230,6 +1230,16 @@ class TlsVerificationIsNotDisabled(unittest.TestCase):
         found = prcheck.python_findings("client.py", source, {2})
         self.assertTrue(any("TLS" in problem for _, _, problem, _ in found))
 
+    def test_an_aliased_import_is_still_checked(self):
+        source = 'import requests as r\nr.get("https://example.test", verify=False)\n'
+        found = prcheck.python_findings("client.py", source, {2})
+        self.assertTrue(any("TLS" in problem for _, _, problem, _ in found))
+
+    def test_a_from_import_is_still_checked(self):
+        source = 'from requests import get\nget("https://example.test", verify=False)\n'
+        found = prcheck.python_findings("client.py", source, {2})
+        self.assertTrue(any("TLS" in problem for _, _, problem, _ in found))
+
 
 if __name__ == "__main__":
     unittest.main()

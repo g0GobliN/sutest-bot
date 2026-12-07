@@ -14,6 +14,7 @@ and an empty report means the change is ready. Nothing is posted unless
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import urllib.request
@@ -758,13 +759,31 @@ HIGH_RISK_CALLS = {
 }
 
 
-def is_http_call(name: str) -> bool:
+def http_aliases(tree) -> dict[str, str]:
+    """Local names that resolve to requests or httpx, from the file's imports."""
+    aliases: dict[str, str] = {}
+    for node in (ast.walk(tree) if tree is not None else []):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split(".")[0] in ("requests", "httpx"):
+                    aliases[alias.asname or alias.name.split(".")[0]] = alias.name
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            if node.module.split(".")[0] in ("requests", "httpx"):
+                for alias in node.names:
+                    aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+    return aliases
+
+
+def is_http_call(name: str, aliases: dict[str, str] | None = None) -> bool:
     """Whether an unparsed callee belongs to requests or httpx.
 
     The receiver module is the first segment, so a local helper with "requests"
-    in its name is not mistaken for the library.
+    in its name is not mistaken for the library. An alias or a from-import is
+    resolved through the file's imports before the decision.
     """
-    return name.split(".")[0].split("(")[0] in ("requests", "httpx")
+    first = name.split(".")[0].split("(")[0]
+    resolved = (aliases or {}).get(first, first)
+    return resolved.split(".")[0] in ("requests", "httpx")
 
 
 def changed_lines(report: Report) -> dict[str, set[int]]:
@@ -823,6 +842,7 @@ def python_findings(path: str, source: str, changed: set[int]) -> list[tuple[str
         found.append((BLOCK, path, f"{error.lineno or 0}: the file does not parse: {error.msg}",
                       "fix the syntax error"))
         return found
+    aliases = http_aliases(tree)
 
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -864,10 +884,10 @@ def python_findings(path: str, source: str, changed: set[int]) -> list[tuple[str
                 hit(node.lineno, MEDIUM, "unpickling data from outside the process is unsafe",
                     "use a data format such as JSON")
             if short in ("get", "post", "put", "patch", "delete", "request") \
-                    and is_http_call(name) and "timeout" not in keywords:
+                    and is_http_call(name, aliases) and "timeout" not in keywords:
                 hit(node.lineno, MEDIUM, "the HTTP call has no timeout and can hang forever",
                     "pass timeout=")
-            if is_http_call(name):
+            if is_http_call(name, aliases):
                 for keyword in node.keywords:
                     if keyword.arg == "verify" and isinstance(keyword.value, ast.Constant) \
                             and keyword.value.value is False:
