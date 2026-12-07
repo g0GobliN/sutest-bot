@@ -165,7 +165,7 @@ def latest_report_before(repo: str, number: str, sha: str) -> tuple[str, str]:
 # ``review_shape`` recomputes every one of them for the current head, so carrying
 # them forward is what made a finding permanent: "does not close an issue" stayed
 # open after `Closes #16` was added, because the model only sees the diff.
-SHAPE_WHERE = frozenset({"pull request body", "body", "branch", "review", "tests"})
+SHAPE_WHERE = frozenset({"pull request body", "body", "branch", "review"})
 
 
 def previous_findings(body: str) -> list[dict]:
@@ -182,7 +182,8 @@ def previous_findings(body: str) -> list[dict]:
             # A check's state describes one commit: ``check_ci`` reads it again
             # for this head, so carrying it would make one red run permanent.
             continue
-        if where in SHAPE_WHERE or where.startswith("issue #"):
+        if any(where == name or where.startswith(f"{name}:") or where.startswith(f"{name} ")
+               for name in SHAPE_WHERE) or where.startswith("issue #"):
             # The same argument applies to every finding about the pull request's
             # own shape: ``review_shape`` reads the body, the branch and the title
             # again for this head. Carrying one made it permanent — a "does not
@@ -534,24 +535,24 @@ def existing_report(repo: str, number: str, sha: str) -> dict:
     review - for a commit the watcher had already reviewed as a review.
     """
     # Every stamp this tool has ever written, so a rename cannot make it blind to
-    # its own reports and re-review a commit it already answered.
-    review_stamps = (REVIEW_STAMP.format(sha=sha),
-                     *(stamp.format(sha=sha) for stamp in LEGACY_REVIEW_STAMPS))
-    comment_stamps = (marker(sha), f"<!-- sutra-review sha={sha} -->")
+    # its own reports and re-review a commit it already answered. One request per
+    # channel, with every stamp tested against the one response: asking once per
+    # stamp doubled the API traffic for every open pull request on every pass.
     wanted = (
-        *(("review", stamp, f"repos/{repo}/pulls/{number}/reviews?per_page=100")
-          for stamp in review_stamps),
-        *(("comment", stamp, f"repos/{repo}/issues/{number}/comments?per_page=100")
-          for stamp in comment_stamps),
+        ("review", (REVIEW_STAMP.format(sha=sha),
+                    *(stamp.format(sha=sha) for stamp in LEGACY_REVIEW_STAMPS)),
+         f"repos/{repo}/pulls/{number}/reviews?per_page=100"),
+        ("comment", (marker(sha), f"<!-- sutra-review sha={sha} -->"),
+         f"repos/{repo}/issues/{number}/comments?per_page=100"),
     )
     best: dict = {"channel": "", "id": "", "url": "", "body": "", "created": ""}
-    for channel, stamp, endpoint in wanted:
+    for channel, stamps, endpoint in wanted:
         try:
             rows = json.loads(gh("api", endpoint, check=False) or "[]")
         except (SystemExit, GhError, ValueError):
             continue
         found = [row for row in (rows if isinstance(rows, list) else [])
-                 if stamp in str(row.get("body") or "")]
+                 if any(stamp in str(row.get("body") or "") for stamp in stamps)]
         # A head can collect more than one report when a reply reopens the pass, or
         # when a `--comment` run answers a watcher review, and the newest one is the
         # round that answered. Choosing per channel made the channel win instead of

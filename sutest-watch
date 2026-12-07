@@ -156,6 +156,14 @@ def load_state() -> dict:
 def save_state(state: dict) -> None:
     STATE.parent.mkdir(parents=True, exist_ok=True)
     STATE.write_text(json.dumps(state, indent=1, sort_keys=True))
+    # The legacy file is now history the new one already contains. Leaving it
+    # means a deleted state, or a downgrade, silently resumes from a snapshot
+    # missing everything reviewed since the upgrade.
+    if LEGACY_STATE.exists():
+        try:
+            LEGACY_STATE.rename(LEGACY_STATE.with_suffix(".migrated"))
+        except OSError:
+            pass
 
 
 def open_pulls(repo: str) -> list[dict]:
@@ -341,7 +349,11 @@ def single_instance():
     for directory in LOCK_DIRS:
         path = directory / "reviewer.lock"
         path.parent.mkdir(parents=True, exist_ok=True)
-        handle = open(path, "w")
+        # "a", never "w": opening with "w" truncates the file before the lock is
+        # taken, so a new watcher would wipe the pid a still-running old watcher
+        # wrote into the shared legacy lock file, even when it then fails to
+        # acquire and exits.
+        handle = open(path, "a")
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
