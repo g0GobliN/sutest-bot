@@ -583,23 +583,18 @@ def pass_once(state: dict, *, dry_run: bool, limit: int, bots: bool,
     if auto:
         # Recent work adds repositories; the remembered set above keeps the ones
         # with outstanding pull requests.
-        for repo in discover_active(hours):
-            if repo not in repos and repo not in paused:
-                repos.append(repo)
-    require_push = bool(workspace_config().get("require_push", True))
-    if require_push:
-        pinned = set(active_repos())
-        allowed = []
-        for repo in repos:
-            if repo in pinned:
-                allowed.append(repo)
-                continue
-            access = can_review(repo)
-            if access is False:
-                log(f"skipping {repo}: no push access (pinned repositories bypass this)")
-                continue
-            allowed.append(repo)
-        repos = allowed
+        discovered = [repo for repo in discover_active(hours)
+                      if repo not in repos and repo not in paused]
+        if bool(workspace_config().get("require_push", True)):
+            pinned = set(active_repos())
+            kept = []
+            for repo in discovered:
+                if repo in pinned or can_review(repo) is not False:
+                    kept.append(repo)
+                else:
+                    log(f"skipping {repo}: no push access (pinned repositories bypass this)")
+            discovered = kept
+        repos.extend(discovered)
     if not repos:
         log(f"no repository has a commit in the last {hours:g}h — nothing to watch")
         return 0
