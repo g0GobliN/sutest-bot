@@ -370,7 +370,14 @@ def review_diff(report: Report) -> None:
             report.add(HIGH, path, "build output or dependency directory added", "untrack it and ignore it")
             break
     for path, offset, text in added:
-        if path.startswith(("docs/", "tests/")) or text.lstrip().startswith(("#", "//", "*")):
+        # Prose is not code: a README documenting `--force-review` is describing the
+        # flag, not recommending the escape hatch, and source_touched above already
+        # draws the same line ("test", ".md", ".yml", ".yaml", "docs/"). A line that
+        # starts with a comment marker is skipped for the same reason, so markdown
+        # belongs on that list.
+        if (path.startswith(("docs/", "tests/"))
+                or path.rsplit(".", 1)[-1].lower() in ("md", "rst", "txt", "adoc")
+                or text.lstrip().startswith(("#", "//", "*", ">"))):
             continue
         # The line that defines the pattern names every flag it looks for, so the
         # check would report itself on the one change that maintains it.

@@ -935,3 +935,25 @@ class TheCapKeepsTheWorst(unittest.TestCase):
     def test_the_order_covers_every_severity_constant(self):
         for constant in (prcheck.BLOCK, prcheck.HIGH, prcheck.MEDIUM, prcheck.LOW):
             self.assertIn(constant, prcheck.SEVERITY_ORDER)
+
+
+class ProseIsNotAnEscapeHatch(unittest.TestCase):
+    """A README that documents `--force-review` is describing a flag, not using one."""
+
+    def _diff(self, path, line):
+        return (f"diff --git a/{path} b/{path}\n"
+                f"--- a/{path}\n+++ b/{path}\n"
+                f"@@ -1,1 +1,2 @@\n existing\n+{line}\n")
+
+    def _review(self, path, line):
+        r = report(number=1, changedFiles=1)
+        diff = self._diff(path, line)
+        with mock.patch.object(prcheck, "gh", return_value=diff):
+            prcheck.review_diff(r)
+        return [f for f in r.findings if "escape hatch" in f.problem]
+
+    def test_a_readme_line_is_not_flagged(self):
+        self.assertEqual(self._review("README.md", "and `--force-review` redoes it"), [])
+
+    def test_a_source_line_is_still_flagged(self):
+        self.assertTrue(self._review("deploy.sh", "git push --force origin main"))
