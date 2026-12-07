@@ -69,16 +69,18 @@ with a GitHub origin by calling `sutest-watch add`, and offers to install and
 start the `sutest-watch` user service. It never prints or stores the API key, and
 it leaves an existing service unit untouched.
 
-For a scripted install:
+For a scripted install, `--service` installs and starts the unit; an interactive
+run asks instead:
 
 ```bash
-sutest-bot setup --project ~/projects/example --yes
-sutest-bot setup --project owner/name --yes --interval 300
+sutest-bot setup --project ~/projects/example --service
+sutest-bot setup --project owner/name --service --interval 300
 sutest-bot setup --project ~/projects/example --dry-run
 ```
 
-`--no-service` registers projects without touching the service; `--dry-run`
-prints the plan and writes nothing.
+`--no-service` registers projects without touching the service; `--yes` skips
+the interactive prompts; `--dry-run` validates each project and prints the plan
+without writing.
 
 ## Usage
 

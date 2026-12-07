@@ -23,9 +23,9 @@ project files and automation.
 - `sutest-watch add|remove|pause|resume` accept a project folder as well as
   `owner/name`; a folder is resolved to its checkout root and GitHub remote.
 - `sutest-bot setup`: checks `gh` and the model key, registers project folders,
-  and installs/starts the watcher unit. `--yes` for scripts, `--dry-run` to
-  preview, `--no-service` to skip the unit. An existing unit is never
-  overwritten and the API key is never printed or stored.
+  and installs/starts the watcher unit with `--service`. `--yes` skips prompts,
+  `--dry-run` validates without writing, `--no-service` skips the unit. An
+  existing unit is never overwritten and the API key is never printed or stored.
 
 ### Changed
 
