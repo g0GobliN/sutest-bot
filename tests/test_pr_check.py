@@ -660,9 +660,6 @@ class PassMentionsComments(unittest.TestCase):
         self.assertIn("- Other reviewers: 2 comment(s) were checked.", text)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 DIFF_WITH_DELETION = """diff --git a/pr-check b/pr-check
 index 1111111..2222222 100644
@@ -1037,3 +1034,28 @@ class CarriedThreadIsAskedOfThePullRequest(unittest.TestCase):
                                return_value=[{"path": "a.py", "line": 10,
                                               "body": "**high** — other\n\n→ other"}]):
             self.assertFalse(prcheck._has_thread(self._item(), [], "o/r", "1"))
+
+class FailedCallIsNotAVerdict(unittest.TestCase):
+    """A failing `gh` call is an infrastructure error, never a review finding.
+
+    `raise SystemExit("msg")` exits 1, and 1 is this program's NEEDS_REVISION. The
+    watcher maps 1 to that verdict and records the head as reviewed, so one
+    failed API call published a defect verdict for a pull request nobody reviewed
+    and never retried it.
+    """
+
+    def test_a_failed_call_raises_gh_error_not_system_exit(self):
+        """The exact regression: `SystemExit` exits 1, and 1 is NEEDS_REVISION."""
+        self.assertFalse(issubclass(prcheck.GhError, SystemExit),
+                         "GhError must not be a SystemExit: that exit code is a verdict")
+        failed = mock.Mock(returncode=1, stdout="", stderr="boom")
+        with mock.patch.object(prcheck.subprocess, "run", return_value=failed):
+            with self.assertRaises(prcheck.GhError):
+                prcheck.gh("pr", "view", "12")
+
+    def test_an_unchecked_call_still_returns_empty(self):
+        failed = mock.Mock(returncode=1, stdout="", stderr="boom")
+        with mock.patch.object(prcheck.subprocess, "run", return_value=failed):
+            self.assertEqual(prcheck.gh("api", "x", check=False), "")
+if __name__ == "__main__":
+    unittest.main()

@@ -101,6 +101,16 @@ class Report:
 REPO = ""  # set by --repo; injected into every gh call that accepts -R
 
 
+class GhError(RuntimeError):
+    """A `gh` call that was supposed to work failed.
+
+    Distinct from ``SystemExit`` on purpose: the exit codes of this script are a
+    verdict (0 PASS, 1 NEEDS_REVISION, 2 BLOCK, 4 ERROR), so raising SystemExit for
+    a failed API call made an infrastructure failure indistinguishable from a
+    review that found defects — and the watcher remembers the answer for that head.
+    """
+
+
 def gh(*args: str, check: bool = True) -> str:
     call = ["gh", *args]
     if REPO and args[:1] in (("pr",), ("issue",), ("repo",), ("run",)) and "-R" not in args:
@@ -108,7 +118,7 @@ def gh(*args: str, check: bool = True) -> str:
         call = ["gh", args[0], args[1], "-R", REPO, *args[2:]] if len(args) > 1 else ["gh", *args]
     proc = subprocess.run(call, capture_output=True, text=True)
     if check and proc.returncode != 0:
-        raise SystemExit(f"gh {' '.join(args)} failed: {proc.stderr.strip()}")
+        raise GhError(f"gh {' '.join(args)} failed: {proc.stderr.strip()}")
     return proc.stdout
 
 
@@ -1662,7 +1672,7 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
         if not increment and previous_commit:
             increment = changes_since(repo, previous_commit, sha)
         diff_text = trim_diff(diff_text, previous, MODEL_MAX_DIFF)
-    except SystemExit as error:
+    except (SystemExit, GhError) as error:
         print(f"model review unavailable: {error}", file=sys.stderr)
         _carry_unchecked(report, previous)
         if comments:
@@ -2391,7 +2401,7 @@ def viewer_login() -> str:
     """The account `gh` is signed in as, so a self-review can avoid APPROVE."""
     try:
         return gh("api", "user", "--jq", ".login").strip()
-    except SystemExit:
+    except (SystemExit, GhError):
         return ""
 
 
