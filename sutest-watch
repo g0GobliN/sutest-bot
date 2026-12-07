@@ -481,7 +481,7 @@ def main(argv: list[str]) -> int:
         elif root:
             print(f"{root}: no GitHub origin remote", file=sys.stderr)
             return 1
-        elif looks_like_path(target) or Path(target.split("/")[0]).is_dir():
+        elif looks_like_path(target) or Path(target).is_dir():
             print(f"{target}: not a Git checkout with a GitHub origin remote", file=sys.stderr)
             return 1
         elif target.count("/") != 1:
