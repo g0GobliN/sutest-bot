@@ -1387,7 +1387,7 @@ class Providers(unittest.TestCase):
         patcher = mock.patch.multiple(
             prcheck,
             config_path=lambda: root / "config.json",
-            credentials_path=lambda: root / "credentials.json")
+            credentials_path=lambda: root / "key")
         patcher.start()
         self.addCleanup(patcher.stop)
         env = mock.patch.dict(os.environ, {}, clear=False)
@@ -1501,7 +1501,7 @@ class ConfigFiles(unittest.TestCase):
         patcher = mock.patch.multiple(
             prcheck,
             config_path=lambda: root / "config.json",
-            credentials_path=lambda: root / "credentials.json")
+            credentials_path=lambda: root / "key")
         patcher.start()
         self.addCleanup(patcher.stop)
         return root
@@ -1529,13 +1529,21 @@ class ConfigFiles(unittest.TestCase):
         self.assertEqual(provider["model"], "mine")
         self.assertEqual(provider["base_url"], prcheck.LEGACY_MODEL_URL)
 
-    def test_a_saved_key_is_mode_600_and_never_in_config(self):
+    def test_a_key_file_is_read_but_never_created(self):
         root = self.isolated()
-        prcheck.save_api_key("secret")
-        mode = (root / "credentials.json").stat().st_mode & 0o777
-        self.assertEqual(mode, 0o600)
-        self.assertNotIn("secret", (root / "config.json").read_text(encoding="utf-8")
-                         if (root / "config.json").exists() else "")
+        provider = {"key_env": "SUTEST_TEST_KEY", "key_file": ""}
+        self.assertEqual(prcheck.configured_key(provider), "")
+        self.assertFalse((root / "key").exists())
+        (root / "key").write_text("stored\n", encoding="utf-8")
+        (root / "key").chmod(0o600)
+        self.assertEqual(prcheck.configured_key(provider), "stored")
+
+    def test_a_world_readable_key_file_is_refused(self):
+        root = self.isolated()
+        path = root / "key"
+        path.write_text("stored\n", encoding="utf-8")
+        path.chmod(0o644)
+        self.assertEqual(prcheck.configured_key({"key_env": "NOPE", "key_file": ""}), "")
 
     def test_the_key_resolution_order_is_env_then_file_then_legacy(self):
         root = self.isolated()
@@ -1545,9 +1553,11 @@ class ConfigFiles(unittest.TestCase):
         with mock.patch.dict(os.environ, {"SUTEST_TEST_KEY": "env"}, clear=False):
             self.assertEqual(prcheck.configured_key(provider), "env")
         os.environ.pop("SUTEST_TEST_KEY", None)
-        prcheck.save_api_key("stored")
+        stored = root / "key"
+        stored.write_text("stored\n", encoding="utf-8")
+        stored.chmod(0o600)
         self.assertEqual(prcheck.configured_key(provider), "stored")
-        (root / "credentials.json").unlink()
+        stored.unlink()
         self.assertEqual(prcheck.configured_key(provider), "legacy")
 
     def test_config_workspace_add_updates_the_roots(self):
@@ -1558,6 +1568,21 @@ class ConfigFiles(unittest.TestCase):
             self.assertEqual(prcheck.config_main(["workspace", "add", str(project)]), 0)
         self.assertIn(str(project.resolve()),
                       prcheck.load_config()["workspace"]["roots"])
+
+    def test_config_show_redacts_a_secret_value(self):
+        root = self.isolated()
+        (root / "config.json").write_text(json.dumps(
+            {"provider": {"api_key": "sk-real-secret", "token": "t",
+                          "headers": {"authorization": "Bearer x"},
+                          "params": {"secret": "s", "temperature": 0}}}), encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            prcheck.config_main(["show"])
+        shown = out.getvalue()
+        self.assertNotIn("sk-real-secret", shown)
+        self.assertNotIn("Bearer x", shown)
+        self.assertIn("<redacted>", shown)
+        self.assertIn('"temperature": 0', shown)
 
 
 if __name__ == "__main__":

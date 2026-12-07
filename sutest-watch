@@ -184,12 +184,15 @@ def workspace_roots() -> list[Path]:
     return roots or [HOME]
 
 
+MAX_POLLED_REPOS = 60  # a ceiling no realistic account reaches
 EXCLUDED = {
     "node_modules", ".venv", "venv", "__pycache__", ".cache", ".git",
     "dist", "build", ".next", ".nuxt", ".turbo", ".pytest_cache",
     "target", "vendor", ".tox", ".mypy_cache", ".ruff_cache",
     "Library", "AppData", "Windows", "System", "snap", ".npm", ".cargo",
-    ".rustup", ".nvm", ".local", ".openclaw", "site-packages",
+    ".rustup", ".nvm", ".local", ".openclaw", "site-packages", ".git", ".hg",
+    ".svn", ".idea", ".vscode", ".DS_Store", ".Trash", ".docker", ".gradle",
+    ".m2", ".gem", ".pub-cache", ".deno", ".bun", ".pnpm-store", ".yarn",
 }
 
 
@@ -203,22 +206,21 @@ def github_hosts() -> list[str]:
     return [str(host).lower() for host in configured if str(host).strip()]
 
 
-def repo_name(url: str) -> str:
+def repo_name(url: str, hosts: list[str] | None = None) -> str:
     """``owner/name`` when the URL really points at a configured GitHub host.
 
     The host is parsed, not searched for in the text: a URL such as
     ``https://evil.test/github.com/owner/name`` is not a GitHub remote.
     """
+    hosts = hosts or github_hosts()
     text = url.strip()
     if not text:
         return ""
     host = ""
     path = ""
     if "://" not in text:
-        # scp-like: git@host:owner/name.git
-        authority = text
-        if authority.startswith("git@"):
-            authority = authority[4:]
+        # scp-like: user@host:owner/name.git — the user is anything before @.
+        authority = text.rsplit("@", 1)[-1]
         if ":" in authority:
             host, _, path = authority.partition(":")
         else:
@@ -230,7 +232,7 @@ def repo_name(url: str) -> str:
     if path.endswith(".git"):
         path = path[: -len(".git")]
     host = host.lower()
-    if host not in github_hosts():
+    if host not in hosts:
         return ""
     parts = [part for part in path.split("/") if part]
     if len(parts) != 2:
@@ -272,6 +274,7 @@ def discover_repos(roots: list[Path] | None = None) -> list[tuple[str, Path]]:
     found: list[tuple[str, Path]] = []
     seen_names: set[str] = set()
     seen_dirs: set[str] = set()
+    hosts = github_hosts()
     for root in roots or workspace_roots():
         if not root.is_dir():
             continue
@@ -284,7 +287,6 @@ def discover_repos(roots: list[Path] | None = None) -> list[tuple[str, Path]]:
             dirnames[:] = sorted(
                 name for name in dirnames
                 if name not in EXCLUDED
-                and not name.startswith(".")
                 and not os.path.islink(os.path.join(dirpath, name)))
             current = Path(dirpath)
             if not is_checkout(current):
@@ -292,7 +294,7 @@ def discover_repos(roots: list[Path] | None = None) -> list[tuple[str, Path]]:
             # A checkout is a boundary: do not descend into its own vendor or
             # nested generated trees.
             dirnames[:] = []
-            name = repo_name(git("remote", "get-url", "origin", cwd=current))
+            name = repo_name(git("remote", "get-url", "origin", cwd=current), hosts)
             if name and name not in seen_names:
                 seen_names.add(name)
                 found.append((name, current))
@@ -302,16 +304,22 @@ def discover_repos(roots: list[Path] | None = None) -> list[tuple[str, Path]]:
 def discover_active(hours: float, roots: list[Path] | None = None) -> list[str]:
     """Repositories with recent work, from a short-lived cache."""
     roots = roots or workspace_roots()
-    signature = "|".join(str(root) for root in roots) + f"@{hours:g}"
-    now = time.time()
     cache_allowed = not os.environ.get("SUTEST_NO_DISCOVERY_CACHE")
     try:
-        cached = json.loads(DISCOVERY_CACHE.read_text(encoding="utf-8"))
-        if (cached.get("signature") == signature
-                and now - float(cached.get("time") or 0) < 300):
-            return [str(repo) for repo in cached.get("repos") or []]
-    except (OSError, json.JSONDecodeError, TypeError, ValueError):
-        pass
+        config_stamp = CONFIG.stat().st_mtime_ns
+    except OSError:
+        config_stamp = 0
+    signature = ("|".join(str(root) for root in roots) + f"@{hours:g}"
+                 + f"@cfg{config_stamp}")
+    now = time.time()
+    if cache_allowed:
+        try:
+            cached = json.loads(DISCOVERY_CACHE.read_text(encoding="utf-8"))
+            if (cached.get("signature") == signature
+                    and now - float(cached.get("time") or 0) < 300):
+                return [str(repo) for repo in cached.get("repos") or []]
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            pass
     cutoff = now - hours * 3600
     active = [name for name, path in discover_repos(roots) if work_is_recent(path, cutoff)]
     if not cache_allowed:
@@ -426,13 +434,22 @@ def save_state(state: dict) -> None:
             pass
 
 
-def open_pulls(repo: str) -> list[dict]:
+def open_pulls(repo: str) -> list[dict] | None:
+    """Open pull requests, or None when the answer could not be read.
+
+    None and [] must stay distinct: an empty list forgets a remembered
+    repository, while a failed read means "unknown" and must not.
+    """
     raw = gh("pr", "list", "-R", repo, "--state", "open", "--limit", "20",
              "--json", "number,headRefOid,isDraft,title,author")
+    if raw == "":
+        return None
     try:
         rows = json.loads(raw)
     except json.JSONDecodeError:
-        return []
+        return None
+    if not isinstance(rows, list):
+        return None
     return [row for row in rows if isinstance(row, dict) and row.get("number")]
 
 
@@ -513,7 +530,11 @@ def reviewed_repos(state: dict, cap: int | None = None) -> list[str]:
             found.append(repo)
         if cap is not None and len(found) >= cap:
             break
-    return found
+    # One repository can hold many pull requests; the cap bounds repositories,
+    # but the whole set is still bounded by what has an open pull request, and
+    # pass_once drops a repository the moment it has none. A hard ceiling keeps
+    # a pathological state file from costing one API call per dead repository.
+    return found[:MAX_POLLED_REPOS] if cap is None else found
 
 
 def pass_once(state: dict, *, dry_run: bool, limit: int, bots: bool,
@@ -542,6 +563,11 @@ def pass_once(state: dict, *, dry_run: bool, limit: int, bots: bool,
     remembered = set(reviewed_repos(state))
     for repo in repos:
         pulls = open_pulls(repo)
+        if pulls is None:
+            # Unreadable: keep the remembered state and move on, so one bad
+            # repository cannot stop the others.
+            log(f"{repo}: pull requests could not be read; keeping it for now")
+            continue
         if not pulls and repo in remembered:
             # A repository is remembered only while it still has an open pull
             # request; otherwise it would sit in the rotation forever and cost

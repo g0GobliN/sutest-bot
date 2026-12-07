@@ -182,6 +182,13 @@ class Discovery(unittest.TestCase):
             names = {name for name, _ in watch.discover_repos([root])}
         self.assertIn("owner/wt", names)
 
+    def test_a_hidden_project_directory_is_still_discovered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.repo(root, ".hidden/project", "https://github.com/owner/hidden.git")
+            names = {name for name, _ in watch.discover_repos([root])}
+        self.assertEqual(names, {"owner/hidden"})
+
     def test_uncommitted_tracked_work_is_recent_activity(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -233,6 +240,12 @@ class Lifecycle(unittest.TestCase):
         state = {"owner/one#1": "same"}
         called = self.run_pass(state, [{"number": 1, "headRefOid": "same"}])
         self.assertFalse(called.called)
+
+    def test_an_unreadable_pull_list_keeps_the_repository(self):
+        state = {"owner/one#1": "old"}
+        called = self.run_pass(state, None)
+        self.assertFalse(called.called)
+        self.assertEqual(state["owner/one#1"], "old")
 
 
 if __name__ == "__main__":

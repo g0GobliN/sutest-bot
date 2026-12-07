@@ -146,7 +146,7 @@ class Panels(unittest.TestCase):
                 '{"provider": {"key_env": "SUTEST_TEST_KEY", '
                 f'"key_file": "{credentials}"}}}}', encoding="utf-8")
             old = (tui.HOME, tui.CONFIG, tui.CREDENTIALS)
-            tui.HOME, tui.CONFIG, tui.CREDENTIALS = home, config, home / "credentials.json"
+            tui.HOME, tui.CONFIG, tui.CREDENTIALS = home, config, home / "key"
             try:
                 credentials.write_text("SUTEST_TEST_KEY:\n", encoding="utf-8")
                 self.assertFalse(tui.key_present())
