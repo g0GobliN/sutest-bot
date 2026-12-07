@@ -32,4 +32,6 @@ Issues = "https://github.com/g0GobliN/sutest-bot/issues"
 Security = "https://github.com/g0GobliN/sutest-bot/security/advisories/new"
 
 [tool.setuptools]
+# The three commands are self-contained standard-library scripts; setuptools
+# installs them verbatim and rewrites the shebang to the build interpreter.
 script-files = ["sutest-bot", "sutest-watch", "sutest-tui"]

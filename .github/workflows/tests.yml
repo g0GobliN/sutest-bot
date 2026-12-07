@@ -52,9 +52,18 @@ jobs:
       - name: The wheel carries the three commands
         run: |
           python3 -m zipfile -l dist/*.whl | grep -E 'scripts/sutest-(bot|watch|tui)'
+      - name: Install the wheel and run the commands
+        run: |
+          python3 -m venv /tmp/installed
+          /tmp/installed/bin/pip install -q dist/*.whl
+          head -1 /tmp/installed/bin/sutest-bot | grep -q /tmp/installed
+          /tmp/installed/bin/sutest-bot --help >/dev/null
+          /tmp/installed/bin/sutest-watch --help >/dev/null
+          /tmp/installed/bin/sutest-tui --help >/dev/null
       - name: The sdist carries the tests and public documents
         run: |
-          tar -tzf dist/*.tar.gz | grep -E 'tests/test_sutest_bot.py|SECURITY.md'
+          tar -tzf dist/*.tar.gz | grep -q 'tests/test_sutest_bot.py'
+          tar -tzf dist/*.tar.gz | grep -q 'SECURITY.md'
 
   hygiene:
     runs-on: ubuntu-latest
