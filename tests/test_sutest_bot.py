@@ -1264,5 +1264,44 @@ class TlsVerificationIsNotDisabled(unittest.TestCase):
         self.assertTrue(any("TLS" in problem for _, _, problem, _ in found))
 
 
+class Doctor(unittest.TestCase):
+    def test_a_missing_directory_is_only_claimed_fixed_after_creation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "nested" / "state"
+            before = prcheck._writable(target, fix=False)
+            self.assertEqual(before.status, prcheck.FAIL)
+            self.assertFalse(target.exists())
+            after = prcheck._writable(target, fix=True)
+            self.assertEqual(after.status, prcheck.FIXED)
+            self.assertTrue(target.is_dir())
+            self.assertEqual(prcheck._writable(target, fix=False).status, prcheck.PASS)
+
+    def test_a_repos_file_ignores_its_comment_header(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "repos"
+            path.write_text("# repositories this reviewer watches\nowner/name\n", encoding="utf-8")
+            self.assertEqual(prcheck._repos_file(path, fix=False).status, prcheck.PASS)
+
+    def test_a_malformed_repos_line_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "repos"
+            path.write_text("not-a-repo\n", encoding="utf-8")
+            self.assertEqual(prcheck._repos_file(path, fix=False).status, prcheck.FAIL)
+
+    def test_a_state_file_that_is_not_json_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            path.write_text("{not json", encoding="utf-8")
+            self.assertEqual(prcheck._state_valid(path).status, prcheck.FAIL)
+
+    def test_exit_codes_distinguish_warning_from_failure(self):
+        pass_ = prcheck.Diagnosis("x", prcheck.PASS, "")
+        warn = prcheck.Diagnosis("x", prcheck.WARNING, "")
+        fail = prcheck.Diagnosis("x", prcheck.FAIL, "")
+        self.assertEqual(prcheck.doctor_exit([pass_]), 0)
+        self.assertEqual(prcheck.doctor_exit([pass_, warn]), 1)
+        self.assertEqual(prcheck.doctor_exit([pass_, fail]), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

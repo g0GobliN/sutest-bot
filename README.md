@@ -77,6 +77,21 @@ sutest-watch add owner/name                    # always watch a repository
 sutest-watch list                              # show the active repositories
 ```
 
+## Diagnose an installation
+
+```bash
+sutest-bot doctor            # diagnose and create only missing directories or files
+sutest-bot doctor --check    # report only; write nothing
+sutest-bot doctor --fix      # create missing directories and an empty repos file
+```
+
+Doctor checks the Python version, `git` and `gh`, GitHub authentication, the
+model key (never printing it), the state, repos and lock directories, the state
+file, the lock owner, the watcher service and free disk space. Every line is
+`PASS`, `WARNING`, `FAIL` or `FIXED`. It exits 0 when everything is clear, 1 for
+warnings, and 2 for a failure, so a script can gate on it. It never deletes user
+data and never overwrites a valid configuration.
+
 ## Running it continuously
 
 A user unit keeps the watcher alive. `~/.config/systemd/user/sutest-watch.service`:
