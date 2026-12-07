@@ -9,6 +9,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The review-engine entries below landed in #17; this branch adds the public
 project files and automation.
 
+### Provider and workspace
+
+- `~/.config/sutest-bot/config.json` now holds the provider interface, base URL,
+  model, key source and workspace roots; no secret is stored there.
+- OpenAI-compatible and Anthropic-compatible adapters with normalized
+  authentication, model, endpoint, rate-limit, timeout and malformed-response
+  errors. CommandCode remains the default for an installation with no config.
+- `sutest-bot setup` configures a preset or custom endpoint, the model, the key
+  source and the workspace roots (home by default), and can test the API.
+- `sutest-bot config provider|workspace|show` changes settings without editing
+  files; `doctor` validates the provider and workspace and `--test-api` checks
+  connectivity.
+- The watcher discovers repositories recursively under the configured roots,
+  handles worktrees and `.git` files, validates GitHub hosts, deduplicates
+  remotes, skips generated directories, caches discovery for five minutes, and
+  keeps a quiet repository with an open pull request in the rotation.
+- Locking is portable: `fcntl` on POSIX, `msvcrt` on native Windows.
+
 ### Added
 
 - Public project documentation: security policy, contribution guide, code of
