@@ -228,6 +228,7 @@ def settings_lines() -> list[str]:
         f"Endpoint      {host}",
         f"API key       {key} ({provider.get('key_env')}; value never shown)",
         f"Workspace     {roots}",
+        f"Owners        {', '.join(workspace.get('owners') or []) or 'none (discovery off)'}",
         f"Discovery     {discovery}",
         f"Activity      {workspace.get('activity_hours')}h",
         f"Interval      {interval}",
