@@ -65,6 +65,11 @@ python3 -m pip install --user .
 pipx install .
 ```
 
+The install writes `sutest-bot`, `sutest-watch` and `sutest-tui` with the
+interpreter that ran the install (setuptools rewrites the script shebang), so a
+virtual environment or pipx stays isolated even though the commands are
+standard-library scripts rather than entry-point wrappers.
+
 `sutest-tui` is the optional dashboard; it reads the same state and writes
 nothing. `sutest-tui --plain` prints every panel and exits, for pipes and logs;
 it also falls back to that output when stdin or stdout is not a TTY. The Doctor
