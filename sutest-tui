@@ -168,7 +168,8 @@ def model_id(text: str) -> str:
 
 
 def settings_lines() -> list[str]:
-    model = model_id(reviewer_source()) or "unknown"
+    source = reviewer_source()
+    model = model_id(source) if source else "unknown (reviewer source not found)"
     key = "set" if key_present() else "not set"
     unit = HOME / ".config/systemd/user/sutest-watch.service"
     interval = "default"
@@ -195,18 +196,30 @@ def settings_lines() -> list[str]:
 
 def key_present() -> bool:
     """The same two sources the reviewer reads, without exposing either value."""
-    if os.environ.get("COMMANDCODE_API_KEY", "").strip():
+    name, credentials = key_sources()
+    if os.environ.get(name, "").strip():
         return True
     try:
-        for line in (HOME / ".dsh/.credentials.yaml").read_text(
-                encoding="utf-8").splitlines():
+        for line in credentials.read_text(encoding="utf-8").splitlines():
             stripped = line.strip()
-            if stripped.startswith("#") or not stripped.startswith("COMMANDCODE_API_KEY:"):
+            if stripped.startswith("#") or not stripped.startswith(name + ":"):
                 continue
-            return bool(stripped.split(":", 1)[1].strip().strip("'\""))
+            value = stripped.split(":", 1)[1].strip().strip("'\"")
+            return bool(value) and value not in ("null", "~", "None")
         return False
     except OSError:
         return False
+
+
+def key_sources() -> tuple[str, Path]:
+    """The variable and credentials file named in the reviewer's own api_key()."""
+    text = reviewer_source()
+    name = re.search(r'def api_key\(name: str = "([^"]+)"', text or "")
+    path = re.search(r'Path\.home\(\) / "([^"]+)" / "([^"]+)"', text or "")
+    variable = name.group(1) if name else "COMMANDCODE_API_KEY"
+    credentials = (HOME / path.group(1) / path.group(2)
+                   if path else HOME / ".dsh" / ".credentials.yaml")
+    return variable, credentials
 
 
 def reviewer_source() -> str:

@@ -5,6 +5,7 @@ import importlib.util
 import sys
 import tempfile
 import unittest
+import unittest.mock as mock
 from pathlib import Path
 
 LOADER = importlib.machinery.SourceFileLoader(
@@ -167,6 +168,14 @@ class Panels(unittest.TestCase):
                 self.assertEqual(tui.model_id(tui.reviewer_source()), "model/x")
             finally:
                 tui.__file__ = old_file
+
+    def test_the_key_variable_and_path_come_from_the_reviewer_source(self):
+        source = ('def api_key(name: str = "MY_KEY"):\n'
+                  '    path = pathlib.Path.home() / ".creds" / "keys.yaml"\n')
+        with mock.patch.object(tui, "reviewer_source", return_value=source):
+            name, path = tui.key_sources()
+        self.assertEqual(name, "MY_KEY")
+        self.assertEqual(path, tui.HOME / ".creds" / "keys.yaml")
 
 
 if __name__ == "__main__":
