@@ -1321,6 +1321,10 @@ class Doctor(unittest.TestCase):
             self.assertEqual(prcheck._lock_held(path, fix=True).status, prcheck.WARNING)
             self.assertTrue(path.exists())
 
+    def test_a_failing_key_read_is_a_warning_not_a_crash(self):
+        with mock.patch.object(prcheck, "api_key", side_effect=OSError("boom")):
+            self.assertEqual(prcheck._model_key_check().status, prcheck.WARNING)
+
 
 if __name__ == "__main__":
     unittest.main()
