@@ -1,4 +1,4 @@
-"""Tests for the parts of pr-check that decide what a reader sees."""
+"""Tests for the parts of sutest-bot that decide what a reader sees."""
 
 import importlib.machinery
 import json
@@ -11,7 +11,7 @@ import unittest.mock as mock
 from pathlib import Path
 
 LOADER = importlib.machinery.SourceFileLoader(
-    "prcheck", str(Path(__file__).resolve().parent.parent / "pr-check"))
+    "prcheck", str(Path(__file__).resolve().parent.parent / "sutest-bot"))
 SPEC = importlib.util.spec_from_loader("prcheck", LOADER)
 prcheck = importlib.util.module_from_spec(SPEC)
 sys.modules["prcheck"] = prcheck
@@ -1076,3 +1076,32 @@ class FailedCallIsNotAVerdict(unittest.TestCase):
             self.assertEqual(prcheck.gh("api", "x", check=False), "")
 if __name__ == "__main__":
     unittest.main()
+
+
+class ShapeFindingsAreRecomputedNotCarried(unittest.TestCase):
+    """A finding about the PR's own body must not survive the edit that fixes it.
+
+    `review_shape` reads the body, the branch and the title again for this head.
+    Carrying one made it permanent: "does not close an issue" outlived the
+    `Closes #16` that answered it, because the model only ever sees the diff.
+    """
+
+    def test_a_body_finding_is_not_carried(self):
+        body = ("| severity | where | problem | fix |\n"
+                "|---|---|---|---|\n"
+                "| medium | `pull request body` | the pull request does not close an issue | add Closes #N |\n")
+        self.assertEqual(prcheck.previous_findings(body), [])
+
+    def test_a_branch_finding_is_not_carried(self):
+        body = ("| severity | where | problem | fix |\n"
+                "|---|---|---|---|\n"
+                "| blocker | `branch` | the branch conflicts with its base | rebase |\n")
+        self.assertEqual(prcheck.previous_findings(body), [])
+
+    def test_a_code_finding_is_still_carried(self):
+        body = ("| severity | where | problem | fix |\n"
+                "|---|---|---|---|\n"
+                "| high | `lib/hub.js:42` | the copy is dropped | keep it |\n")
+        carried = prcheck.previous_findings(body)
+        self.assertEqual(len(carried), 1)
+        self.assertEqual(carried[0]["where"], "lib/hub.js:42")
