@@ -20,6 +20,8 @@ project files and automation.
   authentication, model key presence, state/repos/lock permissions, state
   validity, lock ownership, watcher service and disk space, with exit codes
   0/1/2 for clear/warning/failure.
+- `sutest-watch add|remove|pause|resume` accept a project folder as well as
+  `owner/name`; a folder is resolved to its checkout root and GitHub remote.
 
 ### Changed
 

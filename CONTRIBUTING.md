@@ -33,7 +33,8 @@ export COMMANDCODE_API_KEY=YOUR_API_KEY
 |---|---|
 | `sutest-bot` | Pull-request review and issue triage for one number |
 | `sutest-watch` | Polls repositories and calls `sutest-bot` for new work |
-| `tests/test_sutest_bot.py` | Unit tests for both scripts |
+| `tests/test_sutest_bot.py` | Unit tests for the reviewer |
+| `tests/test_sutest_watch.py` | Unit tests for watcher registration |
 | `.github/workflows/` | CI and release automation |
 
 `sutest-watch` locates `sutest-bot` through `PATH`; when developing, put the
