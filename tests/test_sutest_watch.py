@@ -7,7 +7,9 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import unittest.mock as mock
 from pathlib import Path
 
 LOADER = importlib.machinery.SourceFileLoader(
@@ -128,6 +130,109 @@ class ProjectRegistration(unittest.TestCase):
                 self.assertNotIn("\nowner/name", paused.read_text(encoding="utf-8"))
             finally:
                 watch.PAUSED = old
+
+
+class Discovery(unittest.TestCase):
+    def repo(self, root: Path, name: str, remote: str, old: bool = False) -> Path:
+        project = root / name
+        project.mkdir(parents=True)
+        git(project, "init", "-q")
+        git(project, "config", "user.email", "test@example.com")
+        git(project, "config", "user.name", "Test")
+        (project / "README.md").write_text("x\n", encoding="utf-8")
+        git(project, "add", "README.md")
+        env = dict(os.environ)
+        if old:
+            stamp = "2000-01-01T00:00:00"
+            env.update({"GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp})
+        subprocess.run(["git", "-C", str(project), "commit", "-qm", "init"],
+                       check=True, capture_output=True, text=True, env=env)
+        git(project, "remote", "add", "origin", remote)
+        return project
+
+    def test_nested_repositories_are_found_and_deduplicated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.repo(root, "project-a", "git@github.com:owner/a.git")
+            self.repo(root, "work/app", "https://github.com/owner/b.git")
+            self.repo(root, "work/tools/dup", "https://github.com/owner/a.git")
+            names = {name for name, _ in watch.discover_repos([root])}
+        self.assertEqual(names, {"owner/a", "owner/b"})
+
+    def test_an_excluded_directory_is_not_walked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.repo(root, "node_modules/ignored", "https://github.com/owner/hidden.git")
+            self.repo(root, "real", "https://github.com/owner/real.git")
+            names = {name for name, _ in watch.discover_repos([root])}
+        self.assertEqual(names, {"owner/real"})
+
+    def test_a_host_that_merely_contains_github_is_rejected(self):
+        self.assertEqual(watch.repo_name("https://evil.test/github.com/owner/name"), "")
+        self.assertEqual(watch.repo_name("https://github.com/owner/name"), "owner/name")
+        self.assertEqual(watch.repo_name("ssh://git@github.com/owner/name.git"), "owner/name")
+
+    def test_a_worktree_git_file_is_a_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = self.repo(root, "base", "git@github.com:owner/wt.git")
+            worktree = root / "worktree"
+            git(base, "worktree", "add", str(worktree), "-b", "wt")
+            self.assertTrue(watch.is_checkout(worktree))
+            names = {name for name, _ in watch.discover_repos([root])}
+        self.assertIn("owner/wt", names)
+
+    def test_uncommitted_tracked_work_is_recent_activity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = self.repo(root, "old", "https://github.com/owner/old.git", old=True)
+            self.assertFalse(watch.work_is_recent(old, time.time() - 3600))
+            (old / "README.md").write_text("changed\n", encoding="utf-8")
+            self.assertTrue(watch.work_is_recent(old, time.time() - 3600))
+
+    def test_recent_commits_are_active_and_cached(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.repo(root, "now", "https://github.com/owner/now.git")
+            old_cache = watch.DISCOVERY_CACHE
+            watch.DISCOVERY_CACHE = root / "cache.json"
+            try:
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("SUTEST_NO_DISCOVERY_CACHE", None)
+                    self.assertEqual(watch.discover_active(1, [root]), ["owner/now"])
+                    self.assertTrue(watch.DISCOVERY_CACHE.exists())
+            finally:
+                watch.DISCOVERY_CACHE = old_cache
+
+
+class Lifecycle(unittest.TestCase):
+    def run_pass(self, state, pulls, *, review=None):
+        with mock.patch.object(watch, "active_repos", return_value=[]), \
+                mock.patch.object(watch, "discover_active", return_value=[]), \
+                mock.patch.object(watch, "paused_repos", return_value=[]), \
+                mock.patch.object(watch, "open_pulls", return_value=pulls), \
+                mock.patch.object(watch, "save_state"), \
+                mock.patch.object(watch, "review", side_effect=review or (lambda *a: "PASS")) as called:
+            watch.pass_once(state, dry_run=False, limit=5, bots=False, hours=24,
+                            auto=True, issues=False)
+        return called
+
+    def test_a_quiet_repository_with_an_open_pull_is_still_polled(self):
+        state = {"owner/one#1": "old"}
+        called = self.run_pass(state, [{"number": 1, "headRefOid": "new"}])
+        self.assertTrue(called.called)
+        self.assertEqual(state["owner/one#1"], "new")
+
+    def test_a_repository_with_no_open_pull_is_forgotten(self):
+        state = {"owner/one#1": "old"}
+        called = self.run_pass(state, [])
+        self.assertFalse(called.called)
+        self.assertEqual(state, {})
+
+    def test_an_unchanged_head_is_not_reviewed_again(self):
+        state = {"owner/one#1": "same"}
+        called = self.run_pass(state, [{"number": 1, "headRefOid": "same"}])
+        self.assertFalse(called.called)
 
 
 if __name__ == "__main__":

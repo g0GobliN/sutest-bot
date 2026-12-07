@@ -20,13 +20,34 @@ import os
 import re
 import subprocess
 import sys
+import urllib.parse
 from pathlib import Path
 
 HOME = Path.home()
-STATE = HOME / ".local/share/sutest-bot/state.json"
-REPOS = HOME / ".config/sutest-bot/repos"
-PAUSED = HOME / ".config/sutest-bot/paused"
-LOG = HOME / ".local/share/sutest-bot/reviewer.log"
+
+
+def user_config_dir() -> Path:
+    if os.name == "nt":
+        base = Path(os.environ.get("APPDATA") or HOME / "AppData" / "Roaming")
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config")
+    return base / "sutest-bot"
+
+
+def user_data_dir() -> Path:
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or HOME / "AppData" / "Local")
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local" / "share")
+    return base / "sutest-bot"
+
+
+CONFIG = user_config_dir() / "config.json"
+CREDENTIALS = user_config_dir() / "credentials.json"
+STATE = user_data_dir() / "state.json"
+REPOS = user_config_dir() / "repos"
+PAUSED = user_config_dir() / "paused"
+LOG = user_data_dir() / "reviewer.log"
 
 TABS = ("Dashboard", "Projects", "Reviews", "Issues", "Activity", "Settings", "Doctor")
 
@@ -35,6 +56,26 @@ TABS = ("Dashboard", "Projects", "Reviews", "Issues", "Activity", "Settings", "D
 PROJECT_STATES = ("pinned", "paused", "detected")
 
 _CACHE: dict[str, list] = {}
+
+
+def load_config() -> dict:
+    defaults = {
+        "provider": {"name": "CommandCode", "interface": "openai",
+                     "base_url": "https://api.commandcode.ai/provider/v1",
+                     "model": "deepseek/deepseek-v4.1-flash",
+                     "key_env": "COMMANDCODE_API_KEY",
+                     "key_file": "~/.dsh/.credentials.yaml"},
+        "workspace": {"roots": [str(HOME)], "discovery": True,
+                      "activity_hours": 24, "interval": 120},
+    }
+    try:
+        saved = json.loads(CONFIG.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        saved = {}
+    for section in ("provider", "workspace"):
+        if isinstance(saved.get(section), dict):
+            defaults[section].update(saved[section])
+    return defaults
 
 
 def read_json(path: Path) -> dict:
@@ -161,18 +202,19 @@ def tail(path: Path, limit: int = 200) -> list[str]:
     return read_lines(path)[-limit:]
 
 
-def model_id(text: str) -> str:
-    """The model the reviewer names in its own source, without importing it."""
-    match = re.search(r'^MODEL_ID = "([^"]+)"', text, re.MULTILINE)
-    return match.group(1) if match else "unknown"
-
-
 def settings_lines() -> list[str]:
-    source = reviewer_source()
-    model = model_id(source) if source else "unknown (reviewer source not found)"
+    config = load_config()
+    provider = config["provider"]
+    workspace = config["workspace"]
+    try:
+        host = urllib.parse.urlparse(str(provider.get("base_url") or "")).hostname or "?"
+    except ValueError:
+        host = "?"
     key = "set" if key_present() else "not set"
+    roots = ", ".join(str(root) for root in workspace.get("roots") or [])
+    discovery = "on" if workspace.get("discovery", True) else "off"
     unit = HOME / ".config/systemd/user/sutest-watch.service"
-    interval = "default"
+    interval = f"{int(workspace.get('interval') or 120)}s"
     try:
         match = re.search(r"--interval\s+(\d+)", unit.read_text(encoding="utf-8"))
         interval = f"{match.group(1)}s" if match else interval
@@ -180,9 +222,14 @@ def settings_lines() -> list[str]:
     except OSError:
         unit_state = f"not installed ({unit})"
     return [
-        "Provider      CommandCode, OpenAI-compatible",
-        f"Model         {model}",
-        f"API key       {key} (COMMANDCODE_API_KEY; value never shown)",
+        f"Provider      {provider.get('name')}",
+        f"Interface     {provider.get('interface')}",
+        f"Model         {provider.get('model')}",
+        f"Endpoint      {host}",
+        f"API key       {key} ({provider.get('key_env')}; value never shown)",
+        f"Workspace     {roots}",
+        f"Discovery     {discovery}",
+        f"Activity      {workspace.get('activity_hours')}h",
         f"Interval      {interval}",
         f"Service unit  {unit_state}",
         f"State         {STATE}",
@@ -196,11 +243,17 @@ def settings_lines() -> list[str]:
 
 def key_present() -> bool:
     """The same two sources the reviewer reads, without exposing either value."""
-    name, credentials = key_sources()
+    name, key_file = key_sources()
     if os.environ.get(name, "").strip():
         return True
     try:
-        for line in credentials.read_text(encoding="utf-8").splitlines():
+        stored = json.loads(CREDENTIALS.read_text(encoding="utf-8")).get("api_key")
+    except (OSError, json.JSONDecodeError):
+        stored = ""
+    if str(stored or "").strip():
+        return True
+    try:
+        for line in key_file.read_text(encoding="utf-8").splitlines():
             stripped = line.strip()
             if stripped.startswith("#") or not stripped.startswith(name + ":"):
                 continue
@@ -212,30 +265,11 @@ def key_present() -> bool:
 
 
 def key_sources() -> tuple[str, Path]:
-    """The variable and credentials file named in the reviewer's own api_key()."""
-    text = reviewer_source()
-    name = re.search(r'def api_key\(name: str = "([^"]+)"', text or "")
-    path = re.search(r'Path\.home\(\) / "([^"]+)" / "([^"]+)"', text or "")
-    variable = name.group(1) if name else "COMMANDCODE_API_KEY"
-    credentials = (HOME / path.group(1) / path.group(2)
-                   if path else HOME / ".dsh" / ".credentials.yaml")
-    return variable, credentials
-
-
-def reviewer_source() -> str:
-    """The reviewer's own text, from the packaged copy or the command on PATH."""
-    candidates = [Path(__file__).resolve().with_name("sutest-bot")]
-    command = shutil_which("sutest-bot")
-    if command:
-        candidates.append(Path(command))
-    for candidate in candidates:
-        try:
-            text = candidate.read_text(encoding="utf-8")
-        except OSError:
-            continue
-        if 'MODEL_ID = "' in text:
-            return text
-    return ""
+    """The configured environment variable and legacy key file."""
+    provider = load_config()["provider"]
+    name = str(provider.get("key_env") or "COMMANDCODE_API_KEY")
+    key_file = Path(str(provider.get("key_file") or "~/.dsh/.credentials.yaml")).expanduser()
+    return name, key_file
 
 
 def service_state() -> str:

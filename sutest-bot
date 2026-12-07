@@ -18,9 +18,11 @@ from __future__ import annotations
 
 import argparse
 import ast
+import getpass
 import json
 import os
 import urllib.request
+import urllib.error
 import tempfile
 import shutil
 import base64
@@ -32,6 +34,32 @@ import sys
 import datetime
 import urllib.parse
 from dataclasses import dataclass, field
+
+try:
+    import fcntl
+except ImportError:  # native Windows
+    fcntl = None
+    import msvcrt
+
+
+def lock_exclusive(handle, blocking: bool = True) -> None:
+    """An exclusive file lock on any supported platform."""
+    if fcntl is not None:
+        mode = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+        fcntl.flock(handle, mode)
+        return
+    handle.seek(0)
+    mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
+    msvcrt.locking(handle.fileno(), mode, 1)
+
+
+def unlock(handle) -> None:
+    if fcntl is not None:
+        fcntl.flock(handle, fcntl.LOCK_UN)
+        return
+    handle.seek(0)
+    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
 
 BLOCK = "blocker"
 OUR_CONTEXT = "bot-review"  # our own commit status must never count as evidence
@@ -1054,8 +1082,10 @@ def review_code(report: Report) -> None:
     report.notes.append(f"code review: {len(sources)} changed source file(s)")
 
 
-MODEL_URL = "https://api.commandcode.ai/provider/v1/chat/completions"
-MODEL_ID = "deepseek/deepseek-v4.1-flash"
+# Legacy defaults. They are what an existing installation with no config file
+# gets, so an upgrade keeps its provider and model instead of switching.
+LEGACY_MODEL_URL = "https://api.commandcode.ai/provider/v1"
+LEGACY_MODEL_ID = "deepseek/deepseek-v4.1-flash"
 MODEL_TIMEOUT = 120
 MODEL_MAX_DIFF = 150_000  # characters of diff handed to the model (a 2000-line PR is ~130k)
 MODEL_MAX_COMMENTS = 12  # third-party comments read in one round
@@ -1066,20 +1096,260 @@ MODEL_MAX_FINDINGS = 12  # a thorough round beats a short one; the cap keeps it 
 MAX_INLINE = 6  # threads one round may open, so a round cannot flood the diff
 
 
-def api_key(name: str = "COMMANDCODE_API_KEY") -> str:
-    """The key the session itself uses, read at run time and never stored here."""
+def config_dir() -> pathlib.Path:
+    if os.name == "nt":
+        base = pathlib.Path(os.environ.get("APPDATA") or pathlib.Path.home() / "AppData" / "Roaming")
+    else:
+        base = pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or pathlib.Path.home() / ".config")
+    return base / "sutest-bot"
+
+
+def config_path() -> pathlib.Path:
+    return config_dir() / "config.json"
+
+
+def credentials_path() -> pathlib.Path:
+    return config_dir() / "credentials.json"
+
+
+def default_config() -> dict:
+    home = str(pathlib.Path.home())
+    return {
+        "version": 1,
+        "provider": {
+            "name": "CommandCode",
+            "interface": "openai",
+            "base_url": LEGACY_MODEL_URL,
+            "model": LEGACY_MODEL_ID,
+            "key_env": "COMMANDCODE_API_KEY",
+            "key_file": "~/.dsh/.credentials.yaml",
+            "headers": {},
+            "timeout": MODEL_TIMEOUT,
+        },
+        "workspace": {
+            "roots": [home],
+            "discovery": True,
+            "activity_hours": 24,
+            "interval": 120,
+        },
+        "watch": {"limit": 5, "bots": False, "issues": True, "issue_limit": 3},
+    }
+
+
+def _merged(base: dict, extra: object) -> dict:
+    out = dict(base)
+    if not isinstance(extra, dict):
+        return out
+    for key, value in extra.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _merged(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+def load_config() -> dict:
+    """Defaults, then the user's file. A broken file never stops a review."""
+    try:
+        saved = json.loads(config_path().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        saved = {}
+    config = _merged(default_config(), saved)
+    provider = config["provider"]
+    if not provider.get("base_url"):
+        provider["base_url"] = LEGACY_MODEL_URL
+    if not provider.get("key_env"):
+        provider["key_env"] = "COMMANDCODE_API_KEY"
+    if not provider.get("interface"):
+        provider["interface"] = "openai"
+    if not provider.get("model"):
+        provider["model"] = LEGACY_MODEL_ID
+    return config
+
+
+def save_config(config: dict) -> None:
+    """Write atomically; never leave a half-written config behind."""
+    path = config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n",
+                         encoding="utf-8")
+    temporary.replace(path)
+
+
+def provider_config(config: dict | None = None) -> dict:
+    return (config or load_config())["provider"]
+
+
+def load_credentials() -> dict:
+    try:
+        data = json.loads(credentials_path().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_api_key(key: str) -> None:
+    """Store a key only when the user asked setup to keep it, with mode 600."""
+    if not key:
+        return
+    path = credentials_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"api_key": key}, indent=2) + "\n", encoding="utf-8")
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+
+
+def configured_key(provider: dict | None = None) -> str:
+    """The configured key: environment, then the local credentials file, then
+    the legacy provider file. Never printed."""
+    provider = provider if provider is not None else provider_config()
+    name = str(provider.get("key_env") or "COMMANDCODE_API_KEY")
     value = os.environ.get(name, "").strip()
     if value:
         return value
-    path = pathlib.Path.home() / ".dsh" / ".credentials.yaml"
+    stored = str(load_credentials().get("api_key") or "").strip()
+    if stored:
+        return stored
+    legacy = str(provider.get("key_file") or "").strip()
+    if not legacy:
+        return ""
+    path = pathlib.Path(legacy).expanduser()
     try:
-        for line in path.read_text().splitlines():
+        for line in path.read_text(encoding="utf-8").splitlines():
             stripped = line.strip()
-            if stripped.startswith(name + ":"):
-                return stripped.split(":", 1)[1].strip().strip("'\"")
+            if stripped.startswith("#"):
+                continue
+            label, separator, value = stripped.partition(":")
+            if separator and label == name:
+                candidate = value.strip().strip("'\"")
+                if candidate:
+                    return candidate
     except OSError:
         return ""
     return ""
+
+
+def api_key(name: str = "") -> str:
+    """Backward-compatible name for the configured key."""
+    provider = provider_config()
+    if name:
+        provider = {**provider, "key_env": name}
+    return configured_key(provider)
+
+
+def provider_endpoint(provider: dict) -> str:
+    base = str(provider.get("base_url") or "").rstrip("/")
+    interface = str(provider.get("interface") or "openai").lower()
+    suffix = "/messages" if interface == "anthropic" else "/chat/completions"
+    return base if base.endswith(suffix) else base + suffix
+
+
+def provider_error(error: Exception, provider: dict) -> str:
+    """One actionable line; authentication headers and the key never appear."""
+    name = str(provider.get("name") or "provider")
+    if isinstance(error, urllib.error.HTTPError):
+        code = error.code
+        if code in (401, 403):
+            return (f"{name}: authentication failed ({code}); check the API key "
+                    f"in {provider.get('key_env') or 'the environment'}")
+        if code == 404:
+            return (f"{name}: endpoint or model not found (404); check the base URL "
+                    f"and model id")
+        if code == 429:
+            return f"{name}: rate limited or quota exhausted (429); try again later"
+        if 500 <= code < 600:
+            return f"{name}: server error ({code}); the provider is unhealthy"
+        return f"{name}: request failed with HTTP {code}"
+    if isinstance(error, urllib.error.URLError):
+        return f"{name}: connection failed: {error.reason}"
+    if isinstance(error, TimeoutError):
+        return f"{name}: timed out after {provider.get('timeout') or MODEL_TIMEOUT}s"
+    if isinstance(error, json.JSONDecodeError):
+        return f"{name}: the reply was not valid JSON"
+    return f"{name}: {error}"
+
+
+def model_chat(system: str, user: str, max_tokens: int = 2000,
+               config: dict | None = None) -> tuple[str, tuple[int, int], str]:
+    """One chat call through the configured interface.
+
+    Returns (text, (prompt_tokens, completion_tokens), error). An error is a
+    sentence for the operator; the caller decides whether to fail open.
+    """
+    config = config or load_config()
+    provider = provider_config(config)
+    interface = str(provider.get("interface") or "openai").lower()
+    if interface not in ("openai", "anthropic"):
+        return "", (0, 0), (f"{provider.get('name')}: unsupported interface "
+                            f"{interface!r}; use openai or anthropic")
+    key = configured_key(provider)
+    if not key:
+        return "", (0, 0), (f"{provider.get('name')}: no API key; set "
+                            f"{provider.get('key_env') or 'the provider key'}")
+    model = str(provider.get("model") or "").strip()
+    if not model:
+        return "", (0, 0), f"{provider.get('name')}: no model configured"
+    base = str(provider.get("base_url") or "").strip()
+    if not base.lower().startswith(("http://", "https://")):
+        return "", (0, 0), f"{provider.get('name')}: the base URL is not http(s)"
+    timeout = provider.get("timeout") or MODEL_TIMEOUT
+    headers = {"content-type": "application/json",
+               "user-agent": "OpenAI/Python 1.60.0"}
+    headers.update({str(k): str(v) for k, v in (provider.get("headers") or {}).items()})
+    if interface == "anthropic":
+        payload = {
+            "model": model,
+            "system": system,
+            "messages": [{"role": "user", "content": user}],
+            "max_tokens": max_tokens,
+            "temperature": 0,
+        }
+        headers["x-api-key"] = key
+        headers.setdefault("anthropic-version", "2023-06-01")
+    else:
+        payload = {
+            "model": model,
+            "messages": [{"role": "system", "content": system},
+                         {"role": "user", "content": user}],
+            "temperature": 0,
+            "max_tokens": max_tokens,
+        }
+        headers["authorization"] = f"Bearer {key}"
+        if provider.get("organization"):
+            headers["openai-organization"] = str(provider["organization"])
+        if str(provider.get("name") or "") == "CommandCode":
+            # Preserve the legacy request's reasoning setting; other providers
+            # may reject an unknown parameter.
+            payload.setdefault("reasoning_effort", "off")
+    payload.update({str(k): v for k, v in (provider.get("params") or {}).items()})
+    request = urllib.request.Request(provider_endpoint(provider),
+                                     data=json.dumps(payload).encode(), headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = json.loads(response.read().decode("utf-8", "replace"))
+    except Exception as error:  # noqa: BLE001 - the caller reports it, never crashes
+        return "", (0, 0), provider_error(error, provider)
+    usage = body.get("usage") or {}
+    if interface == "anthropic":
+        blocks = body.get("content") or []
+        text = "".join(str(block.get("text") or "") for block in blocks
+                       if isinstance(block, dict))
+        tokens = (int(usage.get("input_tokens") or 0),
+                  int(usage.get("output_tokens") or 0))
+    else:
+        try:
+            message = body["choices"][0]["message"]
+        except (KeyError, IndexError, TypeError):
+            return "", (0, 0), f"{provider.get('name')}: the reply carried no message"
+        text = str(message.get("content") or message.get("reasoning_content") or "")
+        tokens = (int(usage.get("prompt_tokens") or 0),
+                  int(usage.get("completion_tokens") or 0))
+    if not text.strip():
+        return "", tokens, f"{provider.get('name')}: the reply was empty"
+    return text, tokens, ""
 
 
 def ci_sentence(report: "Report") -> str:
@@ -1655,39 +1925,11 @@ def model_review(diff_text: str, pr: dict,
     the last round found and asked, item by item, whether this diff fixes it, so a review
     answers the review before it instead of starting from nothing.
     """
-    key = api_key()
-    if not key:
-        return "", [], [], "model review skipped: no COMMANDCODE_API_KEY"
     system, user = model_prompt(pr, previous, ci, comments, increment, diff_text)
-    payload = {
-        "model": MODEL_ID,
-        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-        "temperature": 0,
-        "max_tokens": 2400,
-        "reasoning_effort": "off",
-    }
-    request = urllib.request.Request(
-        MODEL_URL,
-        data=json.dumps(payload).encode(),
-        headers={
-            "content-type": "application/json",
-            "authorization": f"Bearer {key}",
-            # The provider sits behind a bot filter that rejects a bare urllib agent.
-            "user-agent": "OpenAI/Python 1.60.0",
-        },
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=MODEL_TIMEOUT) as response:
-            body = json.loads(response.read().decode())
-    except Exception as error:  # the review must never fail because the model is down
+    answer, usage, error = model_chat(system, user, 2400)
+    if error:
         return "", [], [], f"model review unavailable: {error}"
-    usage = body.get("usage") or {}
-    globals()["_MODEL_USAGE"] = (int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0))
-    try:
-        message = body["choices"][0]["message"]
-    except (KeyError, IndexError, TypeError):
-        return "", [], [], "model review unavailable: the reply carried no message"
-    answer = message.get("content") or message.get("reasoning_content") or ""
+    globals()["_MODEL_USAGE"] = usage
     text = answer.strip()
     if text.startswith("```"):
         text = text.split("\n", 1)[-1].rsplit("```", 1)[0]
@@ -1888,7 +2130,8 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
         rounds = f" · {len(report.carried)} previous, {len(report.carried) - unfixed} fixed"
     # Operator detail: tokens, model id and a one-line summary never go on a public
     # comment, which is written for the author of the change.
-    print(f"model review: {MODEL_ID}{cost}{rounds} · {added} new finding(s)"
+    provider = provider_config()
+    print(f"model review: {provider.get('model')}{cost}{rounds} · {added} new finding(s)"
           + (f" · {summary}" if summary else ""), file=sys.stderr)
 
 
@@ -2210,17 +2453,14 @@ def _lock_held(path: pathlib.Path, fix: bool) -> Diagnosis:
     if not path.exists():
         return Diagnosis(str(path), PASS, "no lock file; the watcher is not running")
     try:
-        import fcntl
         # Read-only: the file already exists, and `--check` must not create one.
-        # A shared lock conflicts with the watcher's exclusive one without
-        # taking the exclusive lock a starting watcher needs.
         with path.open("r", encoding="utf-8") as handle:
             try:
-                fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                lock_exclusive(handle, blocking=False)
             except BlockingIOError:
                 return Diagnosis(str(path), PASS, "held by a running process")
-            fcntl.flock(handle, fcntl.LOCK_UN)
-    except (OSError, ImportError) as error:
+            unlock(handle)
+    except OSError as error:
         return Diagnosis(str(path), WARNING, f"cannot be checked: {error}")
     # Never remove it. A watcher that opened the same path before the unlink
     # would lock the unlinked inode, a new watcher would create a fresh file,
@@ -2300,14 +2540,56 @@ def _service_check() -> Diagnosis:
 
 
 def _model_key_check() -> Diagnosis:
+    provider = provider_config()
+    name = str(provider.get("key_env") or "the provider key")
     try:
-        available = bool(api_key())
+        available = bool(configured_key(provider))
     except Exception as error:  # noqa: BLE001 - a diagnostic must report, not crash
         return Diagnosis("model key", WARNING, f"could not be read: {error}")
     if available:
-        return Diagnosis("model key", PASS, "COMMANDCODE_API_KEY is available (value not shown)")
+        return Diagnosis("model key", PASS, f"{name} is available (value not shown)")
     return Diagnosis("model key", WARNING,
-                     "not set; deterministic checks still run, the model pass is skipped")
+                     f"not set for {provider.get('name')}; deterministic checks still run")
+
+
+def _provider_diagnostics() -> list[Diagnosis]:
+    provider = provider_config()
+    interface = str(provider.get("interface") or "")
+    name = str(provider.get("name") or "provider")
+    host = ""
+    base = str(provider.get("base_url") or "")
+    try:
+        host = urllib.parse.urlparse(base).hostname or ""
+    except ValueError:
+        host = ""
+    checks = [
+        Diagnosis("provider", PASS if interface in ("openai", "anthropic") else FAIL,
+                  f"{name} ({interface or 'no interface'})"),
+        Diagnosis("endpoint", PASS if host else FAIL, host or "not a valid URL"),
+        Diagnosis("model", PASS if str(provider.get("model") or "").strip() else FAIL,
+                  str(provider.get("model") or "not set")),
+        _model_key_check(),
+    ]
+    return checks
+
+
+def _workspace_diagnostics(fix: bool) -> list[Diagnosis]:
+    config = load_config()
+    roots = config["workspace"].get("roots") or []
+    if not roots:
+        return [Diagnosis("workspace", FAIL, "no workspace root configured")]
+    checks = []
+    for root in roots:
+        path = pathlib.Path(str(root)).expanduser()
+        if not path.exists():
+            checks.append(Diagnosis(str(path), FAIL, "workspace root does not exist"))
+        elif not path.is_dir():
+            checks.append(Diagnosis(str(path), FAIL, "workspace root is not a directory"))
+        elif not os.access(path, os.W_OK | os.X_OK):
+            checks.append(Diagnosis(str(path), FAIL, "workspace root is not readable"))
+        else:
+            checks.append(Diagnosis(str(path), PASS, "workspace root is readable"))
+    return checks
 
 
 def _disk_check() -> Diagnosis:
@@ -2320,7 +2602,7 @@ def _disk_check() -> Diagnosis:
     return Diagnosis("disk space", PASS, f"{free // (1024 * 1024)} MiB free")
 
 
-def run_doctor(fix: bool = False) -> list[Diagnosis]:
+def run_doctor(fix: bool = False, test_api: bool = False) -> list[Diagnosis]:
     """Read the installation and, with ``fix``, create only what is missing."""
     checks: list[Diagnosis] = []
     version = sys.version_info
@@ -2333,7 +2615,11 @@ def run_doctor(fix: bool = False) -> list[Diagnosis]:
             command, PASS if found else WARNING,
             found or "not on PATH"))
     checks.append(_gh_check())
-    checks.append(_model_key_check())
+    checks.extend(_provider_diagnostics())
+    checks.extend(_workspace_diagnostics(fix))
+    if test_api:
+        ok, detail = test_provider(provider_config())
+        checks.append(Diagnosis("API test", PASS if ok else FAIL, detail))
     checks.append(_writable(_state_path().parent, fix))
     checks.append(_state_valid(_state_path()))
     checks.append(_writable(_repos_path().parent, fix))
@@ -2363,8 +2649,10 @@ def doctor_main(argv: list[str]) -> int:
                        help="report only; change nothing")
     group.add_argument("--fix", action="store_true",
                        help="create missing directories and an empty repos file")
+    parser.add_argument("--test-api", action="store_true",
+                        help="make one small request to the configured provider")
     args = parser.parse_args(argv)
-    checks = run_doctor(fix=bool(args.fix))
+    checks = run_doctor(fix=bool(args.fix), test_api=bool(args.test_api))
     width = max(len(check.name) for check in checks)
     for check in checks:
         print(f"{check.name:<{width}}  {check.status:<21}  {check.detail}")
@@ -2490,10 +2778,78 @@ def _confirm(prompt: str) -> bool:
     return answer.lower() in ("y", "yes")
 
 
+PROVIDER_PRESETS = {
+    "1": {"name": "CommandCode", "interface": "openai",
+          "base_url": LEGACY_MODEL_URL, "model": LEGACY_MODEL_ID,
+          "key_env": "COMMANDCODE_API_KEY", "key_file": "~/.dsh/.credentials.yaml"},
+    "2": {"name": "OpenAI", "interface": "openai",
+          "base_url": "https://api.openai.com/v1", "model": "gpt-4.1-mini",
+          "key_env": "OPENAI_API_KEY", "key_file": ""},
+    "3": {"name": "Anthropic", "interface": "anthropic",
+          "base_url": "https://api.anthropic.com/v1", "model": "claude-sonnet-4-5",
+          "key_env": "ANTHROPIC_API_KEY", "key_file": ""},
+    "4": {"name": "DeepSeek", "interface": "openai",
+          "base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat",
+          "key_env": "DEEPSEEK_API_KEY", "key_file": ""},
+    "5": {"name": "Groq", "interface": "openai",
+          "base_url": "https://api.groq.com/openai/v1", "model": "llama-3.3-70b-versatile",
+          "key_env": "GROQ_API_KEY", "key_file": ""},
+    "6": {"name": "OpenRouter", "interface": "openai",
+          "base_url": "https://openrouter.ai/api/v1", "model": "openai/gpt-4.1-mini",
+          "key_env": "OPENROUTER_API_KEY", "key_file": ""},
+    "7": {"name": "Custom OpenAI-compatible", "interface": "openai",
+          "base_url": "http://localhost:11434/v1", "model": "",
+          "key_env": "SUTEST_API_KEY", "key_file": ""},
+    "8": {"name": "Custom Anthropic-compatible", "interface": "anthropic",
+          "base_url": "https://api.anthropic.com/v1", "model": "",
+          "key_env": "SUTEST_API_KEY", "key_file": ""},
+}
+
+
+def validate_provider(provider: dict, require_key: bool = True) -> list[str]:
+    """Configuration-only checks; no network call."""
+    errors: list[str] = []
+    interface = str(provider.get("interface") or "").lower()
+    if interface not in ("openai", "anthropic"):
+        errors.append(f"interface {interface!r} is not openai or anthropic")
+    base = str(provider.get("base_url") or "")
+    if not base.lower().startswith(("http://", "https://")):
+        errors.append("base URL must start with http:// or https://")
+    if not str(provider.get("model") or "").strip():
+        errors.append("model id is empty")
+    if not str(provider.get("name") or "").strip():
+        errors.append("provider name is empty")
+    if require_key and not configured_key(provider):
+        errors.append(f"no API key; set {provider.get('key_env') or 'the key'}")
+    return errors
+
+
+def test_provider(provider: dict) -> tuple[bool, str]:
+    errors = validate_provider(provider)
+    if errors:
+        return False, "; ".join(errors)
+    text, _, error = model_chat(
+        "You are a connectivity check. Reply with the single word OK.", "OK", 8,
+        config={"provider": provider})
+    if error:
+        return False, error
+    return True, f"reply: {text.strip()[:80]}"
+
+
 def setup_main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="sutest-bot setup",
-        description="Register projects, check credentials, and start the watcher.")
+        description="Configure the provider and workspace, register projects, start the watcher.")
+    parser.add_argument("--interface", choices=["openai", "anthropic"],
+                        help="API protocol for a scripted provider configuration")
+    parser.add_argument("--provider-name", help="label shown in the dashboard")
+    parser.add_argument("--base-url", help="API base URL, e.g. https://api.openai.com/v1")
+    parser.add_argument("--model", help="model id accepted by that endpoint")
+    parser.add_argument("--key-env", help="environment variable that holds the key")
+    parser.add_argument("--workspace", action="append", default=[],
+                        help="workspace root to discover projects in; repeatable")
+    parser.add_argument("--test-api", action="store_true",
+                        help="make one small request to the configured provider")
     parser.add_argument("--project", action="append", default=[],
                         help="a folder or owner/name to register; repeatable")
     parser.add_argument("--yes", action="store_true",
@@ -2502,7 +2858,7 @@ def setup_main(argv: list[str]) -> int:
                         help="do not install or start the user service")
     parser.add_argument("--service", action="store_true",
                         help="install and start the user service without a prompt")
-    parser.add_argument("--interval", type=int, default=120,
+    parser.add_argument("--interval", type=int, default=None,
                         help="seconds between watcher passes")
     parser.add_argument("--dry-run", action="store_true",
                         help="show the plan and write nothing")
@@ -2512,57 +2868,202 @@ def setup_main(argv: list[str]) -> int:
     interactive = sys.stdin.isatty() and not args.yes
 
     print("Sutra Bot Review — Your projects. Always reviewed.")
-    print("A local reviewer for pull requests and issues. Nothing leaves this")
-    print("machine except the diff sent to the model provider you configure.")
+    print("A local reviewer for pull requests and issues. Deterministic checks run")
+    print("locally; a model pass sends the diff and context to the provider you pick.")
     print()
 
     gh_state = _gh_check()
     print(f"{gh_state.status:<8} GitHub CLI: {gh_state.detail}")
-    key_state = _model_key_check()
-    print(f"{key_state.status:<8} model: {key_state.detail}")
     print()
+    config = load_config()
+    provider = dict(config["provider"])
+
+    if args.interface:
+        provider.update({
+            "name": args.provider_name or provider.get("name") or "Custom",
+            "interface": args.interface,
+            "base_url": args.base_url or provider.get("base_url") or "",
+            "model": args.model or provider.get("model") or "",
+            "key_env": args.key_env or provider.get("key_env") or "SUTEST_API_KEY",
+        })
+        if args.key_env:
+            provider["key_file"] = ""
+    elif interactive:
+        print("Which AI API will you use? The same prompt works with every choice.")
+        for key, preset in PROVIDER_PRESETS.items():
+            print(f"  {key}. {preset['name']} ({preset['interface']})")
+        choice = _ask("Provider [1]: ") or "1"
+        preset = PROVIDER_PRESETS.get(choice, PROVIDER_PRESETS["1"])
+        provider = dict(preset)
+        provider["base_url"] = _ask(
+            f"Base URL [{provider['base_url']}]: ") or provider["base_url"]
+        provider["model"] = _ask(
+            f"Model id [{provider['model']}]: ") or provider["model"]
+        key_name = provider.get("key_env") or "SUTEST_API_KEY"
+        provider["key_env"] = _ask(f"Key environment variable [{key_name}]: ") or key_name
+        if not configured_key(provider):
+            entered = getpass.getpass(
+                f"API key for {provider['name']} (empty to set {provider['key_env']} later): ")
+            if entered:
+                if _confirm("Save it to ~/.config/sutest-bot/credentials.json (mode 600)? [Y/n] "):
+                    save_api_key(entered)
+                else:
+                    print(f"Not saved. Export {provider['key_env']} before running a review.")
+    errors = validate_provider(provider, require_key=False)
+    if errors:
+        print("Provider: " + "; ".join(errors))
+        if interactive:
+            print("Fix the provider settings and run setup again.", file=sys.stderr)
+            return 1
+
+    roots = list(args.workspace)
+    if interactive:
+        default_root = str(pathlib.Path.home())
+        answer = _ask(f"Where do you keep your projects? [{default_root}]: ") or default_root
+        roots = [part for part in re.split(r"[,\s]+", answer) if part]
+    if not roots:
+        roots = list(config["workspace"].get("roots") or [str(pathlib.Path.home())])
+    normalized: list[str] = []
+    failed = 0
+    for root in roots:
+        path = pathlib.Path(root).expanduser()
+        if not path.exists():
+            failed += 1
+            print(f"FAIL     workspace {path}: does not exist")
+            continue
+        try:
+            path = path.resolve()
+        except (OSError, RuntimeError):
+            failed += 1
+            print(f"FAIL     workspace {path}: cannot be resolved")
+            continue
+        if str(path) not in normalized:
+            normalized.append(str(path))
+    if normalized:
+        print(f"Workspace: {', '.join(normalized)}")
+
+    interval = args.interval if args.interval is not None else int(
+        config["workspace"].get("interval") or 120)
+    if not args.dry_run:
+        config["provider"] = provider
+        config["workspace"]["roots"] = normalized or config["workspace"]["roots"]
+        config["workspace"]["interval"] = interval
+        try:
+            save_config(config)
+            print(f"Config:   {config_path()}")
+        except OSError as error:
+            failed += 1
+            print(f"FAIL     config: {error}")
+
+    if args.test_api:
+        ok, detail = test_provider(provider)
+        print(f"{'PASS' if ok else 'FAIL':<8} API test: {detail}")
+        failed += 0 if ok else 1
 
     projects = list(args.project)
     if interactive:
-        print("Register project folders. A Git checkout with a GitHub origin is")
-        print("validated before it is added; press Enter with no value to finish.")
         while True:
-            entry = _ask("Project folder: ")
+            entry = _ask("Register a specific project folder now? (empty to skip): ")
             if not entry:
                 break
             projects.append(entry)
-    if not projects:
-        print("No project given; you can add one later with `sutest-watch add <folder>`.")
     projects = list(dict.fromkeys(project for project in projects if project))
-    failed = 0
     for project in projects:
         ok, message = register_project(project, dry_run=args.dry_run)
         print(f"{'ADDED' if ok else 'FAIL':<8} {message}")
         failed += 0 if ok else 1
-    print()
 
     if args.no_service:
         print("Service: skipped (--no-service).")
     elif args.dry_run:
-        state, detail = install_service(args.interval, dry_run=True)
+        state, detail = install_service(interval, dry_run=True)
         print(f"Service: {state} — {detail}")
     else:
         proceed = args.service
-        if interactive and not args.dry_run:
+        if interactive:
             proceed = _confirm("Install and start the watcher user service now? [y/N] ")
         if proceed:
-            state, detail = install_service(args.interval, dry_run=args.dry_run)
+            state, detail = install_service(interval, dry_run=args.dry_run)
             print(f"Service: {state} — {detail}")
             failed += 1 if state == "failed" else 0
         else:
             print("Service: not started (pass --service to install it).")
     print()
-    print(f"Registered: {', '.join(projects) if projects else 'none'}")
+    key_name = provider.get("key_env") or "the provider key"
+    if not configured_key(provider):
+        print(f"The model pass stays off until {key_name} is set; the deterministic checks still run.")
+    print("Change provider or workspace later with `sutest-bot config`.")
     print("Check the installation any time with `sutest-bot doctor`.")
-    if key_state.status == WARNING:
-        print("The model pass stays off until COMMANDCODE_API_KEY is set; the")
-        print("deterministic checks still run.")
     return 1 if failed else 0
+
+
+def config_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="sutest-bot config",
+        description="Show or change the provider and workspace configuration.")
+    sub = parser.add_subparsers(dest="action")
+    show = sub.add_parser("show")
+    show.set_defaults(action="show")
+    provider = sub.add_parser("provider")
+    provider.add_argument("--name")
+    provider.add_argument("--interface", choices=["openai", "anthropic"])
+    provider.add_argument("--base-url")
+    provider.add_argument("--model")
+    provider.add_argument("--key-env")
+    provider.add_argument("--timeout", type=int)
+    workspace = sub.add_parser("workspace")
+    workspace.add_argument("operation", nargs="?", choices=["list", "add", "remove"],
+                           default="list")
+    workspace.add_argument("path", nargs="?")
+    args = parser.parse_args(argv)
+    config = load_config()
+    if args.action in (None, "show"):
+        print(json.dumps({**config,
+                          "credentials": {"api_key": "set" if configured_key() else "not set"}},
+                         indent=2, sort_keys=True))
+        return 0
+    if args.action == "provider":
+        if args.name:
+            config["provider"]["name"] = args.name
+        if args.interface:
+            config["provider"]["interface"] = args.interface
+        if args.base_url:
+            config["provider"]["base_url"] = args.base_url.rstrip("/")
+        if args.model:
+            config["provider"]["model"] = args.model
+        if args.key_env:
+            config["provider"]["key_env"] = args.key_env
+            config["provider"]["key_file"] = ""
+        if args.timeout:
+            config["provider"]["timeout"] = args.timeout
+        errors = validate_provider(config["provider"], require_key=False)
+        if errors:
+            print("; ".join(errors), file=sys.stderr)
+            return 2
+        save_config(config)
+        print(f"provider: {config['provider'].get('name')} "
+              f"({config['provider'].get('interface')}) "
+              f"{config['provider'].get('model')}")
+        return 0
+    roots = list(config["workspace"].get("roots") or [])
+    if args.operation == "list" or not args.path:
+        print("\n".join(roots))
+        return 0
+    path = pathlib.Path(args.path).expanduser()
+    if args.operation == "add":
+        if not path.is_dir():
+            print(f"{path}: not a directory", file=sys.stderr)
+            return 1
+        path = path.resolve()
+        if str(path) not in roots:
+            roots.append(str(path))
+    else:
+        resolved = str(path.resolve()) if path.exists() else str(path)
+        roots = [root for root in roots if root != resolved and root != str(path)]
+    config["workspace"]["roots"] = roots or [str(pathlib.Path.home())]
+    save_config(config)
+    print("\n".join(config["workspace"]["roots"]))
+    return 0
 
 
 # --- Issue triage -----------------------------------------------------------
@@ -2721,10 +3222,6 @@ def issue_triage(issue: dict, context: str) -> tuple[list[str], str, str, str]:
     tail = "\n\n".join(
         f"{((c or {}).get('author') or {}).get('login', '?')}: {(c or {}).get('body', '')}"
         for c in comments[-3:] if isinstance(c, dict))
-    key = api_key()
-    if not key:
-        label, reason = rule_triage(issue)
-        return [label], "", "issue triage: no COMMANDCODE_API_KEY", reason
     system = (
         "You are BOT-REVIEW, triaging a GitHub issue for a maintainer. Return JSON only: "
         '{"label": "needs-triage|needs-info|ready-for-agent|ready-for-human|wontfix", '
@@ -2765,31 +3262,17 @@ def issue_triage(issue: dict, context: str) -> tuple[list[str], str, str, str]:
     )
     user = (f"Issue #{issue.get('number')}: {title}\n\n{body}\n\n"
         f"Recent comments:\n{tail or '(none)'}\n\nRepository context:\n{context}")
-    payload = {
-        "model": MODEL_ID,
-        "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-        "temperature": 0,
-        "max_tokens": 1200,
-        "reasoning_effort": "off",
-    }
-    request = urllib.request.Request(
-        MODEL_URL, data=json.dumps(payload).encode(),
-        headers={
-            "content-type": "application/json",
-            "authorization": f"Bearer {key}",
-            "user-agent": "OpenAI/Python 1.60.0",
-        },
-    )
+    answer, _, error = model_chat(system, user, 1200)
+    if error:
+        label, reason = rule_triage(issue)
+        return [label], "", f"issue triage unavailable: {error}", reason
+    text = answer.strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[-1].rsplit("```", 1)[0]
+    start, end = text.find("{"), text.rfind("}")
     try:
-        with urllib.request.urlopen(request, timeout=MODEL_TIMEOUT) as response:
-            reply = json.loads(response.read().decode())
-        message = reply["choices"][0]["message"]
-        text = (message.get("content") or message.get("reasoning_content") or "").strip()
-        if text.startswith("```"):
-            text = text.split("\n", 1)[-1].rsplit("```", 1)[0]
-        start, end = text.find("{"), text.rfind("}")
         parsed = json.loads(text[start:end + 1])
-    except Exception as error:  # noqa: BLE001 - triage must never block on the model
+    except (ValueError, TypeError) as error:
         label, reason = rule_triage(issue)
         return [label], "", f"issue triage unavailable: {error}", reason
     role = str(parsed.get("label") or "").strip().lower()
@@ -2902,6 +3385,8 @@ def issue_main(argv: list[str]) -> int:
 
 
 def main(argv: list[str]) -> int:
+    if argv and argv[0] == "config":
+        return config_main(argv[1:])
     if argv and argv[0] == "setup":
         return setup_main(argv[1:])
     if argv and argv[0] == "doctor":
@@ -2973,8 +3458,6 @@ def pr_lock(repo: str, number: str):
     serialised on a lock file; the second run then finds the stamp and refreshes that
     comment instead of adding another.
     """
-    import fcntl
-
     # Both directories, so a pr-check from before the rename cannot post on the
     # same pull request at the same time as this one. One object owns both
     # handles, so every caller keeps its single ``close()``.
@@ -2986,7 +3469,7 @@ def pr_lock(repo: str, number: str):
                         pathlib.Path.home() / ".cache/sutra-review")):
         root.mkdir(parents=True, exist_ok=True)
         handle = (root / name).open("w")
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        lock_exclusive(handle)
         handles.append(handle)
     return _Locks(handles)
 

@@ -3,12 +3,15 @@
 import importlib.machinery
 import json
 import importlib.util
+import io
 import os
 import sys
 import contextlib
 import tempfile
 import unittest
 import unittest.mock as mock
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 LOADER = importlib.machinery.SourceFileLoader(
@@ -1322,7 +1325,7 @@ class Doctor(unittest.TestCase):
             self.assertTrue(path.exists())
 
     def test_a_failing_key_read_is_a_warning_not_a_crash(self):
-        with mock.patch.object(prcheck, "api_key", side_effect=OSError("boom")):
+        with mock.patch.object(prcheck, "configured_key", side_effect=OSError("boom")):
             self.assertEqual(prcheck._model_key_check().status, prcheck.WARNING)
 
 
@@ -1352,6 +1355,209 @@ class Setup(unittest.TestCase):
                 state, _ = prcheck.install_service(30)
             self.assertEqual(state, "manual")
             self.assertEqual(path.read_text(encoding="utf-8"), "custom\n")
+
+
+class FakeResponse:
+    def __init__(self, body: bytes):
+        self._body = body
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class Providers(unittest.TestCase):
+    def config(self, **provider):
+        base = {"name": "Test", "interface": "openai",
+                "base_url": "https://api.example.test/v1", "model": "model-x",
+                "key_env": "SUTEST_TEST_KEY", "key_file": "", "timeout": 5}
+        base.update(provider)
+        return {"provider": base}
+
+    def isolated(self):
+        """No user config, credentials or key file can leak into these tests."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        patcher = mock.patch.multiple(
+            prcheck,
+            config_path=lambda: root / "config.json",
+            credentials_path=lambda: root / "credentials.json")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        env = mock.patch.dict(os.environ, {}, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
+        for name in ("SUTEST_TEST_KEY", "COMMANDCODE_API_KEY", "OPENAI_API_KEY"):
+            os.environ.pop(name, None)
+        return root
+
+    def test_openai_request_and_response(self):
+        self.isolated()
+        body = {"choices": [{"message": {"content": "hello"}}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 4}}
+        with mock.patch.dict(os.environ, {"SUTEST_TEST_KEY": "secret-key"}), \
+                mock.patch.object(prcheck.urllib.request, "urlopen",
+                                  return_value=FakeResponse(json.dumps(body).encode())) as call:
+            text, usage, error = prcheck.model_chat("sys", "user", 9, self.config())
+        self.assertEqual((text, usage, error), ("hello", (3, 4), ""))
+        request = call.call_args.args[0]
+        self.assertEqual(request.full_url, "https://api.example.test/v1/chat/completions")
+        self.assertEqual(request.headers["Authorization"], "Bearer secret-key")
+        payload = json.loads(request.data)
+        self.assertEqual(payload["model"], "model-x")
+        self.assertEqual(payload["messages"][0], {"role": "system", "content": "sys"})
+        self.assertEqual(payload["max_tokens"], 9)
+
+    def test_anthropic_request_and_response(self):
+        self.isolated()
+        body = {"content": [{"type": "text", "text": "hi"}],
+                "usage": {"input_tokens": 2, "output_tokens": 1}}
+        provider = self.config(interface="anthropic", base_url="https://api.anthropic.test/v1")
+        with mock.patch.dict(os.environ, {"SUTEST_TEST_KEY": "secret-key"}), \
+                mock.patch.object(prcheck.urllib.request, "urlopen",
+                                  return_value=FakeResponse(json.dumps(body).encode())) as call:
+            text, usage, error = prcheck.model_chat("sys", "user", 9, provider)
+        self.assertEqual((text, usage, error), ("hi", (2, 1), ""))
+        request = call.call_args.args[0]
+        self.assertEqual(request.full_url, "https://api.anthropic.test/v1/messages")
+        self.assertEqual(request.headers["X-api-key"], "secret-key")
+        self.assertIn("Anthropic-version", request.headers)
+        payload = json.loads(request.data)
+        self.assertEqual(payload["system"], "sys")
+        self.assertEqual(payload["messages"], [{"role": "user", "content": "user"}])
+
+    def test_a_custom_header_is_sent(self):
+        self.isolated()
+        body = {"choices": [{"message": {"content": "ok"}}]}
+        provider = self.config(headers={"x-team": "value"})
+        with mock.patch.dict(os.environ, {"SUTEST_TEST_KEY": "k"}), \
+                mock.patch.object(prcheck.urllib.request, "urlopen",
+                                  return_value=FakeResponse(json.dumps(body).encode())) as call:
+            prcheck.model_chat("s", "u", 4, provider)
+        self.assertEqual(call.call_args.args[0].headers["X-team"], "value")
+
+    def test_no_key_is_an_actionable_error(self):
+        self.isolated()
+        _, _, error = prcheck.model_chat("s", "u", 4, self.config())
+        self.assertIn("no API key", error)
+        self.assertIn("SUTEST_TEST_KEY", error)
+
+    def test_a_401_is_authentication_not_a_crash(self):
+        self.isolated()
+        failure = urllib.error.HTTPError("https://x", 401, "no", {}, None)
+        with mock.patch.dict(os.environ, {"SUTEST_TEST_KEY": "secret"}), \
+                mock.patch.object(prcheck.urllib.request, "urlopen", side_effect=failure):
+            _, _, error = prcheck.model_chat("s", "u", 4, self.config())
+        self.assertIn("authentication failed", error)
+        self.assertNotIn("secret", error)
+
+    def test_a_404_names_the_model_and_endpoint(self):
+        self.isolated()
+        failure = urllib.error.HTTPError("https://x", 404, "no", {}, None)
+        with mock.patch.dict(os.environ, {"SUTEST_TEST_KEY": "k"}), \
+                mock.patch.object(prcheck.urllib.request, "urlopen", side_effect=failure):
+            _, _, error = prcheck.model_chat("s", "u", 4, self.config())
+        self.assertIn("endpoint or model not found", error)
+
+    def test_a_timeout_is_named(self):
+        self.isolated()
+        with mock.patch.dict(os.environ, {"SUTEST_TEST_KEY": "k"}), \
+                mock.patch.object(prcheck.urllib.request, "urlopen", side_effect=TimeoutError()):
+            _, _, error = prcheck.model_chat("s", "u", 4, self.config())
+        self.assertIn("timed out", error)
+
+    def test_a_malformed_reply_is_reported(self):
+        self.isolated()
+        with mock.patch.dict(os.environ, {"SUTEST_TEST_KEY": "k"}), \
+                mock.patch.object(prcheck.urllib.request, "urlopen",
+                                  return_value=FakeResponse(b"{}")):
+            _, _, error = prcheck.model_chat("s", "u", 4, self.config())
+        self.assertIn("no message", error)
+
+    def test_the_legacy_default_is_commandcode(self):
+        self.isolated()
+        provider = prcheck.load_config()["provider"]
+        self.assertEqual(provider["name"], "CommandCode")
+        self.assertEqual(provider["interface"], "openai")
+        self.assertEqual(provider["model"], prcheck.LEGACY_MODEL_ID)
+
+    def test_an_unknown_interface_is_refused(self):
+        self.isolated()
+        _, _, error = prcheck.model_chat("s", "u", 4, self.config(interface="grpc"))
+        self.assertIn("unsupported interface", error)
+
+
+class ConfigFiles(unittest.TestCase):
+    def isolated(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        patcher = mock.patch.multiple(
+            prcheck,
+            config_path=lambda: root / "config.json",
+            credentials_path=lambda: root / "credentials.json")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return root
+
+    def test_a_saved_config_round_trips(self):
+        root = self.isolated()
+        config = prcheck.load_config()
+        config["provider"]["name"] = "Mine"
+        config["workspace"]["roots"] = [str(root)]
+        prcheck.save_config(config)
+        loaded = prcheck.load_config()
+        self.assertEqual(loaded["provider"]["name"], "Mine")
+        self.assertEqual(loaded["workspace"]["roots"], [str(root)])
+
+    def test_a_broken_file_falls_back_to_defaults(self):
+        root = self.isolated()
+        (root / "config.json").write_text("{not json", encoding="utf-8")
+        self.assertEqual(prcheck.load_config()["provider"]["name"], "CommandCode")
+
+    def test_a_partial_file_keeps_the_other_defaults(self):
+        root = self.isolated()
+        (root / "config.json").write_text(
+            '{"provider": {"model": "mine"}}', encoding="utf-8")
+        provider = prcheck.load_config()["provider"]
+        self.assertEqual(provider["model"], "mine")
+        self.assertEqual(provider["base_url"], prcheck.LEGACY_MODEL_URL)
+
+    def test_a_saved_key_is_mode_600_and_never_in_config(self):
+        root = self.isolated()
+        prcheck.save_api_key("secret")
+        mode = (root / "credentials.json").stat().st_mode & 0o777
+        self.assertEqual(mode, 0o600)
+        self.assertNotIn("secret", (root / "config.json").read_text(encoding="utf-8")
+                         if (root / "config.json").exists() else "")
+
+    def test_the_key_resolution_order_is_env_then_file_then_legacy(self):
+        root = self.isolated()
+        legacy = root / "legacy.yaml"
+        legacy.write_text("SUTEST_TEST_KEY: legacy\n", encoding="utf-8")
+        provider = {"key_env": "SUTEST_TEST_KEY", "key_file": str(legacy)}
+        with mock.patch.dict(os.environ, {"SUTEST_TEST_KEY": "env"}, clear=False):
+            self.assertEqual(prcheck.configured_key(provider), "env")
+        os.environ.pop("SUTEST_TEST_KEY", None)
+        prcheck.save_api_key("stored")
+        self.assertEqual(prcheck.configured_key(provider), "stored")
+        (root / "credentials.json").unlink()
+        self.assertEqual(prcheck.configured_key(provider), "legacy")
+
+    def test_config_workspace_add_updates_the_roots(self):
+        root = self.isolated()
+        project = root / "project"
+        project.mkdir()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(prcheck.config_main(["workspace", "add", str(project)]), 0)
+        self.assertIn(str(project.resolve()),
+                      prcheck.load_config()["workspace"]["roots"])
 
 
 if __name__ == "__main__":
