@@ -2180,6 +2180,9 @@ def _writable(directory: pathlib.Path, fix: bool) -> Diagnosis:
             directory.mkdir(parents=True, exist_ok=True)
         except OSError as error:
             return Diagnosis(str(directory), FAIL, f"cannot create: {error}")
+        reread = _writable(directory, fix=False)
+        if reread.status != PASS:
+            return Diagnosis(str(directory), FAIL, f"created but {reread.detail}")
         return Diagnosis(str(directory), FIXED, "created")
     if not directory.is_dir():
         return Diagnosis(str(directory), FAIL, "exists but is not a directory")
