@@ -1605,6 +1605,26 @@ class ConfigFiles(unittest.TestCase):
         self.assertNotIn("hidden", shown)
         self.assertIn('"temperature": 0', shown)
 
+    def test_doctor_fails_when_discovery_has_no_owner(self):
+        root = self.isolated()
+        (root / "config.json").write_text(json.dumps(
+            {"workspace": {"discovery": True, "owners": []}}), encoding="utf-8")
+        self.assertEqual(prcheck._owners_diagnostic().status, prcheck.FAIL)
+        (root / "config.json").write_text(json.dumps(
+            {"workspace": {"discovery": True, "owners": ["g0GobliN"]}}), encoding="utf-8")
+        self.assertEqual(prcheck._owners_diagnostic().status, prcheck.PASS)
+
+    def test_setup_without_an_owner_turns_discovery_off(self):
+        root = self.isolated()
+        project = root / "workspace"
+        project.mkdir()
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            prcheck.setup_main(["--workspace", str(project), "--no-service", "--yes"])
+        workspace = prcheck.load_config()["workspace"]
+        self.assertFalse(workspace["discovery"])
+        self.assertEqual(workspace.get("owners"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

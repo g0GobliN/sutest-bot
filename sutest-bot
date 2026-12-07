@@ -1129,6 +1129,7 @@ def default_config() -> dict:
         },
         "workspace": {
             "roots": [home],
+            "owners": [],
             "discovery": True,
             "activity_hours": 24,
             "interval": 120,
@@ -2579,6 +2580,19 @@ def _provider_diagnostics() -> list[Diagnosis]:
     return checks
 
 
+def _owners_diagnostic() -> Diagnosis:
+    workspace = load_config()["workspace"]
+    owners = [str(owner) for owner in workspace.get("owners") or [] if str(owner).strip()]
+    discovery = bool(workspace.get("discovery", True))
+    if owners:
+        return Diagnosis("owners", PASS, ", ".join(owners))
+    if discovery:
+        return Diagnosis("owners", FAIL,
+                         "automatic discovery is on with no owner allowlist; set "
+                         "workspace.owners or turn discovery off")
+    return Diagnosis("owners", WARNING, "none; automatic discovery is off")
+
+
 def _workspace_diagnostics(fix: bool) -> list[Diagnosis]:
     config = load_config()
     roots = config["workspace"].get("roots") or []
@@ -2623,6 +2637,7 @@ def run_doctor(fix: bool = False, test_api: bool = False) -> list[Diagnosis]:
     checks.append(_gh_check())
     checks.extend(_provider_diagnostics())
     checks.extend(_workspace_diagnostics(fix))
+    checks.append(_owners_diagnostic())
     if test_api:
         ok, detail = test_provider(provider_config())
         checks.append(Diagnosis("API test", PASS if ok else FAIL, detail))
@@ -2784,6 +2799,11 @@ def _confirm(prompt: str) -> bool:
     return answer.lower() in ("y", "yes")
 
 
+def gh_login() -> str:
+    raw = gh("api", "user", "--jq", ".login", check=False)
+    return raw.strip()
+
+
 PROVIDER_PRESETS = {
     "1": {"name": "CommandCode", "interface": "openai",
           "base_url": LEGACY_MODEL_URL, "model": LEGACY_MODEL_ID,
@@ -2854,6 +2874,8 @@ def setup_main(argv: list[str]) -> int:
     parser.add_argument("--key-env", help="environment variable that holds the key")
     parser.add_argument("--workspace", action="append", default=[],
                         help="workspace root to discover projects in; repeatable")
+    parser.add_argument("--owner", action="append", default=[],
+                        help="GitHub owner to watch; repeatable, required for discovery")
     parser.add_argument("--test-api", action="store_true",
                         help="make one small request to the configured provider")
     parser.add_argument("--project", action="append", default=[],
@@ -2953,6 +2975,27 @@ def setup_main(argv: list[str]) -> int:
             normalized.append(str(path))
     if normalized:
         print(f"Workspace: {', '.join(normalized)}")
+
+    owners = [owner.strip() for owner in args.owner if owner.strip()]
+    existing_owners = [str(owner) for owner in config["workspace"].get("owners") or []]
+    if interactive:
+        default_owner = gh_login() or (existing_owners[0] if existing_owners else "")
+        answer = _ask(f"GitHub owner(s) to watch, comma-separated [{default_owner}]: ")
+        chosen = [part.strip() for part in re.split(r"[,\s]+", answer) if part.strip()]
+        owners = chosen or ([default_owner] if default_owner else [])
+    if owners:
+        config["workspace"]["owners"] = owners
+        config["workspace"]["discovery"] = True
+        print(f"Owners:   {', '.join(owners)}")
+    elif existing_owners:
+        owners = existing_owners
+        print(f"Owners:   {', '.join(existing_owners)}")
+    else:
+        # Fail closed: automatic discovery over a directory without an owner
+        # allowlist would review any pushable repository it finds.
+        config["workspace"]["discovery"] = False
+        print("Owners:   none — automatic discovery stays off until one is set")
+        print("          sutest-bot config workspace owners <owner,...>")
 
     interval = args.interval if args.interval is not None else int(
         config["workspace"].get("interval") or 120)

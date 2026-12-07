@@ -581,14 +581,23 @@ def pass_once(state: dict, *, dry_run: bool, limit: int, bots: bool,
     for repo in reviewed_repos(state):
         if repo not in repos and repo not in paused:
             repos.append(repo)
+    workspace = workspace_config()
+    owners = [str(owner).strip() for owner in workspace.get("owners") or []
+              if str(owner).strip()]
+    if auto and not owners:
+        # Fail closed: without an owner allowlist, automatic discovery would scan
+        # every checkout under the root and could review unrelated repositories.
+        # Pinned repositories and already-remembered ones still work.
+        log("automatic discovery is off: workspace.owners is empty "
+            "(run `sutest-bot setup` or `sutest-bot config workspace owners <owner>`)")
+        auto = False
     if auto:
         # Recent work adds repositories; the remembered set above keeps the ones
         # with outstanding pull requests.
         discovered = [repo for repo in discover_active(hours)
                       if repo not in repos and repo not in paused]
-        workspace = workspace_config()
         pinned = set(active_repos())
-        owners = {str(owner).lower() for owner in workspace.get("owners") or [] if str(owner).strip()}
+        owners = {owner.lower() for owner in owners}
         owners_label = sorted(owners)
         require_push = bool(workspace.get("require_push", True))
         kept = []
