@@ -335,7 +335,12 @@ def wait_for_checks(report: Report, seconds: float, interval: float = 20.0) -> N
 def repo_of(report: Report) -> str:
     """The `owner/name` of the pull request's repository, from its URL."""
     url = str(report.pr.get("url") or "")
-    return url.split("/pull/")[0].split("github.com/")[-1] if "/pull/" in url else REPO
+    if "/pull/" in url:
+        return url.split("/pull/")[0].split("github.com/")[-1]
+    # A pull request always carries its URL. Only an offline report built without
+    # one falls back to --repo; anything else is not this pull request's
+    # repository, and answering with the wrong one would describe a stranger's CI.
+    return REPO if not url else ""
 
 
 def repo_has_workflows(repo: str) -> bool | None:
@@ -347,6 +352,9 @@ def repo_has_workflows(repo: str) -> bool | None:
     if not repo:
         return None
     raw = gh("api", f"repos/{repo}/actions/workflows", "--jq", ".total_count", check=False)
+    if not raw.strip():
+        # An empty body is a failed or unreadable answer, not a count of zero.
+        return None
     try:
         return int(raw.strip()) > 0
     except (TypeError, ValueError):
@@ -843,11 +851,12 @@ def python_findings(path: str, source: str, changed: set[int]) -> list[tuple[str
                     and ("requests" in name or "httpx" in name) and "timeout" not in keywords:
                 hit(node.lineno, MEDIUM, "the HTTP call has no timeout and can hang forever",
                     "pass timeout=")
-            for keyword in node.keywords:
-                if keyword.arg == "verify" and isinstance(keyword.value, ast.Constant) \
-                        and keyword.value.value is False:
-                    hit(node.lineno, HIGH, "TLS verification is disabled for this request",
-                        "remove verify=False and trust the system store")
+            if "requests" in name or "httpx" in name:
+                for keyword in node.keywords:
+                    if keyword.arg == "verify" and isinstance(keyword.value, ast.Constant) \
+                            and keyword.value.value is False:
+                        hit(node.lineno, HIGH, "TLS verification is disabled for this request",
+                            "remove verify=False and trust the system store")
         if isinstance(node, ast.Assert) and not is_test_path(path):
             hit(node.lineno, LOW, "`assert` disappears under `python -O`",
                 "raise a real exception for a runtime check")
@@ -1015,7 +1024,7 @@ COMMENT_MAX_CHARS = 1200  # characters kept from one such comment
 MODEL_MAX_INCREMENT = 40_000  # characters of the fix diff handed to the model
 OWN_INLINE_HEADS = ("**blocker**", "**high**", "**medium**", "**low**")
 MODEL_MAX_FINDINGS = 12  # a thorough round beats a short one; the cap keeps it finite
-MAX_INLINE = 8  # threads one round may open, so a round cannot flood the diff
+MAX_INLINE = 6  # threads one round may open, so a round cannot flood the diff
 
 
 def api_key(name: str = "COMMANDCODE_API_KEY") -> str:
