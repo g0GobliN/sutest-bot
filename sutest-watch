@@ -627,7 +627,10 @@ def pass_once(state: dict, *, dry_run: bool, limit: int, bots: bool,
         discovered = kept
         repos.extend(discovered)
     if not repos:
-        log(f"no repository has a commit in the last {hours:g}h — nothing to watch")
+        if auto:
+            log(f"no repository has a commit in the last {hours:g}h — nothing to watch")
+        else:
+            log("nothing to watch: nothing is pinned and automatic discovery is off")
         return 0
     reviewed = 0
     remembered = set(reviewed_repos(state))
