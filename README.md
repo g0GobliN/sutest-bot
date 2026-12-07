@@ -57,6 +57,14 @@ chmod +x ~/.local/bin/sutest-bot ~/.local/bin/sutest-watch ~/.local/bin/sutest-t
 `sutest-watch` runs `~/.local/bin/sutest-bot`, so keep both in that directory or put it
 first on `PATH`.
 
+Or install the three commands with pip, which also registers them on `PATH`:
+
+```bash
+python3 -m pip install --user .
+# or, in an isolated environment:
+pipx install .
+```
+
 `sutest-tui` is the optional dashboard; it reads the same state and writes
 nothing. `sutest-tui --plain` prints every panel and exits, for pipes and logs;
 it also falls back to that output when stdin or stdout is not a TTY. The Doctor

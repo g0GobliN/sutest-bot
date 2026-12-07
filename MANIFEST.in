@@ -1,0 +1,7 @@
+include sutest-bot sutest-watch sutest-tui
+include README.md LICENSE CHANGELOG.md SECURITY.md CONTRIBUTING.md CODE_OF_CONDUCT.md SUPPORT.md
+recursive-include tests *.py
+exclude goal*.md
+prune .github
+prune __pycache__
+prune .pytest_cache

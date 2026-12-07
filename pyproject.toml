@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sutest-bot"
+version = "0.1.0"
+description = "An independent, local-first AI code reviewer that monitors your projects, reviews pull requests, and triages issues."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { file = "LICENSE" }
+authors = [{ name = "g0GobliN" }]
+keywords = ["code-review", "pull-request", "github", "triage", "cli"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Quality Assurance",
+]
+
+[project.urls]
+Homepage = "https://github.com/g0GobliN/sutest-bot"
+Issues = "https://github.com/g0GobliN/sutest-bot/issues"
+Security = "https://github.com/g0GobliN/sutest-bot/security/advisories/new"
+
+[tool.setuptools]
+script-files = ["sutest-bot", "sutest-watch", "sutest-tui"]

@@ -30,12 +30,31 @@ jobs:
         run: |
           python3 tests/test_sutest_bot.py
           python3 tests/test_sutest_watch.py
+          python3 tests/test_sutest_tui.py
       - name: Check the CLI entry points
         run: |
           chmod +x sutest-bot sutest-watch
           ./sutest-bot --help >/dev/null
           ./sutest-watch --help >/dev/null
           ./sutest-tui --help >/dev/null
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - name: Build the distributions
+        run: |
+          python3 -m pip install -q build
+          python3 -m build
+      - name: The wheel carries the three commands
+        run: |
+          python3 -m zipfile -l dist/*.whl | grep -E 'scripts/sutest-(bot|watch|tui)'
+      - name: The sdist carries the tests and public documents
+        run: |
+          tar -tzf dist/*.tar.gz | grep -E 'tests/test_sutest_bot.py|SECURITY.md'
 
   hygiene:
     runs-on: ubuntu-latest
