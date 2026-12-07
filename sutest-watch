@@ -311,6 +311,25 @@ def pass_once(state: dict, *, dry_run: bool, limit: int, bots: bool,
     return 0
 
 
+class _Locks:
+    """Every lock one process holds, released together.
+
+    The singleton lock is taken in more than one directory now, and returning the
+    list made the docstring's "a handle or None" a lie: a caller that held or
+    closed it would be holding or closing a list.
+    """
+
+    def __init__(self, handles):
+        self._handles = handles
+
+    def close(self) -> None:
+        for handle in self._handles:
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+
 def single_instance():
     """Hold an exclusive lock for the lifetime of this process, or return None.
 
@@ -333,7 +352,7 @@ def single_instance():
         handle.write(str(os.getpid()))
         handle.flush()
         handles.append(handle)
-    return handles
+    return _Locks(handles)
 
 
 def main(argv: list[str]) -> int:
