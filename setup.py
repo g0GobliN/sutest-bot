@@ -16,5 +16,11 @@ class build_py(_build_py):
         for name in SCRIPTS:
             (target / name).write_bytes((Path(__file__).parent / name).read_bytes())
 
+    def get_outputs(self, include_bytecode=1):
+        outputs = super().get_outputs(include_bytecode)
+        outputs.extend(str(Path(self.build_lib) / "sutest_runner" / name)
+                       for name in SCRIPTS)
+        return outputs
+
 
 setup(cmdclass={"build_py": build_py})
