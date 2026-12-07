@@ -28,7 +28,7 @@ jobs:
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
           mkdir -p dist/sutest-bot
-          cp sutest-bot sutest-watch README.md LICENSE CHANGELOG.md \
+          cp -r sutest-bot sutest-watch tests README.md LICENSE CHANGELOG.md \
              SECURITY.md CONTRIBUTING.md CODE_OF_CONDUCT.md SUPPORT.md dist/sutest-bot/
           tar -C dist -czf "sutest-bot-${TAG}.tar.gz" sutest-bot
           sha256sum "sutest-bot-${TAG}.tar.gz" > "sutest-bot-${TAG}.tar.gz.sha256"
