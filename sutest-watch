@@ -167,6 +167,20 @@ def write_paused(repos: list[str]) -> None:
     PAUSED.write_text(header + "".join(f"{repo}\n" for repo in repos), encoding="utf-8")
 
 
+def save_paused(repos: list[str]) -> None:
+    """Write the paused list only when it changed or the file already exists."""
+    if repos == paused_repos() and not PAUSED.exists():
+        return
+    if repos or PAUSED.exists():
+        write_paused(repos)
+
+
+def watching_repos() -> list[str]:
+    """Registered repositories minus the paused ones."""
+    paused = set(paused_repos())
+    return [repo for repo in active_repos() if repo not in paused]
+
+
 def project_repo(argument: str) -> tuple[str, str]:
     """The GitHub repository a folder points at, and the folder itself.
 
@@ -184,6 +198,12 @@ def project_repo(argument: str) -> tuple[str, str]:
     url = git("remote", "get-url", "origin", cwd=Path(root))
     name = repo_name(url)
     return (name, root) if name else ("", root)
+
+
+def looks_like_path(argument: str) -> bool:
+    """A path the user meant as a folder, so a typo is not read as owner/name."""
+    return (argument.startswith(("/", "~", "./", "../"))
+            or Path(argument).is_absolute())
 
 
 def load_state() -> dict:
@@ -297,17 +317,15 @@ def reviewed_repos(state: dict, cap: int = 5) -> list[str]:
 def pass_once(state: dict, *, dry_run: bool, limit: int, bots: bool,
               hours: float, auto: bool, issues: bool = True,
               issue_limit: int = 3) -> int:
-    repos = active_repos()
+    repos = watching_repos()
+    paused = set(paused_repos())
     if auto:
         # Only what is being worked on right now. A repository that was reviewed
         # once is not kept in the rotation: reviews follow the work, not the
         # history, and every extra repository costs an API call on every pass.
         for repo in discover_active(hours):
-            if repo not in repos:
+            if repo not in repos and repo not in paused:
                 repos.append(repo)
-    paused = paused_repos()
-    if paused:
-        repos = [repo for repo in repos if repo not in paused]
     if not repos:
         log(f"no repository has a commit in the last {hours:g}h — nothing to watch")
         return 0
@@ -441,11 +459,11 @@ def main(argv: list[str]) -> int:
             print(f"no active repository (file: {REPOS})")
             return 0
         for repo in pinned:
-            mark = "paused  " if repo in paused else "pinned  "
-            print(f"{mark} {repo}")
+            mark = "paused" if repo in paused else "pinned"
+            print(f"{mark:8} {repo}")
         for repo in detected:
-            mark = "paused  " if repo in paused else "detected"
-            print(f"{mark} {repo}  (commit within {args.active_hours:g}h)")
+            mark = "paused" if repo in paused else "detected"
+            print(f"{mark:8} {repo}  (commit within {args.active_hours:g}h)")
         return 0
     if args.command in {"add", "remove", "pause", "resume"}:
         if not args.repo:
@@ -461,29 +479,37 @@ def main(argv: list[str]) -> int:
         elif root:
             print(f"{root}: no GitHub origin remote", file=sys.stderr)
             return 1
-        elif "/" not in target:
-            print(f"{target}: not a repository name or a Git checkout", file=sys.stderr)
+        elif looks_like_path(target):
+            print(f"{target}: not a Git checkout with a GitHub origin remote", file=sys.stderr)
+            return 1
+        elif target.count("/") != 1:
+            print(f"{target}: expected owner/name or a project folder", file=sys.stderr)
             return 2
         repos = active_repos()
+        paused = paused_repos()
         if args.command == "add":
             if target not in repos:
                 repos.append(target)
             write_repos(repos)
-            paused = [repo for repo in paused_repos() if repo != target]
-            write_paused(paused)
+            save_paused([repo for repo in paused if repo != target])
             print(f"watching {target}" + (f" ({root})" if root else ""))
         elif args.command == "remove":
             write_repos([repo for repo in repos if repo != target])
-            write_paused([repo for repo in paused_repos() if repo != target])
+            save_paused([repo for repo in paused if repo != target])
             print(f"no longer watching {target}")
         elif args.command == "pause":
-            paused = paused_repos()
+            if target not in repos:
+                print(f"{target}: not registered; add it before pausing", file=sys.stderr)
+                return 1
             if target not in paused:
                 paused.append(target)
-            write_paused(paused)
+            save_paused(paused)
             print(f"paused {target}")
         else:
-            write_paused([repo for repo in paused_repos() if repo != target])
+            if target not in paused:
+                print(f"{target}: not paused", file=sys.stderr)
+                return 1
+            save_paused([repo for repo in paused if repo != target])
             print(f"resumed {target}")
         return 0
 
