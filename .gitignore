@@ -6,3 +6,6 @@ __pycache__/
 !.env.example
 *.local.md
 .DS_Store
+dist/
+build/
+*.egg-info/
