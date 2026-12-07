@@ -54,6 +54,14 @@ jobs:
           python3 -m zipfile -l dist/*.whl | grep -E 'scripts/sutest-(bot|watch|tui)'
       - name: Install the wheel and run the commands
         run: |
+          python3 - <<'PY'
+          import glob, zipfile
+          wheel = glob.glob("dist/*.whl")[0]
+          name = next(n for n in zipfile.ZipFile(wheel).namelist() if n.endswith("scripts/sutest-bot"))
+          first = zipfile.ZipFile(wheel).read(name).splitlines()[0]
+          assert first == b"#!python", first
+          print("wheel shebang:", first)
+          PY
           python3 -m venv /tmp/installed
           /tmp/installed/bin/pip install -q dist/*.whl
           head -1 /tmp/installed/bin/sutest-bot | grep -q /tmp/installed
