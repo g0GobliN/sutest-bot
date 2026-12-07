@@ -30,6 +30,7 @@ An issue that already carries a role is left alone.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import json
 import shutil
@@ -185,6 +186,8 @@ def workspace_roots() -> list[Path]:
 
 
 MAX_POLLED_REPOS = 60  # a ceiling no realistic account reaches
+FAIL_AFTER = 3  # consecutive unreadable pull lists before a remembered repo is dropped
+_pull_failures: dict[str, int] = {}
 EXCLUDED = {
     "node_modules", ".venv", "venv", "__pycache__", ".cache", ".git",
     "dist", "build", ".next", ".nuxt", ".turbo", ".pytest_cache",
@@ -301,16 +304,21 @@ def discover_repos(roots: list[Path] | None = None) -> list[tuple[str, Path]]:
     return found
 
 
+def config_signature() -> str:
+    """The discovery-relevant settings, so a config edit invalidates the cache."""
+    workspace = workspace_config()
+    relevant = {"roots": workspace.get("roots"),
+                "github_hosts": workspace.get("github_hosts"),
+                "discovery": workspace.get("discovery")}
+    return hashlib.sha256(json.dumps(relevant, sort_keys=True).encode()).hexdigest()[:16]
+
+
 def discover_active(hours: float, roots: list[Path] | None = None) -> list[str]:
     """Repositories with recent work, from a short-lived cache."""
     roots = roots or workspace_roots()
     cache_allowed = not os.environ.get("SUTEST_NO_DISCOVERY_CACHE")
-    try:
-        config_stamp = CONFIG.stat().st_mtime_ns
-    except OSError:
-        config_stamp = 0
     signature = ("|".join(str(root) for root in roots) + f"@{hours:g}"
-                 + f"@cfg{config_stamp}")
+                 + f"@cfg{config_signature()}")
     now = time.time()
     if cache_allowed:
         try:
@@ -565,9 +573,17 @@ def pass_once(state: dict, *, dry_run: bool, limit: int, bots: bool,
         pulls = open_pulls(repo)
         if pulls is None:
             # Unreadable: keep the remembered state and move on, so one bad
-            # repository cannot stop the others.
-            log(f"{repo}: pull requests could not be read; keeping it for now")
-            continue
+            # repository cannot stop the others. After repeated failures the
+            # repository is treated like an empty answer instead of being
+            # polled forever.
+            _pull_failures[repo] = _pull_failures.get(repo, 0) + 1
+            log(f"{repo}: pull requests could not be read "
+                f"({_pull_failures[repo]}/{FAIL_AFTER})")
+            if _pull_failures[repo] < FAIL_AFTER:
+                continue
+            pulls = []
+        else:
+            _pull_failures.pop(repo, None)
         if not pulls and repo in remembered:
             # A repository is remembered only while it still has an open pull
             # request; otherwise it would sit in the rotation forever and cost
