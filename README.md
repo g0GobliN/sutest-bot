@@ -89,7 +89,8 @@ The wizard:
    OpenRouter) or a custom OpenAI/Anthropic-compatible endpoint;
 3. asks for the base URL, model id and key; a key can be exported instead of saved;
 4. asks where you keep your projects, with your home directory as the default;
-5. writes `~/.config/sutest-bot/config.json` and offers the watcher service.
+5. asks which GitHub owner(s) to watch (default: the authenticated account);
+6. writes `~/.config/sutest-bot/config.json` and offers the watcher service.
 
 It never prints or writes the key: a key typed at the prompt is used for that run
 only, and the wizard prints the `export` line to make it permanent. An existing
@@ -178,14 +179,16 @@ upstream clones too, and a review bot must never post on someone else's pull req
 An explicitly pinned repository bypasses the check, because pinning is the user's
 decision.
 
-Set `workspace.owners` to restrict discovery to a set of GitHub owners:
+Discovery requires an owner allowlist:
 
 ```bash
 sutest-bot config workspace owners g0GobliN
 ```
 
-An empty list means any owner the account can push to. With an owner list, a
-repository under any other owner is skipped before an API call is made.
+With no owner, automatic discovery stays off. This is deliberate: walking a
+directory without an allowlist would review any pushable repository it finds,
+including upstream clones and forks. A repository under any other owner is
+skipped before an API call. Pinned repositories still work with no owner.
 
 Activity means a recent commit or reflog entry, or uncommitted tracked work. A quiet
 repository with an open pull request stays in the rotation until that pull request is
