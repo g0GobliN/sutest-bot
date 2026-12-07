@@ -49,19 +49,21 @@ jobs:
         run: |
           python3 -m pip install -q build
           python3 -m build
-      - name: The wheel carries the three commands
-        run: |
-          python3 -m zipfile -l dist/*.whl | grep -E 'scripts/sutest-(bot|watch|tui)'
-      - name: Install the wheel and run the commands
+      - name: The wheel declares the three entry points and their scripts
         run: |
           python3 - <<'PY'
           import glob, zipfile
           wheel = glob.glob("dist/*.whl")[0]
-          name = next(n for n in zipfile.ZipFile(wheel).namelist() if n.endswith("scripts/sutest-bot"))
-          first = zipfile.ZipFile(wheel).read(name).splitlines()[0]
-          assert first == b"#!python", first
-          print("wheel shebang:", first)
+          names = zipfile.ZipFile(wheel).namelist()
+          text = zipfile.ZipFile(wheel).read(
+              next(n for n in names if n.endswith("entry_points.txt"))).decode()
+          for command in ("sutest-bot", "sutest-watch", "sutest-tui"):
+              assert command in text, text
+              assert f"sutest_runner/{command}" in names, names
+          print(text)
           PY
+      - name: Install the wheel and run the commands
+        run: |
           python3 -m venv /tmp/installed
           /tmp/installed/bin/pip install -q dist/*.whl
           head -1 /tmp/installed/bin/sutest-bot | grep -q /tmp/installed
