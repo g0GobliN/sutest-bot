@@ -280,6 +280,25 @@ class Lifecycle(unittest.TestCase):
                             auto=False, issues=False)
         self.assertTrue(pulls.called)
 
+    def test_an_undecidable_push_check_keeps_the_repository(self):
+        state = {}
+        with mock.patch.object(watch, "active_repos", return_value=[]), \
+                mock.patch.object(watch, "discover_active", return_value=["maybe/repo"]), \
+                mock.patch.object(watch, "paused_repos", return_value=[]), \
+                mock.patch.object(watch, "can_review", return_value=None), \
+                mock.patch.object(watch, "open_pulls", return_value=[]) as pulls, \
+                mock.patch.object(watch, "save_state"):
+            watch.pass_once(state, dry_run=False, limit=5, bots=False, hours=24,
+                            auto=True, issues=False)
+        self.assertTrue(pulls.called)
+
+    def test_an_empty_gh_answer_is_unknown_not_denied(self):
+        watch._push_access.clear()
+        self.addCleanup(watch._push_access.clear)
+        with mock.patch.object(watch, "gh", return_value=""):
+            self.assertIsNone(watch.can_review("owner/name"))
+        self.assertNotIn("owner/name", watch._push_access)
+
 
 if __name__ == "__main__":
     unittest.main()
