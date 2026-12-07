@@ -589,6 +589,7 @@ def pass_once(state: dict, *, dry_run: bool, limit: int, bots: bool,
         workspace = workspace_config()
         pinned = set(active_repos())
         owners = {str(owner).lower() for owner in workspace.get("owners") or [] if str(owner).strip()}
+        owners_label = sorted(owners)
         require_push = bool(workspace.get("require_push", True))
         kept = []
         for repo in discovered:
@@ -597,7 +598,7 @@ def pass_once(state: dict, *, dry_run: bool, limit: int, bots: bool,
                 continue
             owner = repo.split("/", 1)[0].lower()
             if owners and owner not in owners:
-                log(f"skipping {repo}: owner is not in workspace.owners {sorted(owners)}")
+                log(f"skipping {repo}: owner is not in workspace.owners {owners_label}")
                 continue
             if require_push and can_review(repo) is False:
                 log(f"skipping {repo}: no push access (pinned repositories bypass this)")

@@ -217,6 +217,8 @@ class Lifecycle(unittest.TestCase):
         with mock.patch.object(watch, "active_repos", return_value=[]), \
                 mock.patch.object(watch, "discover_active", return_value=[]), \
                 mock.patch.object(watch, "paused_repos", return_value=[]), \
+                mock.patch.object(watch, "workspace_config",
+                                  return_value={"owners": [], "require_push": True}), \
                 mock.patch.object(watch, "can_review", return_value=True), \
                 mock.patch.object(watch, "open_pulls", return_value=pulls), \
                 mock.patch.object(watch, "save_state"), \
@@ -261,6 +263,8 @@ class Lifecycle(unittest.TestCase):
         with mock.patch.object(watch, "active_repos", return_value=[]), \
                 mock.patch.object(watch, "discover_active", return_value=["upstream/repo"]), \
                 mock.patch.object(watch, "paused_repos", return_value=[]), \
+                mock.patch.object(watch, "workspace_config",
+                                  return_value={"owners": [], "require_push": True}), \
                 mock.patch.object(watch, "can_review", return_value=False), \
                 mock.patch.object(watch, "open_pulls") as pulls, \
                 mock.patch.object(watch, "save_state"):
@@ -273,6 +277,8 @@ class Lifecycle(unittest.TestCase):
         with mock.patch.object(watch, "active_repos", return_value=["upstream/repo"]), \
                 mock.patch.object(watch, "discover_active", return_value=[]), \
                 mock.patch.object(watch, "paused_repos", return_value=[]), \
+                mock.patch.object(watch, "workspace_config",
+                                  return_value={"owners": [], "require_push": True}), \
                 mock.patch.object(watch, "can_review", return_value=False), \
                 mock.patch.object(watch, "open_pulls", return_value=[]) as pulls, \
                 mock.patch.object(watch, "save_state"):
@@ -285,6 +291,8 @@ class Lifecycle(unittest.TestCase):
         with mock.patch.object(watch, "active_repos", return_value=[]), \
                 mock.patch.object(watch, "discover_active", return_value=["maybe/repo"]), \
                 mock.patch.object(watch, "paused_repos", return_value=[]), \
+                mock.patch.object(watch, "workspace_config",
+                                  return_value={"owners": [], "require_push": True}), \
                 mock.patch.object(watch, "can_review", return_value=None), \
                 mock.patch.object(watch, "open_pulls", return_value=[]) as pulls, \
                 mock.patch.object(watch, "save_state"):
