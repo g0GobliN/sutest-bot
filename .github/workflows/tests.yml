@@ -40,13 +40,13 @@ jobs:
       - uses: actions/checkout@v4
       - name: No conflict markers
         run: |
-          if git grep -nE '^(<<<<<<<|=======|>>>>>>>)' -- . ':!*.md'; then
+          if git grep -nE '^(<<<<<<<|=======|>>>>>>>)' -- .; then
             echo "conflict marker found" >&2
             exit 1
           fi
       - name: No private paths
         run: |
-          if git grep -nE '/home/[a-z][a-z0-9_-]+/' -- . ':!*.md' ':!tests/*'; then
+          if git grep -nE '/home/[a-z][a-z0-9_-]+/' -- .; then
             echo "a machine-specific path is committed" >&2
             exit 1
           fi
