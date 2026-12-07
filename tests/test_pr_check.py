@@ -919,3 +919,19 @@ class BaseCommitIsRead(unittest.TestCase):
             got = prcheck.collect("12")
         self.assertEqual(got.pr["number"], 12)
         self.assertEqual(got.pr["baseRefOid"], "")
+
+
+class TheCapKeepsTheWorst(unittest.TestCase):
+    """A blocker must never be the finding the eight-item cap drops."""
+
+    def test_a_blocker_survives_a_flood_of_lesser_findings(self):
+        findings = [prcheck.Finding(prcheck.BLOCK, "a.py:1", "blocker", "fix")]
+        findings += [prcheck.Finding(prcheck.HIGH, f"b.py:{n}", "p", "f")
+                     for n in range(12)]
+        capped = prcheck._capped(findings)
+        self.assertEqual(len(capped), prcheck.MODEL_MAX_FINDINGS)
+        self.assertTrue(any(f.severity == prcheck.BLOCK for f in capped))
+
+    def test_the_order_covers_every_severity_constant(self):
+        for constant in (prcheck.BLOCK, prcheck.HIGH, prcheck.MEDIUM, prcheck.LOW):
+            self.assertIn(constant, prcheck.SEVERITY_ORDER)

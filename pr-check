@@ -1846,7 +1846,11 @@ def _thread_note(report: Report) -> str:
 
 # Finding.severity holds the lowercase word the table prints, so the rank has to
 # be looked up the same way; ranking uppercase keys against it ranked nothing.
-SEVERITY_ORDER = {"block": 0, "high": 1, "medium": 2, "low": 3}
+# Keyed on the constants, not on hand-typed strings: ``BLOCK`` is "blocker", so a
+# literal "block" key never matched it, every blocker scored the default 3 and
+# sorted last, and the eight-finding cap dropped it while eight "high" findings
+# survived — the one finding that must reach the reader was the first to go.
+SEVERITY_ORDER = {BLOCK: 0, HIGH: 1, MEDIUM: 2, LOW: 3}
 
 
 def _capped(findings: list[Finding]) -> list[Finding]:
@@ -1860,7 +1864,7 @@ def _capped(findings: list[Finding]) -> list[Finding]:
     if len(findings) <= MODEL_MAX_FINDINGS:
         return findings
     ranked = sorted(findings, key=lambda f: (SEVERITY_ORDER.get(
-        str(f.severity).lower(), 3), f.where))
+        str(f.severity).lower(), len(SEVERITY_ORDER)), f.where))
     return ranked[:MODEL_MAX_FINDINGS]
 
 
