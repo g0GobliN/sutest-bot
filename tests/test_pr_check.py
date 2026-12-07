@@ -861,3 +861,61 @@ class UnreadableRef(unittest.TestCase):
     def test_a_real_blob_is_decoded(self):
         with mock.patch.object(prcheck, "gh", return_value="aGVsbG8="):
             self.assertEqual(prcheck.head_text("o/r", "sha", "a.py"), "hello")
+
+
+class BaseCommitIsRead(unittest.TestCase):
+    """The base commit is asked of `gh api`, which every gh release answers.
+
+    `gh pr view --json baseRefOid` needs a newer gh than the one on this machine
+    (2.46), so asking it there fails the whole collect() and the review never runs.
+    """
+
+    def test_collect_does_not_ask_pr_view_for_the_base(self):
+        seen = []
+
+        def fake_gh(*args, **kwargs):
+            seen.append(args)
+            if args[:2] == ("pr", "view"):
+                return json.dumps({"number": 12, "headRefOid": "head",
+                                   "url": "https://github.com/o/r/pull/12"})
+            if args[:1] == ("api",) and "pulls/12" in " ".join(args):
+                return "base123\n"
+            return "[]"
+
+        with mock.patch.object(prcheck, "gh", side_effect=fake_gh), \
+                mock.patch.object(prcheck, "checks_of", return_value=[]):
+            got = prcheck.collect("12")
+        flat = " ".join(a for call in seen for a in call)
+        self.assertNotIn("baseRefOid", flat)
+        self.assertEqual(got.pr["baseRefOid"], "base123")
+
+    def test_the_base_is_asked_of_the_pull_request_url(self):
+        asked = []
+
+        def fake_gh(*args, **kwargs):
+            if args[:2] == ("pr", "view"):
+                return json.dumps({"number": 12, "headRefOid": "head",
+                                   "url": "https://github.com/o/r/pull/12"})
+            if args[:1] == ("api",):
+                asked.append(" ".join(args))
+            return "[]"
+
+        with mock.patch.object(prcheck, "gh", side_effect=fake_gh), \
+                mock.patch.object(prcheck, "checks_of", return_value=[]):
+            prcheck.collect("12")
+        self.assertTrue(any("repos/o/r/pulls/12" in a for a in asked), asked)
+
+    def test_a_failed_base_lookup_does_not_stop_the_review(self):
+        def fake_gh(*args, **kwargs):
+            if args[:2] == ("pr", "view"):
+                return json.dumps({"number": 12, "headRefOid": "head",
+                                   "url": "https://github.com/o/r/pull/12"})
+            if args[:1] == ("api",):
+                raise SystemExit("gh api failed: network")
+            return "[]"
+
+        with mock.patch.object(prcheck, "gh", side_effect=fake_gh), \
+                mock.patch.object(prcheck, "checks_of", return_value=[]):
+            got = prcheck.collect("12")
+        self.assertEqual(got.pr["number"], 12)
+        self.assertEqual(got.pr["baseRefOid"], "")

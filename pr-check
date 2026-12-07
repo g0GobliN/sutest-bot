@@ -212,9 +212,20 @@ def collect(number: str | None) -> Report:
         "--json",
         "number,title,state,isDraft,mergeable,mergeStateStatus,reviewDecision,body,"
         "additions,deletions,changedFiles,headRefName,headRefOid,baseRefName,"
-        "baseRefOid,url,author",
+        "url,author",
     ]
     report.pr = gh_json(*args)
+    # The base commit is asked of the REST API, not of `pr view`: `baseRefOid` in a
+    # `--json` field list needs a gh newer than 2.46, and on an older one the call is
+    # rejected whole, so the review never starts. A lookup that fails leaves the base
+    # empty, which drops only the base-comparison settle rule below.
+    url = str(report.pr.get("url") or "")
+    repo = url.split("/pull/")[0].split("github.com/")[-1] if "/pull/" in url else REPO
+    try:
+        report.pr["baseRefOid"] = gh(
+            "api", f"repos/{repo}/pulls/{number}", "--jq", ".base.sha").strip()
+    except (SystemExit, TypeError):
+        report.pr["baseRefOid"] = ""
     report.checks = [c for c in checks_of(number)
                      if str(c.get("name") or "").lower() not in OUR_CONTEXTS]
     return report
