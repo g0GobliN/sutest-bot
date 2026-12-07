@@ -253,22 +253,13 @@ class FailedCallIsNotAVerdict(unittest.TestCase):
     """
 
     def test_a_failed_call_raises_gh_error_not_system_exit(self):
+        """The exact regression: `SystemExit` exits 1, and 1 is NEEDS_REVISION."""
+        self.assertFalse(issubclass(prcheck.GhError, SystemExit),
+                         "GhError must not be a SystemExit: that exit code is a verdict")
         failed = mock.Mock(returncode=1, stdout="", stderr="boom")
         with mock.patch.object(prcheck.subprocess, "run", return_value=failed):
             with self.assertRaises(prcheck.GhError):
                 prcheck.gh("pr", "view", "12")
-
-    def test_a_failed_call_is_not_a_system_exit(self):
-        failed = mock.Mock(returncode=1, stdout="", stderr="boom")
-        with mock.patch.object(prcheck.subprocess, "run", return_value=failed):
-            try:
-                prcheck.gh("api", "user")
-            except SystemExit:  # pragma: no cover - the bug this pins
-                self.fail("a failed gh call raised SystemExit, which exits 1 = NEEDS_REVISION")
-            except prcheck.GhError:
-                pass
-            else:  # pragma: no cover
-                self.fail("a failed gh call did not raise")
 
     def test_an_unchecked_call_still_returns_empty(self):
         failed = mock.Mock(returncode=1, stdout="", stderr="boom")
