@@ -578,9 +578,20 @@ def pass_once(state: dict, *, dry_run: bool, limit: int, bots: bool,
     # A repository with a pull request this watcher already knows stays in the
     # rotation even after its local checkout goes quiet; it leaves when it has no
     # open pull request left (the cleanup below).
+    allowed_owners = {str(owner).strip().lower()
+                      for owner in workspace_config().get("owners") or []
+                      if str(owner).strip()}
+    pinned_now = set(active_repos())
     for repo in reviewed_repos(state):
-        if repo not in repos and repo not in paused:
-            repos.append(repo)
+        if repo in repos or repo in paused:
+            continue
+        # A remembered repository is still subject to the owner allowlist: an
+        # owner removed from the list must stop being reviewed.
+        if (allowed_owners and repo not in pinned_now
+                and repo.split("/", 1)[0].lower() not in allowed_owners):
+            log(f"forgetting {repo}: owner is not in workspace.owners")
+            continue
+        repos.append(repo)
     workspace = workspace_config()
     owners = [str(owner).strip() for owner in workspace.get("owners") or []
               if str(owner).strip()]
