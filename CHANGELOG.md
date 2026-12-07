@@ -25,6 +25,8 @@ project files and automation.
   handles worktrees and `.git` files, validates GitHub hosts, deduplicates
   remotes, skips generated directories, caches discovery for five minutes, and
   keeps a quiet repository with an open pull request in the rotation.
+- Automatic discovery only watches repositories the authenticated account can
+  push to; pinned repositories bypass the check.
 - Locking is portable: `fcntl` on POSIX, `msvcrt` on native Windows.
 
 ### Added
