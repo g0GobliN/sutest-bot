@@ -32,6 +32,14 @@ class WatchList(unittest.TestCase):
         self.assertEqual(tui.parse_watch_list(text),
                          [("owner/one", "pinned"), ("owner/two", "detected")])
 
+    def test_a_repository_whose_owner_looks_like_a_state_is_still_the_repo(self):
+        self.assertEqual(tui.parse_watch_list("pinned  pinned/foo\n"),
+                         [("pinned/foo", "pinned")])
+
+    def test_a_path_in_the_suffix_is_not_the_repository(self):
+        text = "detected owner/name  (checkout /opt/example/project)\n"
+        self.assertEqual(tui.parse_watch_list(text), [("owner/name", "detected")])
+
 
 class Projects(unittest.TestCase):
     def test_pinned_paused_and_detected_are_merged_in_order(self):

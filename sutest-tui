@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import curses
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -63,12 +64,22 @@ def parse_watch_list(text: str) -> list[tuple[str, str]]:
     branch: ``f"{mark:8} {repo}"``), but the token order is not relied on: each
     line is read for the state word and the repository token independently.
     """
+    states = ("pinned", "paused", "detected")
+    owner_name = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
     rows: list[tuple[str, str]] = []
     for line in text.splitlines():
         parts = line.split()
-        state = next((part for part in parts if part in ("pinned", "paused", "detected")), "")
-        repo = next((part for part in parts if "/" in part and not part.startswith("(")), "")
-        if state and repo:
+        if len(parts) < 2:
+            continue
+        if parts[0] in states:
+            state, repo = parts[0], parts[1]
+        elif parts[1] in states:
+            state, repo = parts[1], parts[0]
+        else:
+            continue
+        # Only the token next to the state word is the repository, and it must
+        # look like owner/name; a path or URL in the detected suffix is ignored.
+        if owner_name.fullmatch(repo):
             rows.append((repo, state))
     return rows
 
