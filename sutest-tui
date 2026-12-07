@@ -168,11 +168,7 @@ def model_id(text: str) -> str:
 
 
 def settings_lines() -> list[str]:
-    command = shutil_which("sutest-bot") or str(Path(__file__).resolve().with_name("sutest-bot"))
-    try:
-        model = model_id(Path(command).read_text(encoding="utf-8"))
-    except OSError:
-        model = "unknown"
+    model = model_id(reviewer_source()) or "unknown"
     key = "set" if key_present() else "not set"
     unit = HOME / ".config/systemd/user/sutest-watch.service"
     interval = "default"
@@ -202,11 +198,31 @@ def key_present() -> bool:
     if os.environ.get("COMMANDCODE_API_KEY", "").strip():
         return True
     try:
-        return any(line.strip().startswith("COMMANDCODE_API_KEY:")
-                   for line in (HOME / ".dsh/.credentials.yaml").read_text(
-                       encoding="utf-8").splitlines())
+        for line in (HOME / ".dsh/.credentials.yaml").read_text(
+                encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("#") or not stripped.startswith("COMMANDCODE_API_KEY:"):
+                continue
+            return bool(stripped.split(":", 1)[1].strip().strip("'\""))
+        return False
     except OSError:
         return False
+
+
+def reviewer_source() -> str:
+    """The reviewer's own text, from the packaged copy or the command on PATH."""
+    candidates = [Path(__file__).resolve().with_name("sutest-bot")]
+    command = shutil_which("sutest-bot")
+    if command:
+        candidates.append(Path(command))
+    for candidate in candidates:
+        try:
+            text = candidate.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if 'MODEL_ID = "' in text:
+            return text
+    return ""
 
 
 def service_state() -> str:
@@ -257,7 +273,7 @@ def summary(state: dict) -> list[str]:
         "Press r to refresh, q to quit, 1-7 or Tab for a panel.",
     ]
     if not pinned:
-        lines.insert(4, "No project registered yet. Run: sutest-bot setup")
+        lines.insert(8, "No project registered yet. Run: sutest-bot setup")
     return lines
 
 
@@ -282,7 +298,7 @@ def panel_lines(tab: str, state: dict, doctor: bool = True) -> list[str]:
         if not rows:
             return ["No issue triaged yet."]
         width = max(len(repo) for repo, _, _ in rows)
-        return [f"{repo:<{width}}  #{number:<6} {sha}" for repo, number, sha in rows]
+        return [f"{repo:<{width}}  #{number}" for repo, number, _ in rows]
     if tab == "Activity":
         lines = tail(LOG, 500)
         return lines or ["No activity recorded yet."]
