@@ -6,9 +6,9 @@ fixed set of rules: blocking problems stop a merge, findings ask for a revision,
 and an empty report means the change is ready. Nothing is posted unless
 --comment is passed.
 
-    pr-check                 # the PR for the current branch
-    pr-check 142             # that PR number in the current repository
-    pr-check 142 --comment    # post the report as a review comment
+    sutest-bot                 # the PR for the current branch
+    sutest-bot 142             # that PR number in the current repository
+    sutest-bot 142 --comment    # post the report as a review comment
 """
 
 from __future__ import annotations
@@ -126,7 +126,9 @@ def gh_json(*args: str) -> dict:
     return json.loads(gh(*args) or "{}")
 
 
-STAMP_RE = re.compile(r"sutra-review (?:review )?sha=([0-9a-f]{7,40})")
+# Old reports stay readable: a stamp written before the rename must still be
+# found, or the bot re-reviews commits it already judged and re-posts on them.
+STAMP_RE = re.compile(r"(?:sutest-bot|sutra-review) (?:review )?sha=([0-9a-f]{7,40})")
 
 
 def latest_report_before(repo: str, number: str, sha: str) -> tuple[str, str]:
@@ -159,6 +161,13 @@ def latest_report_before(repo: str, number: str, sha: str) -> tuple[str, str]:
     return commit, body
 
 
+# Locations that describe the pull request's own shape rather than the diff.
+# ``review_shape`` recomputes every one of them for the current head, so carrying
+# them forward is what made a finding permanent: "does not close an issue" stayed
+# open after `Closes #16` was added, because the model only sees the diff.
+SHAPE_WHERE = frozenset({"pull request body", "body", "branch", "review"})
+
+
 def previous_findings(body: str) -> list[dict]:
     """Read the findings table of an earlier report back into the reviewer's items."""
     found: list[dict] = []
@@ -172,6 +181,14 @@ def previous_findings(body: str) -> list[dict]:
         if where.startswith("CI") or cells[2].startswith("check finished"):
             # A check's state describes one commit: ``check_ci`` reads it again
             # for this head, so carrying it would make one red run permanent.
+            continue
+        if any(where == name or where.startswith(f"{name}:") or where.startswith(f"{name} ")
+               for name in SHAPE_WHERE) or where.startswith("issue #"):
+            # The same argument applies to every finding about the pull request's
+            # own shape: ``review_shape`` reads the body, the branch and the title
+            # again for this head. Carrying one made it permanent — a "does not
+            # close an issue" finding outlived the `Closes #16` that answered it,
+            # because the model only ever sees the diff and cannot see a body edit.
             continue
         found.append({"severity": cells[0], "where": where,
                       "problem": cells[2], "fix": cells[3]})
@@ -498,7 +515,7 @@ def edit_comment(repo: str, comment_id: str, body: str) -> bool:
 
 
 GREETING = (
-    "⏳ **sutra-review** is reviewing this pull request…\n\n"
+    "⏳ **sutest-bot** is reviewing this pull request…\n\n"
     "Reading the checks, the diff and the linked issue. This comment turns into the review "
     "when it finishes."
 )
@@ -506,7 +523,7 @@ GREETING = (
 
 def marker(sha: str) -> str:
     """Hidden stamp tying one review to one head commit."""
-    return f"<!-- sutra-review sha={sha} -->"
+    return f"<!-- sutest-bot sha={sha} -->"
 
 
 def existing_report(repo: str, number: str, sha: str) -> dict:
@@ -517,18 +534,25 @@ def existing_report(repo: str, number: str, sha: str) -> dict:
     ``--comment`` run post a second full report - and pay for a second model
     review - for a commit the watcher had already reviewed as a review.
     """
-    wanted = (("review", REVIEW_STAMP.format(sha=sha),
-               f"repos/{repo}/pulls/{number}/reviews?per_page=100"),
-              ("comment", marker(sha),
-               f"repos/{repo}/issues/{number}/comments?per_page=100"))
+    # Every stamp this tool has ever written, so a rename cannot make it blind to
+    # its own reports and re-review a commit it already answered. One request per
+    # channel, with every stamp tested against the one response: asking once per
+    # stamp doubled the API traffic for every open pull request on every pass.
+    wanted = (
+        ("review", (REVIEW_STAMP.format(sha=sha),
+                    *(stamp.format(sha=sha) for stamp in LEGACY_REVIEW_STAMPS)),
+         f"repos/{repo}/pulls/{number}/reviews?per_page=100"),
+        ("comment", (marker(sha), f"<!-- sutra-review sha={sha} -->"),
+         f"repos/{repo}/issues/{number}/comments?per_page=100"),
+    )
     best: dict = {"channel": "", "id": "", "url": "", "body": "", "created": ""}
-    for channel, stamp, endpoint in wanted:
+    for channel, stamps, endpoint in wanted:
         try:
             rows = json.loads(gh("api", endpoint, check=False) or "[]")
         except (SystemExit, GhError, ValueError):
             continue
         found = [row for row in (rows if isinstance(rows, list) else [])
-                 if stamp in str(row.get("body") or "")]
+                 if any(stamp in str(row.get("body") or "") for stamp in stamps)]
         # A head can collect more than one report when a reply reopens the pass, or
         # when a `--comment` run answers a watcher review, and the newest one is the
         # round that answered. Choosing per channel made the channel win instead of
@@ -1071,7 +1095,8 @@ def _own_artifact(body: str) -> bool:
     """
     head = body.lstrip()
     return (
-        head.startswith(("**BOT-REVIEW", "⏳ **sutra-review**", "<!-- sutra-review"))
+        head.startswith(("**BOT-REVIEW", "⏳ **sutest-bot**", "⏳ **sutra-review**",
+                         "<!-- sutest-bot", "<!-- sutra-review"))
         or (any(head.startswith(f"{severity} — ") for severity in OWN_INLINE_HEADS)
             and "\n\n→ " in body)
     )
@@ -2105,7 +2130,7 @@ AREA_RULES = [
     (r"\b(board|card|kanban|column|drag|claim|lease)\b", "area:board"),
     (r"\b(test|spec|pytest|vitest|coverage|fixture)\b", "area:tests"),
     (r"\b(readme|docs?/|changelog|guide)\b", "area:docs"),
-    (r"\b(cli|command line|argparse|pr-check|pr-reviewer)\b", "area:cli"),
+    (r"\b(cli|command line|argparse|sutest-bot|sutest-watch|pr-check|pr-reviewer)\b", "area:cli"),
     (r"\b(plugin|cordis|dsh)\b", "area:plugin"),
     (r"\b(github action|workflow file|\.github/workflows|pipeline)\b", "area:ci"),
 ]
@@ -2177,7 +2202,7 @@ def issue_triage(issue: dict, context: str) -> tuple[list[str], str, str, str]:
         "exactly one area from the area list — the type and area the issue is actually about, judged "
         "from what it touches. Include both in labels even though the role is repeated in label, and "
         "never invent a value outside those lists. Area is the code surface the change touches: "
-        "`area:cli` for the pr-check/pr-reviewer scripts, `area:ci` only for workflow files, "
+        "`area:cli` for the sutest-bot/sutest-watch scripts, `area:ci` only for workflow files, "
         "`area:tests` only when the change is confined to tests.\n"
         "Judge the issue as written, not as you would improve it: a well-scoped report of a real defect "
         "is ready-for-agent even when the reporter did not propose a fix.\n"
@@ -2231,7 +2256,7 @@ def review_issue(args) -> int:
     repo = resolve_repo()
     number = str(args.number or "").strip()
     if not repo or not number:
-        print("usage: pr-check issue <number> --repo owner/name", file=sys.stderr)
+        print("usage: sutest-bot issue <number> --repo owner/name", file=sys.stderr)
         return 2
     issue = issue_view(repo, number)
     if not issue:
@@ -2264,8 +2289,10 @@ def review_issue(args) -> int:
           file=sys.stderr)
 
     rev = str(issue.get("updatedAt") or "")
-    marker_text = f"<!-- sutra-review issue rev={rev} -->"
-    answered = any(marker_text in str((c or {}).get("body") or "")
+    marker_text = f"<!-- sutest-bot issue rev={rev} -->"
+    # Both markers, so an issue answered before the rename is not answered twice.
+    markers = (marker_text, f"<!-- sutra-review issue rev={rev} -->")
+    answered = any(any(marker in str((c or {}).get("body") or "") for marker in markers)
                    for c in issue.get("comments") or [])
     if answered:
         answer = ""
@@ -2296,7 +2323,7 @@ def review_issue(args) -> int:
 
 def issue_main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
-        prog="pr-check issue",
+        prog="sutest-bot issue",
         description="Label an issue with one triage role, and reply only when the answer is grounded.")
     parser.add_argument("number", help="issue number")
     parser.add_argument("--repo", help="owner/name")
@@ -2367,6 +2394,24 @@ def main(argv: list[str]) -> int:
         return 4
 
 
+class _Locks:
+    """Every lock handle one review holds, closed together.
+
+    ``pr_lock`` takes more than one directory now, and returning the list would
+    have meant every ``lock.close()`` call site had to learn to iterate.
+    """
+
+    def __init__(self, handles):
+        self._handles = handles
+
+    def close(self) -> None:
+        for handle in self._handles:
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+
 def pr_lock(repo: str, number: str):
     """One reviewer at a time per pull request.
 
@@ -2376,14 +2421,24 @@ def pr_lock(repo: str, number: str):
     """
     import fcntl
 
-    root = pathlib.Path.home() / ".cache/sutra-review"
-    root.mkdir(parents=True, exist_ok=True)
-    handle = (root / f"{repo.replace('/', '-')}-{number}.lock").open("w")
-    fcntl.flock(handle, fcntl.LOCK_EX)
-    return handle
+    # Both directories, so a pr-check from before the rename cannot post on the
+    # same pull request at the same time as this one. One object owns both
+    # handles, so every caller keeps its single ``close()``.
+    name = f"{repo.replace('/', '-')}-{number}.lock"
+    handles = []
+    # Sorted, so every process takes these locks in the same order and two of them
+    # cannot deadlock waiting on each other.
+    for root in sorted((pathlib.Path.home() / ".cache/sutest-bot",
+                        pathlib.Path.home() / ".cache/sutra-review")):
+        root.mkdir(parents=True, exist_ok=True)
+        handle = (root / name).open("w")
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        handles.append(handle)
+    return _Locks(handles)
 
 
-REVIEW_STAMP = "<!-- sutra-review review sha={sha} -->"
+REVIEW_STAMP = "<!-- sutest-bot review sha={sha} -->"
+LEGACY_REVIEW_STAMPS = ("<!-- sutra-review review sha={sha} -->",)
 
 
 def _gh_api_post(path: str, payload: dict) -> tuple[bool, str]:

@@ -5,24 +5,24 @@ Watching a whole GitHub account burns tokens on repositories nobody is working i
 so the watcher follows the work: a local checkout whose last commit is younger than
 ``--active-hours`` (default 24) is a project being worked on, and its open pull
 requests get reviewed. Nothing has to be registered when work moves to another
-project. ``~/.config/pr-reviewer/repos`` still pins repositories that should be
+project. ``~/.config/sutest-bot/repos`` still pins repositories that should be
 watched while quiet. For every open pull request whose head commit has
-not been reviewed yet it runs ``pr-check --greet --status``, which shows a
+not been reviewed yet it runs ``sutest-bot --greet --status``, which shows a
 "reviewing…" comment that turns into the report and publishes a ``bot-review``
 commit status.
 
-Open issues in the same repositories are triaged once through ``pr-check issue``:
+Open issues in the same repositories are triaged once through ``sutest-bot issue``:
 each gets one triage role (``needs-triage``, ``needs-info``, ``ready-for-agent``,
 ``ready-for-human`` or ``wontfix``) plus a type and an area label, and the bot
 replies only when the answer is grounded in the repository's own documentation.
 An issue that already carries a role is left alone.
 
 
-    pr-reviewer add g0GobliN/sutra   # mark the repository being worked in
-    pr-reviewer list                 # show the active list
-    pr-reviewer --once               # one pass over the active repositories
-    pr-reviewer --once --dry-run
-    pr-reviewer                      # keep polling every 120 s
+    sutest-watch add g0GobliN/sutra   # mark the repository being worked in
+    sutest-watch list                 # show the active list
+    sutest-watch --once               # one pass over the active repositories
+    sutest-watch --once --dry-run
+    sutest-watch                      # keep polling every 120 s
 """
 
 from __future__ import annotations
@@ -37,11 +37,30 @@ import time
 from pathlib import Path
 
 HOME = Path.home()
-STATE = HOME / ".local/share/pr-reviewer/state.json"
-LOG = HOME / ".local/share/pr-reviewer/reviewer.log"
-REPOS = HOME / ".config/pr-reviewer/repos"
-CHECK = HOME / ".local/bin/pr-check"
-LOCK_DIR = HOME / ".cache/sutra-review"
+STATE = HOME / ".local/share/sutest-bot/state.json"
+LOG = HOME / ".local/share/sutest-bot/reviewer.log"
+REPOS = HOME / ".config/sutest-bot/repos"
+CHECK = HOME / ".local/bin/sutest-bot"
+LOCK_DIR = HOME / ".cache/sutest-bot"
+
+# Every path this tool used before it was renamed. They are read, never written:
+# an upgrade must not look like a fresh install, or the watcher re-reviews every
+# open pull request and re-triages every issue it already handled.
+LEGACY_STATE = HOME / ".local/share/pr-reviewer/state.json"
+LEGACY_REPOS = HOME / ".config/pr-reviewer/repos"
+LEGACY_LOCK_DIRS = (HOME / ".cache/sutra-review",)
+# A watcher from before the rename locks only the legacy directory, so both are
+# taken: either name excludes the other instead of double-reviewing one commit.
+LOCK_DIRS = (LOCK_DIR, *LEGACY_LOCK_DIRS)
+
+
+def first_existing(primary: Path, legacy: Path) -> Path:
+    """The new file if it is there, otherwise the old one.
+
+    Read-only by design: copying would fork the two histories, and a downgrade
+    would then resume from a state the old watcher never wrote.
+    """
+    return primary if primary.exists() or not legacy.exists() else legacy
 
 
 def log(message: str) -> None:
@@ -108,7 +127,7 @@ def discover_active(hours: float, roots: Path = ROOTS) -> list[str]:
 def active_repos() -> list[str]:
     """The repositories the reviewer is allowed to look at, in file order."""
     try:
-        raw = REPOS.read_text(encoding="utf-8").splitlines()
+        raw = first_existing(REPOS, LEGACY_REPOS).read_text(encoding="utf-8").splitlines()
     except OSError:
         return []
     out: list[str] = []
@@ -126,8 +145,10 @@ def write_repos(repos: list[str]) -> None:
 
 
 def load_state() -> dict:
+    # The legacy state is read when the new one does not exist yet, so an
+    # upgrade resumes from what was already reviewed instead of redoing it.
     try:
-        return json.loads(STATE.read_text())
+        return json.loads(first_existing(STATE, LEGACY_STATE).read_text())
     except (OSError, json.JSONDecodeError):
         return {}
 
@@ -135,6 +156,14 @@ def load_state() -> dict:
 def save_state(state: dict) -> None:
     STATE.parent.mkdir(parents=True, exist_ok=True)
     STATE.write_text(json.dumps(state, indent=1, sort_keys=True))
+    # The legacy file is now history the new one already contains. Leaving it
+    # means a deleted state, or a downgrade, silently resumes from a snapshot
+    # missing everything reviewed since the upgrade.
+    if LEGACY_STATE.exists():
+        try:
+            LEGACY_STATE.rename(LEGACY_STATE.with_suffix(".migrated"))
+        except OSError:
+            pass
 
 
 def open_pulls(repo: str) -> list[dict]:
@@ -290,19 +319,52 @@ def pass_once(state: dict, *, dry_run: bool, limit: int, bots: bool,
     return 0
 
 
+class _Locks:
+    """Every lock one process holds, released together.
+
+    The singleton lock is taken in more than one directory now, and returning the
+    list made the docstring's "a handle or None" a lie: a caller that held or
+    closed it would be holding or closing a list.
+    """
+
+    def __init__(self, handles):
+        self._handles = handles
+
+    def close(self) -> None:
+        for handle in self._handles:
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+
 def single_instance():
-    """Hold an exclusive lock for the lifetime of this process, or return None."""
-    path = LOCK_DIR / "reviewer.lock"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handle = open(path, "w")
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        handle.close()
-        return None
-    handle.write(str(os.getpid()))
-    handle.flush()
-    return handle
+    """Hold an exclusive lock for the lifetime of this process, or return None.
+
+    Every directory in ``LOCK_DIRS`` is locked, not just the current one: a
+    watcher installed before the rename holds only the legacy path, and taking
+    just the new one would let both run and review the same commit twice.
+    """
+    handles = []
+    for directory in LOCK_DIRS:
+        path = directory / "reviewer.lock"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # "a", never "w": opening with "w" truncates the file before the lock is
+        # taken, so a new watcher would wipe the pid a still-running old watcher
+        # wrote into the shared legacy lock file, even when it then fails to
+        # acquire and exits.
+        handle = open(path, "a")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            for held in handles:
+                held.close()
+            return None
+        handle.write(str(os.getpid()))
+        handle.flush()
+        handles.append(handle)
+    return _Locks(handles)
 
 
 def main(argv: list[str]) -> int:
@@ -338,7 +400,7 @@ def main(argv: list[str]) -> int:
         return 0
     if args.command in {"add", "remove"}:
         if not args.repo or "/" not in args.repo:
-            print("usage: pr-reviewer add|remove owner/name", file=sys.stderr)
+            print("usage: sutest-watch add|remove owner/name", file=sys.stderr)
             return 2
         repos = active_repos()
         if args.command == "add":
