@@ -141,6 +141,15 @@ class NoDefect(unittest.TestCase):
         self.assertTrue(prcheck._states_no_defect(
             "argued in circles",
             "No change needed; re-verify the zero-delta filtering is intentional."))
+        # The exact shape a model round produced on a public-readiness pull
+        # request: the problem column argued there is no defect and the fix was
+        # the placeholder "n/a". It reached the report as a high finding.
+        self.assertTrue(prcheck._states_no_defect(
+            "... No finding.", "n/a"))
+        self.assertTrue(prcheck._states_no_defect(
+            "argued in circles", "No finding."))
+        self.assertTrue(prcheck._states_no_defect(
+            "argued in circles", "Not a defect."))
 
     def test_a_fix_that_also_prescribes_something_is_kept(self):
         self.assertFalse(prcheck._states_no_defect(

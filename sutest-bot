@@ -1893,7 +1893,10 @@ NO_DEFECT = re.compile(
     r"^\W*(?:"
     r"no (?:change|fix|action) (?:is )?(?:needed|required|necessary)"
     r"|no (?:bug|defect)(?: here)?"
+    r"|no finding"
+    r"|not a (?:finding|defect)"
     r"|nothing to (?:fix|change)"
+    r"|n/?a"
     r")"
     r"(?:[.;,]\s*(?:re-?verify|confirm|double-check)\b[^.;]*)?"
     r"[.\s]*$",
