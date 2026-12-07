@@ -19,6 +19,8 @@ An issue that already carries a role is left alone.
 
 
     sutest-watch add g0GobliN/sutra   # mark the repository being worked in
+    sutest-watch add ~/projects/example   # register a checkout by its folder
+    sutest-watch pause g0GobliN/sutra     # keep it registered, skip its reviews
     sutest-watch list                 # show the active list
     sutest-watch --once               # one pass over the active repositories
     sutest-watch --once --dry-run
@@ -40,6 +42,7 @@ HOME = Path.home()
 STATE = HOME / ".local/share/sutest-bot/state.json"
 LOG = HOME / ".local/share/sutest-bot/reviewer.log"
 REPOS = HOME / ".config/sutest-bot/repos"
+PAUSED = HOME / ".config/sutest-bot/paused"
 CHECK = HOME / ".local/bin/sutest-bot"
 LOCK_DIR = HOME / ".cache/sutest-bot"
 
@@ -142,6 +145,45 @@ def write_repos(repos: list[str]) -> None:
     REPOS.parent.mkdir(parents=True, exist_ok=True)
     header = "# repositories this reviewer watches, one owner/name per line\n"
     REPOS.write_text(header + "".join(f"{repo}\n" for repo in repos), encoding="utf-8")
+
+
+def paused_repos() -> list[str]:
+    """Repositories the user paused; they stay registered but are not reviewed."""
+    try:
+        raw = PAUSED.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    out: list[str] = []
+    for line in raw:
+        entry = line.split("#", 1)[0].strip()
+        if entry and entry not in out:
+            out.append(entry)
+    return out
+
+
+def write_paused(repos: list[str]) -> None:
+    PAUSED.parent.mkdir(parents=True, exist_ok=True)
+    header = "# repositories paused by the user, one owner/name per line\n"
+    PAUSED.write_text(header + "".join(f"{repo}\n" for repo in repos), encoding="utf-8")
+
+
+def project_repo(argument: str) -> tuple[str, str]:
+    """The GitHub repository a folder points at, and the folder itself.
+
+    A nested directory inside a checkout resolves to the checkout's root, so
+    running ``add`` one level down does not create a second registration.
+    """
+    candidate = Path(argument).expanduser()
+    if not candidate.exists():
+        return "", ""
+    if candidate.is_file():
+        candidate = candidate.parent
+    root = git("rev-parse", "--show-toplevel", cwd=candidate)
+    if not root:
+        return "", ""
+    url = git("remote", "get-url", "origin", cwd=Path(root))
+    name = repo_name(url)
+    return (name, root) if name else ("", root)
 
 
 def load_state() -> dict:
@@ -263,6 +305,9 @@ def pass_once(state: dict, *, dry_run: bool, limit: int, bots: bool,
         for repo in discover_active(hours):
             if repo not in repos:
                 repos.append(repo)
+    paused = paused_repos()
+    if paused:
+        repos = [repo for repo in repos if repo not in paused]
     if not repos:
         log(f"no repository has a commit in the last {hours:g}h — nothing to watch")
         return 0
@@ -370,8 +415,9 @@ def single_instance():
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", nargs="?", default="watch",
-                        choices=["watch", "add", "remove", "list"])
-    parser.add_argument("repo", nargs="?", help="owner/name for add and remove")
+                        choices=["watch", "add", "remove", "list", "pause", "resume"])
+    parser.add_argument("repo", nargs="?",
+                        help="owner/name or a project folder for add, remove, pause and resume")
     parser.add_argument("--once", action="store_true", help="run a single pass and exit")
     parser.add_argument("--interval", type=int, default=120, help="seconds between passes")
     parser.add_argument("--limit", type=int, default=5, help="pull requests per pass")
@@ -390,27 +436,55 @@ def main(argv: list[str]) -> int:
     if args.command == "list":
         pinned = active_repos()
         detected = [repo for repo in discover_active(args.active_hours) if repo not in pinned]
+        paused = paused_repos()
         if not pinned and not detected:
             print(f"no active repository (file: {REPOS})")
             return 0
         for repo in pinned:
-            print(f"pinned   {repo}")
+            mark = "paused  " if repo in paused else "pinned  "
+            print(f"{mark} {repo}")
         for repo in detected:
-            print(f"detected {repo}  (commit within {args.active_hours:g}h)")
+            mark = "paused  " if repo in paused else "detected"
+            print(f"{mark} {repo}  (commit within {args.active_hours:g}h)")
         return 0
-    if args.command in {"add", "remove"}:
-        if not args.repo or "/" not in args.repo:
-            print("usage: sutest-watch add|remove owner/name", file=sys.stderr)
+    if args.command in {"add", "remove", "pause", "resume"}:
+        if not args.repo:
+            print("usage: sutest-watch add|remove|pause|resume <owner/name|folder>",
+                  file=sys.stderr)
+            return 2
+        target = args.repo.strip()
+        # A folder is accepted wherever a repository name is: register the
+        # checkout the user is standing in, not a name they had to look up.
+        by_path, root = project_repo(target)
+        if by_path:
+            target = by_path
+        elif root:
+            print(f"{root}: no GitHub origin remote", file=sys.stderr)
+            return 1
+        elif "/" not in target:
+            print(f"{target}: not a repository name or a Git checkout", file=sys.stderr)
             return 2
         repos = active_repos()
         if args.command == "add":
-            if args.repo not in repos:
-                repos.append(args.repo)
+            if target not in repos:
+                repos.append(target)
             write_repos(repos)
-            print(f"watching {args.repo}")
+            paused = [repo for repo in paused_repos() if repo != target]
+            write_paused(paused)
+            print(f"watching {target}" + (f" ({root})" if root else ""))
+        elif args.command == "remove":
+            write_repos([repo for repo in repos if repo != target])
+            write_paused([repo for repo in paused_repos() if repo != target])
+            print(f"no longer watching {target}")
+        elif args.command == "pause":
+            paused = paused_repos()
+            if target not in paused:
+                paused.append(target)
+            write_paused(paused)
+            print(f"paused {target}")
         else:
-            write_repos([repo for repo in repos if repo != args.repo])
-            print(f"no longer watching {args.repo}")
+            write_paused([repo for repo in paused_repos() if repo != target])
+            print(f"resumed {target}")
         return 0
 
     if not CHECK.exists():
