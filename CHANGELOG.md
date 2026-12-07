@@ -26,6 +26,9 @@ project files and automation.
   and installs/starts the watcher unit with `--service`. `--yes` skips prompts,
   `--dry-run` validates without writing, `--no-service` skips the unit. An
   existing unit is never overwritten and the API key is never printed or stored.
+- `sutest-tui`: a read-only terminal dashboard with Dashboard, Projects,
+  Reviews, Activity and Doctor panels, keyboard navigation, and a `--plain`
+  mode for pipes. It writes nothing.
 
 ### Changed
 
