@@ -85,7 +85,8 @@ sutest-watch list                              # show the active repositories
 inside a Git checkout. A folder is resolved to its checkout root and its
 `origin` remote; a folder without a GitHub remote is refused instead of being
 silently registered. A paused repository stays in the list but is filtered out
-of every pass.
+of every pass. Only a registered repository can be paused: `add` an
+auto-detected checkout first if you want to pause it.
 
 ## Diagnose an installation
 
