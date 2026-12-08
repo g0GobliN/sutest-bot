@@ -1468,6 +1468,10 @@ def referenced_files(diff_text: str, repo: str, sha: str,
         # This crate's own module name, from this section alone.
         for name in re.findall(r"""module-name\s*=\s*["']([A-Za-z_][\w.]*)["']""", section):
             wanted.append(f"{crate}/python/{name.split('.')[0]}/__init__.py")
+    if not wanted:
+        # No manifest in this diff: return before the first head_text call, so a
+        # round pays nothing for context that cannot exist.
+        return ""
     out: list[str] = []
     seen: set[str] = set()
     budget = total

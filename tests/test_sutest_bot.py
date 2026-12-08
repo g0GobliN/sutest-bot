@@ -705,6 +705,15 @@ class AManifestClaimComesWithItsCounterpart(unittest.TestCase):
             prcheck.referenced_files(self.DIFF, "o/r", "sha")
         self.assertFalse([p for p in asked if p.endswith((".so", ".pyd", ".dll"))])
 
+    def test_a_diff_without_a_manifest_fetches_nothing(self):
+        asked = []
+        with mock.patch.object(prcheck, "head_text",
+                               side_effect=lambda r, s, p: (asked.append(p), "")[1]):
+            text = prcheck.referenced_files(
+                "diff --git a/x.py b/x.py\n+++ b/x.py\n+print(1)\n", "o/r", "sha")
+        self.assertEqual(text, "")
+        self.assertEqual(asked, [])
+
     def test_no_repo_means_no_context(self):
         self.assertEqual(prcheck.referenced_files(self.DIFF, "", ""), "")
 
