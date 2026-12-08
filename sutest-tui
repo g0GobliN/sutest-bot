@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """A terminal dashboard over the sutest-bot state.
 
-The reviewer and the watcher do the work; this reads what they recorded and
-shows it in one place: the service, the registered projects, the reviewed
-heads, recent activity and the Doctor report. It writes nothing.
+The reviewer and the watcher do the work; this shows what they recorded and lets
+you act on it from one screen: the projects, the reviewed heads, the triaged
+issues, recent activity, the settings and the live Doctor report. Keys are the
+same on every platform.
 
     sutest-tui              # the interactive dashboard
     sutest-tui --plain      # print the data panels and exit (pipes, logs)
 
-When stdout is not a TTY the plain panels are printed instead of starting curses,
-and on a platform whose Python ships no curses module (Windows) the plain panels
-are printed with a note: the dashboard is a reader, so the data is still there.
+The screen is drawn with plain ANSI escape sequences and keys are read with
+``msvcrt`` on Windows and ``termios`` elsewhere, so it does not depend on the
+``curses`` module Windows Python does not ship. When stdout is not a terminal the
+plain panels are printed instead, which is what pipes, logs and CI see.
 """
 
 from __future__ import annotations
@@ -20,15 +22,12 @@ import atexit
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import urllib.parse
 from pathlib import Path
 
-try:
-    import curses
-except ImportError:  # the Windows builds of CPython ship no _curses module
-    curses = None  # type: ignore[assignment]
 
 def _utf8_console() -> None:
     """The panels carry prose with em dashes, and a cp932 console cannot encode
@@ -97,6 +96,10 @@ PAUSED = user_config_dir() / "paused"
 LOG = user_data_dir() / "reviewer.log"
 
 TABS = ("Dashboard", "Projects", "Reviews", "Issues", "Activity", "Settings", "Doctor")
+PANELS = TABS + ("Help",)
+PROJECTS_PANEL = PANELS.index("Projects")
+DOCTOR_PANEL = PANELS.index("Doctor")
+HELP_PANEL = PANELS.index("Help")
 
 # The exact marks `sutest-watch list` prints (its `list` branch sets
 # mark = "pinned" | "paused" | "detected" and formats it to eight columns).
@@ -179,12 +182,24 @@ def parse_watch_list(text: str) -> list[tuple[str, str]]:
     return rows
 
 
+def shutil_which(name: str) -> str:
+    return shutil.which(name) or ""
+
+
+def watcher_command() -> str:
+    return shutil_which("sutest-watch") or str(Path(__file__).resolve().with_name("sutest-watch"))
+
+
+def bot_command() -> str:
+    return shutil_which("sutest-bot") or str(Path(__file__).resolve().with_name("sutest-bot"))
+
+
 def detected_projects() -> list[str]:
     if "detected" in _CACHE:
         return _CACHE["detected"]
-    command = shutil_which("sutest-watch") or str(Path(__file__).resolve().with_name("sutest-watch"))
     try:
-        proc = subprocess.run([command, "list"], capture_output=True, text=True, timeout=10)
+        proc = subprocess.run([watcher_command(), "list"], capture_output=True,
+                              text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         _CACHE["detected"] = []
     else:
@@ -329,6 +344,8 @@ def key_sources() -> tuple[str, Path]:
 
 
 def service_state() -> str:
+    if os.name == "nt":
+        return "none (run sutest-watch)"
     try:
         proc = subprocess.run(["systemctl", "--user", "is-active", "sutest-watch.service"],
                               capture_output=True, text=True, timeout=5)
@@ -341,10 +358,9 @@ def service_state() -> str:
 def doctor_report() -> list[str]:
     if "doctor" in _CACHE:
         return _CACHE["doctor"]
-    command = shutil_which("sutest-bot") or str(Path(__file__).resolve().with_name("sutest-bot"))
     try:
-        proc = subprocess.run([command, "doctor", "--check"], capture_output=True,
-                              text=True, timeout=20)
+        proc = subprocess.run([bot_command(), "doctor", "--check"], capture_output=True,
+                              text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired) as error:
         _CACHE["doctor"] = [f"doctor could not run: {error}"]
         return _CACHE["doctor"]
@@ -353,9 +369,25 @@ def doctor_report() -> list[str]:
     return _CACHE["doctor"]
 
 
-def shutil_which(name: str) -> str:
-    import shutil
-    return shutil.which(name) or ""
+def status_line() -> str:
+    """One line a user can read without opening anything."""
+    config = load_config()
+    owners = ", ".join(config["workspace"].get("owners") or []) or "none"
+    gh = "ok" if shutil_which("gh") else "missing"
+    key = "set" if key_present() else "missing"
+    return (f"gh {gh}   model key {key}   owners {owners}   "
+            f"{len(entries(REPOS))} pinned   {len(entries(PAUSED))} paused")
+
+
+def next_step(state: dict) -> str:
+    """The one thing this install still needs, or nothing when it is ready."""
+    if not key_present():
+        return "Next: `sutest-bot setup` sets the model key (reviews run without it, with the static checks only)."
+    if not shutil_which("gh"):
+        return "Next: install the GitHub CLI (`sutest-bot setup` offers to) and run `gh auth login`."
+    if not entries(REPOS) and not detected_projects():
+        return "Next: `sutest-bot setup` finds the projects under your workspace, or press a to add one."
+    return ""
 
 
 def summary(state: dict) -> list[str]:
@@ -370,14 +402,34 @@ def summary(state: dict) -> list[str]:
         f"Projects     {len(pinned)} registered, {len(paused)} paused",
         f"Reviewed     {len(reviews)} head(s)",
         f"Triaged      {len(issues)} issue(s)",
-        f"State        {STATE}",
-        f"Log          {LOG}",
-        "",
-        "Press r to refresh, q to quit, 1-7 or Tab for a panel.",
     ]
-    if not pinned:
-        lines.insert(8, "No project registered yet. Run: sutest-bot setup")
+    step = next_step(state)
+    if step:
+        lines.extend(["", step])
+    lines.extend(["", "Press ? for every key, 1-8 or Tab to change panel, q to quit."])
     return lines
+
+
+def help_lines() -> list[str]:
+    return [
+        "Keys — the same on Linux and Windows",
+        "",
+        "  1-8, Tab, ← →      change panel",
+        "  ↑ ↓, j k, PgUp/Dn  scroll the panel",
+        "  Home / End, g / G  first or last line",
+        "  r                  read everything again",
+        "  d                  run the live Doctor report",
+        "  w                  run one watcher pass now",
+        "  a                  add a project (owner/name or a folder)",
+        "  p                  pause or resume the selected project",
+        "  x                  stop watching the selected project",
+        "  s                  leave the dashboard and run `sutest-bot setup`",
+        "  q, Esc             quit",
+        "",
+        "The dashboard never edits the model settings: `sutest-bot setup` does.",
+        "Add, pause and remove go through `sutest-watch`, so the same files the",
+        "watcher reads are the ones written.",
+    ]
 
 
 def panel_lines(tab: str, state: dict, doctor: bool = True) -> list[str]:
@@ -387,13 +439,18 @@ def panel_lines(tab: str, state: dict, doctor: bool = True) -> list[str]:
         rows = project_rows(detected_projects())
         if not rows:
             return ["No project registered.",
-                    "Add one with: sutest-watch add <folder>"]
+                    "",
+                    "Press a to add one, or run `sutest-bot setup` to find them",
+                    "under your workspace root."]
         width = max(len(repo) for repo, _ in rows)
         return [f"{repo:<{width}}  {status}" for repo, status in rows]
     if tab == "Reviews":
         rows = review_rows(state)
         if not rows:
-            return ["No pull request reviewed yet."]
+            return ["No pull request reviewed yet.",
+                    "",
+                    "`sutest-watch` reviews every new push on a project it watches,",
+                    "or run `sutest-bot <number> --repo owner/name` for one pull request."]
         width = max(len(repo) for repo, _, _ in rows)
         return [f"{repo:<{width}}  #{number:<6} {sha}" for repo, number, sha in rows]
     if tab == "Issues":
@@ -404,11 +461,15 @@ def panel_lines(tab: str, state: dict, doctor: bool = True) -> list[str]:
         return [f"{repo:<{width}}  #{number}" for repo, number, _ in rows]
     if tab == "Activity":
         lines = tail(LOG, 500)
-        return lines or ["No activity recorded yet."]
+        return lines or ["No activity recorded yet.",
+                         "",
+                         "Press w to run one watcher pass and watch it fill."]
     if tab == "Doctor":
         return doctor_report() if doctor else ["Run `sutest-bot doctor --check` for the live report."]
     if tab == "Settings":
         return settings_lines()
+    if tab == "Help":
+        return help_lines()
     return []
 
 
@@ -421,101 +482,431 @@ def plain(state: dict) -> str:
     return "\n".join(out)
 
 
-def setup_screen() -> None:
+# --------------------------------------------------------------- the screen
+
+SIDE_WIDTH = 20  # the panel list on the left
+# The key hints, least important first: a narrow window drops them from the
+# front until the line fits, and `q quit` is therefore always visible.
+FOOTER_FULL = ("↑↓ scroll", "Tab panel", "r refresh", "d doctor", "w run once",
+               "a add", "p pause", "x remove", "s setup", "? keys", "q quit")
+FOOTER_SHORT = ("Tab panel", "r refresh", "d doctor", "? keys", "q quit")
+BORDER = {
+    "top": ("┌", "┬", "┐"), "mid": ("├", "┼", "┤"),
+    "bottom": ("└", "┴", "┘"), "hline": "─", "vline": "│",
+}
+
+
+class Styler:
+    """ANSI styling, switched off when the console should not get any."""
+
+    def __init__(self, enabled: bool):
+        self.enabled = enabled
+
+    def wrap(self, text: str, code: str) -> str:
+        return f"\x1b[{code}m{text}\x1b[0m" if self.enabled else text
+
+    def title(self, text: str) -> str:
+        return self.wrap(text, "1;36")
+
+    def dim(self, text: str) -> str:
+        return self.wrap(text, "2")
+
+    def selected(self, text: str) -> str:
+        return self.wrap(text, "7")
+
+    def accent(self, text: str) -> str:
+        return self.wrap(text, "36")
+
+
+def colours_allowed() -> bool:
+    if os.environ.get("NO_COLOR"):
+        return False
+    if str(os.environ.get("TERM", "")).lower() in ("dumb", ""):
+        return os.name == "nt"  # a Windows console with VT enabled handles them
+    return True
+
+
+def fit(text: str, width: int) -> str:
+    """Exactly ``width`` columns, cut if it is longer."""
+    if width <= 0:
+        return ""
+    return text[:width].ljust(width)
+
+
+def footer_line(inner: int) -> str:
+    """The key hints that fit: the full row, a short row, or just how to leave."""
+    for parts in (FOOTER_FULL, FOOTER_SHORT):
+        text = " " + "  ·  ".join(parts) + " "
+        if len(text) <= inner:
+            return text
+    return " q quit "
+
+
+def render(view: dict, width: int, height: int, colour: bool = True) -> str:
+    """The whole screen as one string, ready to write at the home position.
+
+    Every line is exactly ``width`` columns, so a stale frame can never leave
+    half a line behind. Pure: it takes the view the loop prepared.
+    """
+    width = max(40, width)
+    height = max(12, height)
+    style = Styler(colour)
+    body = view.get("body") or ["(nothing here yet)"]
+    panel = PANELS[view.get("panel", 0)]
+    inner = width - 2
+    content_width = max(10, inner - SIDE_WIDTH - 1)
+    main_rows = max(1, height - 7)
+
+    lines: list[str] = []
+    lines.append(BORDER["top"][0] + fit(" SUTEST BOT — terminal dashboard ",
+                                        inner) + BORDER["top"][2])
+    lines.append(BORDER["vline"] + fit("  Your projects. Always reviewed.", inner)
+                 + BORDER["vline"])
+    lines.append(BORDER["vline"] + fit("  " + status_line(), inner) + BORDER["vline"])
+    lines.append(BORDER["mid"][0] + BORDER["hline"] * SIDE_WIDTH + BORDER["mid"][1]
+                 + BORDER["hline"] * content_width + BORDER["mid"][2])
+
+    offset = max(0, int(view.get("offset", 0)))
+    selected = int(view.get("selected", 0))
+    for row in range(main_rows):
+        if row == 0:
+            side = style.title(fit(" PANELS", SIDE_WIDTH))
+            right = style.title(fit(f" {panel}", content_width))
+        elif row == 1:
+            side = fit("", SIDE_WIDTH)
+            right = fit(" " + BORDER["hline"] * (content_width - 2), content_width)
+        else:
+            index = row - 2
+            if index < len(PANELS):
+                label = f" {index + 1}. {PANELS[index]}"
+                if index == view.get("panel", 0):
+                    side = style.selected(fit("▸" + label[1:], SIDE_WIDTH))
+                else:
+                    side = fit(label, SIDE_WIDTH)
+            else:
+                side = fit("", SIDE_WIDTH)
+            body_index = offset + index
+            text = body[body_index] if 0 <= body_index < len(body) else ""
+            if panel == "Projects" and text and index < len(body):
+                marker = "❯ " if index == selected else "  "
+                text = marker + text
+            right = fit(" " + text if text else "", content_width)
+        lines.append(BORDER["vline"] + side + BORDER["vline"] + right
+                     + BORDER["vline"])
+
+    # One box, not two: the footer hangs off the same frame as the panels.
+    lines.append(BORDER["mid"][0] + BORDER["hline"] * SIDE_WIDTH + BORDER["bottom"][1]
+                 + BORDER["hline"] * content_width + BORDER["mid"][2])
+
+    prompt = view.get("prompt")
+    if prompt:
+        footer = f" {prompt}{view.get('buffer', '')}"
+    elif view.get("message"):
+        footer = " " + str(view["message"])
+    else:
+        footer = footer_line(inner)
+    lines.append(BORDER["vline"] + fit(footer, inner) + BORDER["vline"])
+    lines.append(BORDER["bottom"][0] + BORDER["hline"] * inner + BORDER["bottom"][2])
+
+    rendered = []
+    rendered.append(style.title(lines[0]))
+    rendered.append(style.dim(lines[1]))
+    rendered.extend(lines[2:-3])
+    rendered.append(style.dim(lines[-3]))
+    rendered.append(style.dim(lines[-2]))
+    rendered.append(style.dim(lines[-1]))
+    joined = "\r\n".join(line for line in rendered)
+    return "\x1b[H" + joined + "\x1b[J"
+
+
+def view_of(state: dict) -> dict:
+    view = {"panel": 0, "offset": 0, "selected": 0, "message": "", "prompt": None,
+            "buffer": "", "body": [], "state": state}
+    return load(view)
+
+
+def load(view: dict) -> dict:
+    """Read the panel the view points at, keeping the scroll inside it."""
+    panel = PANELS[view["panel"]]
+    view["body"] = panel_lines(panel, view["state"])
+    if panel == "Projects":
+        rows = project_rows(detected_projects())
+        view["selected"] = max(0, min(int(view.get("selected", 0)), max(0, len(rows) - 1)))
+    view["offset"] = max(0, min(int(view.get("offset", 0)), max(0, len(view["body"]) - 1)))
+    return view
+
+
+# ------------------------------------------------------------------ the keys
+
+
+def decode_key(text: str) -> tuple[str, str]:
+    """Turn a read sequence into (key name, unread rest).
+
+    Pure, so the escape sequences the arrows send can be tested without a
+    terminal: on POSIX they arrive as ``ESC [ A`` and a lone ``ESC`` is the
+    Escape key when nothing follows it.
+    """
+    if not text:
+        return "", ""
+    first = text[0]
+    if first != "\x1b":
+        simple = {"\r": "enter", "\n": "enter", "\t": "tab", "\x7f": "backspace",
+                  "\x08": "backspace", "\x03": "ctrl-c"}
+        return simple.get(first, first), text[1:]
+    rest = text[1:]
+    if len(rest) < 2:
+        return ("", text) if rest else ("escape", "")
+    sequence = rest[:2]
+    names = {"[A": "up", "[B": "down", "[C": "right", "[D": "left",
+             "[H": "home", "[F": "end", "[Z": "backtab"}
+    if sequence in names:
+        return names[sequence], rest[2:]
+    if rest[0] == "[" and len(rest) >= 3:
+        names = {"5": "pageup", "6": "pagedown", "1": "home", "4": "end"}
+        if rest[1] in names and rest[2] in ("~",):
+            return names[rest[1]], rest[3:]
+    return "escape", rest
+
+
+def windows_keys() -> dict:
+    """msvcrt's two-byte arrow codes, as names."""
+    return {"H": "up", "P": "down", "M": "right", "K": "left",
+            "I": "pageup", "Q": "pagedown", "G": "home", "O": "end"}
+
+
+def _enable_windows_vt() -> None:
+    """Windows consoles have to be told to interpret ANSI escape sequences."""
+    if os.name != "nt":
+        return
     try:
-        curses.curs_set(0)
-    except curses.error:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            # 0x0004 = ENABLE_VIRTUAL_TERMINAL_PROCESSING
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+    except Exception:  # no console, or a Windows too old to have the mode
         pass
-    if curses.has_colors():
+
+
+class Terminal:
+    """Alternate screen, hidden cursor, single keys — restored on the way out."""
+
+    def __enter__(self) -> "Terminal":
+        _enable_windows_vt()
+        self.write("\x1b[?1049h\x1b[?25l\x1b[2J")
+        self.saved = None
+        if os.name != "nt":
+            try:
+                import termios
+                import tty
+                self.fd = sys.stdin.fileno()
+                self.saved = termios.tcgetattr(self.fd)
+                tty.setcbreak(self.fd)
+            except (ImportError, OSError, ValueError):
+                self.saved = None
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self.saved is not None:
+            try:
+                import termios
+                termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved)
+            except (ImportError, OSError, ValueError):
+                pass
+        self.write("\x1b[0m\x1b[?25h\x1b[?1049l")
+
+    def write(self, text: str) -> None:
         try:
-            curses.start_color()
-            curses.use_default_colors()
-            curses.init_pair(2, curses.COLOR_BLACK, curses.COLOR_CYAN)
-        except curses.error:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+        except (OSError, ValueError):  # a closed pipe: nothing to draw on
             pass
 
+    def size(self) -> tuple[int, int]:
+        size = shutil.get_terminal_size((100, 30))
+        return size.columns, size.lines
 
-def page_rows(stdscr) -> int:
-    return max(1, stdscr.getmaxyx()[0] - 4)
+    def key(self) -> str:
+        if os.name == "nt":
+            return self._windows_key()
+        return self._posix_key()
+
+    def _windows_key(self) -> str:
+        import msvcrt
+        char = msvcrt.getwch()
+        if char in ("\x00", "\xe0"):
+            return windows_keys().get(msvcrt.getwch(), "")
+        name, _ = decode_key(char)
+        return name
+
+    def _posix_key(self) -> str:
+        import select
+        char = sys.stdin.read(1)
+        if char != "\x1b":
+            name, _ = decode_key(char)
+            return name
+        buffer = char
+        while len(buffer) < 3:
+            ready, _, _ = select.select([sys.stdin], [], [], 0.05)
+            if not ready:
+                break
+            buffer += sys.stdin.read(1)
+        name, rest = decode_key(buffer)
+        for extra in rest:  # a sequence longer than the table: drop the tail
+            if extra not in "~":
+                break
+        return name or "escape"
 
 
-def clamp(offset: int, body: list[str], stdscr) -> int:
-    return max(0, min(offset, max(0, len(body) - page_rows(stdscr))))
+# ----------------------------------------------------------------- the loop
 
 
-def draw(stdscr, state: dict, active: int, offset: int, body: list[str]) -> None:
-    height, width = stdscr.getmaxyx()
-    stdscr.erase()
-    title = " Sutra Bot Review — Your projects. Always reviewed. "
+def watcher(*args: str) -> tuple[bool, str]:
+    """Run one watcher subcommand and return its first meaningful line."""
     try:
-        stdscr.addnstr(0, 0, title.ljust(width), width,
-                       curses.color_pair(2) if curses.has_colors() else curses.A_REVERSE)
-    except curses.error:
-        pass
-    x = 1
-    for index, tab in enumerate(TABS):
-        label = f" {index + 1}:{tab} "
-        style = curses.A_BOLD if index == active else curses.A_NORMAL
-        try:
-            stdscr.addnstr(1, x, label, max(0, width - x), style)
-        except curses.error:
-            break
-        x += len(label)
-    usable = max(1, height - 4)
-    for row in range(usable):
-        index = row + offset
-        if index >= len(body):
-            break
-        try:
-            stdscr.addnstr(2 + row, 1, body[index], max(0, width - 2))
-        except curses.error:
-            break
-    footer = " q quit · j/k scroll · Tab/arrows switch · 1-7 panels · r refresh "
-    try:
-        stdscr.addnstr(height - 1, 0, footer.ljust(width), width, curses.A_REVERSE)
-    except curses.error:
-        pass
-    stdscr.refresh()
+        proc = subprocess.run([watcher_command(), *args], capture_output=True,
+                              text=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return False, str(error)
+    text = (proc.stdout or proc.stderr or "").strip().splitlines()
+    return proc.returncode == 0, (text[0] if text else "done")
 
 
-def run(stdscr, state: dict) -> None:
-    setup_screen()
-    _CACHE.clear()
-    active = 0
-    offset = 0
-    body = panel_lines(TABS[active], state)
-    draw(stdscr, state, active, offset, body)
-    while True:
-        key = stdscr.getch()
-        if key in (ord("q"), 27):
-            return
-        if key in (ord("r"),):
+def apply_key(view: dict, key: str) -> dict:
+    """One key press. Returns the view to draw next."""
+
+    def set_panel(index: int) -> None:
+        view["panel"] = index % len(PANELS)
+        view["offset"] = 0
+        view["selected"] = 0
+        load(view)
+
+    prompt = view.get("prompt")
+    if prompt:
+        if key == "escape":
+            view["prompt"], view["buffer"] = None, ""
+            view["message"] = "cancelled"
+        elif key == "enter":
+            entry = str(view.get("buffer", "")).strip()
+            view["prompt"], view["buffer"] = None, ""
+            if entry:
+                ok, detail = watcher("add", entry)
+                view["message"] = ("added " if ok else "could not add: ") + detail
+                _CACHE.clear()
+            load(view)
+        elif key == "backspace":
+            view["buffer"] = str(view.get("buffer", ""))[:-1]
+        elif len(key) == 1 and key.isprintable():
+            view["buffer"] = str(view.get("buffer", "")) + key
+        return view
+
+    view["message"] = ""
+    if key in ("q", "ctrl-c"):
+        view["quit"] = True
+    elif key in ("right", "tab"):
+        set_panel(view["panel"] + 1)
+    elif key in ("left", "backtab"):
+        set_panel(view["panel"] - 1)
+    elif len(key) == 1 and key in "12345678":
+        set_panel(int(key) - 1)
+    elif key in ("down", "j"):
+        view["offset"] = view.get("offset", 0) + 1
+    elif key in ("up", "k"):
+        view["offset"] = max(0, view.get("offset", 0) - 1)
+    elif key == "pagedown":
+        view["offset"] = view.get("offset", 0) + 10
+    elif key == "pageup":
+        view["offset"] = max(0, view.get("offset", 0) - 10)
+    elif key in ("home", "g"):
+        view["offset"] = 0
+    elif key in ("end", "G"):
+        view["offset"] = max(0, len(view["body"]) - 1)
+    elif key == "r":
+        _CACHE.clear()
+        view["state"] = read_json(STATE)
+        view["message"] = "read again"
+        load(view)
+    elif key == "?":
+        set_panel(HELP_PANEL)
+    elif key == "d":
+        _CACHE.pop("doctor", None)
+        set_panel(DOCTOR_PANEL)
+        view["message"] = "doctor run"
+    elif key == "w":
+        view["message"] = "running one watcher pass…"
+        ok, detail = watcher("--once")
+        _CACHE.clear()
+        view["state"] = read_json(STATE)
+        view["message"] = ("pass finished: " if ok else "pass failed: ") + detail
+        load(view)
+    elif key == "a":
+        view["prompt"] = "add a project (owner/name or folder): "
+        view["buffer"] = ""
+    elif key == "p":
+        rows = project_rows(detected_projects())
+        if view["panel"] == PROJECTS_PANEL and rows:
+            repo, state = rows[min(view["selected"], len(rows) - 1)]
+            ok, detail = watcher("resume" if state == "paused" else "pause", repo)
+            view["message"] = detail
             _CACHE.clear()
-            state = read_json(STATE)
-            offset = 0
-            body = panel_lines(TABS[active], state)
-        elif key in (curses.KEY_RIGHT, ord("\t")):
-            active = (active + 1) % len(TABS)
-            offset = 0
-            body = panel_lines(TABS[active], state)
-        elif key in (curses.KEY_LEFT,):
-            active = (active - 1) % len(TABS)
-            offset = 0
-            body = panel_lines(TABS[active], state)
-        elif ord("1") <= key <= ord("7"):
-            active = min(key - ord("1"), len(TABS) - 1)
-            offset = 0
-            body = panel_lines(TABS[active], state)
-        elif key in (curses.KEY_DOWN, ord("j")):
-            offset += 1
-        elif key in (curses.KEY_UP, ord("k")):
-            offset = max(0, offset - 1)
-        elif key == ord("g"):
-            offset = 0
-        elif key == ord("G"):
-            offset = max(0, len(body) - page_rows(stdscr))
-        offset = clamp(offset, body, stdscr)
-        draw(stdscr, state, active, offset, body)
+            load(view)
+        else:
+            view["message"] = "select a project in the Projects panel first"
+    elif key == "x":
+        rows = project_rows(detected_projects())
+        if view["panel"] == PROJECTS_PANEL and rows:
+            repo, _ = rows[min(view["selected"], len(rows) - 1)]
+            ok, detail = watcher("remove", repo)
+            view["message"] = detail
+            _CACHE.clear()
+            load(view)
+        else:
+            view["message"] = "select a project in the Projects panel first"
+    elif key == "s":
+        view["setup"] = True
+    if view["panel"] == PROJECTS_PANEL:
+        view["offset"] = view.get("offset", 0)
+        view["selected"] = max(0, min(view.get("selected", 0),
+                                      max(0, len(project_rows(detected_projects())) - 1)))
+    view["offset"] = max(0, min(view.get("offset", 0), max(0, len(view["body"]) - 1)))
+    return view
+
+
+def run_setup() -> None:
+    """Leave the dashboard, run the wizard on the normal screen, come back."""
+    try:
+        subprocess.call([bot_command(), "setup"])
+    except OSError as error:
+        print(f"setup could not run: {error}")
+    try:
+        input("Press Enter to return to the dashboard. ")
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
+def run_dashboard() -> int:
+    state = read_json(STATE)
+    view = view_of(state)
+    with Terminal() as term:
+        while not view.get("quit"):
+            width, height = term.size()
+            # One column short: a line that fills the very last cell makes some
+            # consoles wrap, and the frame would double-space below that point.
+            term.write(render(view, max(20, width - 1), height, colours_allowed()))
+            key = term.key()
+            if not key:
+                continue
+            view = apply_key(view, key)
+            if view.pop("setup", False):
+                term.__exit__(None, None, None)
+                run_setup()
+                term.__enter__()
+                _CACHE.clear()
+                view["state"] = read_json(STATE)
+                load(view)
+    return 0
 
 
 def main(argv: list[str]) -> int:
@@ -527,18 +918,10 @@ def main(argv: list[str]) -> int:
     if args.plain or not sys.stdout.isatty() or not sys.stdin.isatty():
         print(plain(state))
         return 0
-    if curses is None:
-        print(plain(state))
-        print("\nthe interactive dashboard needs the curses module, which this "
-              "platform does not ship; the panels above are the plain output "
-              "(`sutest-tui --plain` prints it on any platform).",
-              file=sys.stderr)
-        return 0
     try:
-        curses.wrapper(run, state)
+        return run_dashboard()
     except KeyboardInterrupt:
         return 130
-    return 0
 
 
 if __name__ == "__main__":

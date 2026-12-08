@@ -185,22 +185,172 @@ class Tty(io.StringIO):
         return True
 
 
-class WithoutCurses(unittest.TestCase):
-    """The dashboard only reads state, so a platform without curses still gets it."""
+ANSI = None
 
-    def test_the_plain_panels_are_printed_and_the_reason_is_said(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            state = Path(tmp) / "state.json"
-            state.write_text("{}", encoding="utf-8")
-            out, err = Tty(), io.StringIO()
-            with mock.patch.object(tui, "STATE", state), \
-                    mock.patch.object(tui, "curses", None), \
-                    mock.patch.object(sys, "stdout", out), \
-                    mock.patch.object(sys, "stdin", Tty()), \
-                    mock.patch.object(sys, "stderr", err):
-                self.assertEqual(tui.main([]), 0)
-        self.assertIn("Dashboard", out.getvalue())
-        self.assertIn("curses", err.getvalue())
+
+def plain_text(text: str) -> str:
+    """The frame without its escape sequences, for width assertions."""
+    global ANSI
+    if ANSI is None:
+        import re as _re
+        ANSI = _re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+    return ANSI.sub("", text)
+
+
+class Offline(unittest.TestCase):
+    """Screen tests never reach a subprocess or the user's real state."""
+
+    def setUp(self):
+        detected = mock.patch.object(tui, "detected_projects", return_value=[])
+        service = mock.patch.object(tui, "service_state", return_value="active")
+        key = mock.patch.object(tui, "key_present", return_value=True)
+        detected.start()
+        service.start()
+        key.start()
+        self.addCleanup(detected.stop)
+        self.addCleanup(service.stop)
+        self.addCleanup(key.stop)
+
+    def view(self, **extra) -> dict:
+        view = {"panel": 0, "offset": 0, "selected": 0, "message": "",
+                "prompt": None, "buffer": "", "body": ["line one", "line two"],
+                "state": {}}
+        view.update(extra)
+        return view
+
+
+class Screen(Offline):
+    """The frame is a grid: every line the same width, boxes on both sides."""
+
+    def test_the_frame_is_exactly_the_terminal_size(self):
+        text = tui.render(self.view(), 90, 24, colour=False)
+        lines = plain_text(text).split("\r\n")
+        self.assertEqual(len(lines), 24)
+        for line in lines:
+            self.assertEqual(len(line), 90, line)
+
+    def test_it_is_a_box_with_a_title_a_panel_list_and_keys(self):
+        text = plain_text(tui.render(self.view(), 80, 20, colour=False))
+        self.assertTrue(text.startswith("┌"))
+        self.assertIn("SUTEST BOT", text)
+        self.assertIn("Dashboard", text)
+        self.assertIn("▸", text, "the open panel has to be marked")
+        self.assertIn("q quit", text)
+        self.assertIn("? keys", text, "the help hint survives a narrow window")
+
+    def test_a_body_line_longer_than_the_pane_is_cut_not_wrapped(self):
+        text = plain_text(tui.render(self.view(body=["x" * 400]), 70, 18, colour=False))
+        for line in text.split("\r\n"):
+            self.assertLessEqual(len(line), 70)
+
+    def test_a_small_window_still_draws_a_whole_frame(self):
+        text = tui.render(self.view(), 20, 5, colour=False)
+        self.assertGreaterEqual(len(plain_text(text).split("\r\n")), 12)
+
+    def test_a_prompt_replaces_the_key_line(self):
+        view = self.view(prompt="add a project: ", buffer="own")
+        self.assertIn("add a project: own",
+                      plain_text(tui.render(view, 80, 20, colour=False)))
+
+    def test_a_message_replaces_the_key_line(self):
+        view = self.view(message="paused owner/name")
+        self.assertIn("paused owner/name",
+                      plain_text(tui.render(view, 80, 20, colour=False)))
+
+    def test_colour_is_opt_out(self):
+        coloured = tui.render(self.view(), 80, 20, colour=True)
+        bare = tui.render(self.view(), 80, 20, colour=False)
+        self.assertIn("\x1b[1;36m", coloured)
+        self.assertNotIn("\x1b[1;36m", bare)
+        self.assertNotIn("\x1b[7m", bare)
+        self.assertIn("\x1b[H", bare, "the frame still goes to the home position")
+
+    def test_the_projects_panel_marks_the_selected_row(self):
+        view = self.view(panel=tui.PROJECTS_PANEL,
+                         body=["owner/one  pinned", "owner/two  detected"], selected=1)
+        text = plain_text(tui.render(view, 90, 20, colour=False))
+        marked = [line for line in text.split("\r\n") if "❯" in line]
+        self.assertEqual(len(marked), 1)
+        self.assertIn("owner/two", marked[0])
+
+
+class Keys(unittest.TestCase):
+    def test_arrows_are_named(self):
+        self.assertEqual(tui.decode_key("\x1b[A")[0], "up")
+        self.assertEqual(tui.decode_key("\x1b[B")[0], "down")
+        self.assertEqual(tui.decode_key("\x1b[C")[0], "right")
+        self.assertEqual(tui.decode_key("\x1b[D")[0], "left")
+
+    def test_page_keys_and_a_lone_escape(self):
+        self.assertEqual(tui.decode_key("\x1b[5~")[0], "pageup")
+        self.assertEqual(tui.decode_key("\x1b[6~")[0], "pagedown")
+        self.assertEqual(tui.decode_key("\x1b")[0], "escape")
+
+    def test_enter_tab_and_letters(self):
+        self.assertEqual(tui.decode_key("\r")[0], "enter")
+        self.assertEqual(tui.decode_key("\t")[0], "tab")
+        self.assertEqual(tui.decode_key("a")[0], "a")
+        self.assertEqual(tui.decode_key("\x7f")[0], "backspace")
+
+    def test_the_windows_arrow_table_covers_the_four_directions(self):
+        self.assertEqual(set(tui.windows_keys().values()),
+                         {"up", "down", "left", "right", "pageup", "pagedown",
+                          "home", "end"})
+
+
+class Actions(Offline):
+    def test_a_number_jumps_to_that_panel(self):
+        view = tui.apply_key(self.view(), "3")
+        self.assertEqual(tui.PANELS[view["panel"]], "Reviews")
+
+    def test_question_mark_opens_the_help_panel(self):
+        view = tui.apply_key(self.view(), "?")
+        self.assertEqual(tui.PANELS[view["panel"]], "Help")
+        self.assertTrue(any("pause" in line for line in view["body"]))
+        self.assertTrue(any("Windows" in line for line in view["body"]))
+
+    def test_a_opens_a_prompt_and_escape_cancels_it(self):
+        view = tui.apply_key(self.view(), "a")
+        self.assertIsNotNone(view["prompt"])
+        view = tui.apply_key(view, "o")
+        self.assertEqual(view["buffer"], "o")
+        view = tui.apply_key(view, "escape")
+        self.assertIsNone(view["prompt"])
+
+    def test_a_typed_project_goes_through_the_watcher(self):
+        view = self.view()
+        with mock.patch.object(tui, "watcher",
+                               return_value=(True, "watching owner/name")) as run:
+            view = tui.apply_key(view, "a")
+            for char in "owner/name":
+                view = tui.apply_key(view, char)
+            view = tui.apply_key(view, "enter")
+        run.assert_called_once_with("add", "owner/name")
+        self.assertIn("watching owner/name", view["message"])
+
+    def test_p_with_no_project_selected_says_so(self):
+        view = tui.apply_key(self.view(), "p")
+        self.assertIn("Projects panel", view["message"])
+
+    def test_r_reads_the_state_again(self):
+        with mock.patch.object(tui, "read_json", return_value={"owner/one#1": "abc"}):
+            view = tui.apply_key(self.view(), "r")
+        self.assertEqual(view["message"], "read again")
+        self.assertTrue(any("#1" in line for line in tui.panel_lines("Reviews", view["state"])))
+
+    def test_q_quits(self):
+        self.assertTrue(tui.apply_key(self.view(), "q").get("quit"))
+
+
+class NotATerminal(Offline):
+    def test_a_pipe_gets_the_plain_panels(self):
+        out = io.StringIO()
+        with mock.patch.object(sys, "stdout", out), \
+                mock.patch.object(sys, "stdin", io.StringIO()):
+            self.assertEqual(tui.main([]), 0)
+        text = out.getvalue()
+        self.assertIn("== Dashboard ==", text)
+        self.assertIn("== Settings ==", text)
 
 
 if __name__ == "__main__":
