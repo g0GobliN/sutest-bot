@@ -625,26 +625,64 @@ BORDER = {
 }
 
 
+# The mark itself: a parchment tablet with an engraved eye on deep indigo, a
+# brass ring above it. The screen wears the same three colours.
+PALETTE_TRUE = {"bg": "48;2;25;25;47",      # indigo field
+                "ink": "38;2;236;229;205",   # parchment
+                "brass": "38;2;214;178;94",  # the ring
+                "muted": "38;2;128;123;152"}  # the tablet's shadow
+# The closest a 256-colour console gets: midnight navy, pale wheat, brass.
+PALETTE_256 = {"bg": "48;5;17", "ink": "38;5;230",
+               "brass": "38;5;179", "muted": "38;5;103"}
+
+
+def truecolour() -> bool:
+    """Only when the console says it can mix the mark's own colours."""
+    colourterm = str(os.environ.get("COLORTERM", "")).lower()
+    term = str(os.environ.get("TERM", "")).lower()
+    return ("truecolor" in colourterm or "24bit" in colourterm
+            or "truecolor" in term)
+
+
+def palette() -> dict[str, str]:
+    return PALETTE_TRUE if truecolour() else PALETTE_256
+
+
 class Styler:
-    """ANSI styling, switched off when the console should not get any."""
+    """Indigo field, parchment ink, brass accent — off when colour is."""
 
     def __init__(self, enabled: bool):
         self.enabled = enabled
+        self.colours = palette()
 
-    def wrap(self, text: str, code: str) -> str:
-        return f"\x1b[{code}m{text}\x1b[0m" if self.enabled else text
+    def paint(self, text: str, role: str = "ink", *, bold: bool = False,
+              dim: bool = False) -> str:
+        if not self.enabled:
+            return text
+        codes = ["0"] + (["1"] if bold else []) + (["2"] if dim else [])
+        codes.extend([self.colours[role], self.colours["bg"]])
+        return "\x1b[" + ";".join(codes) + "m" + text + self.base()
+
+    def base(self) -> str:
+        """Ink on the field: what an unstyled character gets, and the restore."""
+        if not self.enabled:
+            return ""
+        return f"\x1b[0;{self.colours['ink']};{self.colours['bg']}m"
 
     def title(self, text: str) -> str:
-        return self.wrap(text, "1;36")
-
-    def dim(self, text: str) -> str:
-        return self.wrap(text, "2")
-
-    def selected(self, text: str) -> str:
-        return self.wrap(text, "7")
+        return self.paint(text, "brass", bold=True)
 
     def accent(self, text: str) -> str:
-        return self.wrap(text, "36")
+        return self.paint(text, "brass")
+
+    def dim(self, text: str) -> str:
+        return self.paint(text, "muted")
+
+    def frame(self, text: str) -> str:
+        return self.paint(text, "muted")
+
+    def selected(self, text: str) -> str:
+        return self.paint(text, "brass", bold=True)
 
 
 def colours_allowed() -> bool:
@@ -686,14 +724,32 @@ def render(view: dict, width: int, height: int, colour: bool = True) -> str:
     content_width = max(10, inner - SIDE_WIDTH - 1)
     main_rows = max(1, height - 7)
 
+    def cell(text: str, columns: int) -> str:
+        """One content cell; the selection mark is the only brass in the body."""
+        padded = (" " + text) if text else ""
+        if padded.startswith(" ❯"):
+            return " " + style.accent("❯") + fit(padded[2:], columns - 2)
+        return fit(padded, columns)
+
     lines: list[str] = []
-    lines.append(BORDER["top"][0] + fit(" SUTEST BOT — terminal dashboard ",
-                                        inner) + BORDER["top"][2])
-    lines.append(BORDER["vline"] + fit("  Your projects. Always reviewed.", inner)
-                 + BORDER["vline"])
-    lines.append(BORDER["vline"] + fit("  " + status_line(), inner) + BORDER["vline"])
-    lines.append(BORDER["mid"][0] + BORDER["hline"] * SIDE_WIDTH + BORDER["mid"][1]
-                 + BORDER["hline"] * content_width + BORDER["mid"][2])
+    # The header carries the mark: the seal, the name, the family it belongs to.
+    seal, family = " ◉ SUTEST BOT ", " sutra alive "
+    if len(seal) + len(family) + 2 <= inner:
+        rule = BORDER["hline"] * (inner - len(seal) - len(family))
+        lines.append(BORDER["top"][0] + style.title(seal) + style.frame(rule)
+                     + style.dim(family) + BORDER["top"][2])
+    else:
+        lines.append(BORDER["top"][0] + style.title(fit(seal, inner))
+                     + BORDER["top"][2])
+    lines.append(style.frame(BORDER["vline"])
+                 + style.dim(fit("  Your projects. Always reviewed.", inner))
+                 + style.frame(BORDER["vline"]))
+    lines.append(style.frame(BORDER["vline"])
+                 + style.dim(fit("  " + status_line(), inner))
+                 + style.frame(BORDER["vline"]))
+    lines.append(style.frame(BORDER["mid"][0] + BORDER["hline"] * SIDE_WIDTH
+                             + BORDER["mid"][1] + BORDER["hline"] * content_width
+                             + BORDER["mid"][2]))
 
     offset = max(0, int(view.get("offset", 0)))
     selected = int(view.get("selected", 0))
@@ -703,7 +759,8 @@ def render(view: dict, width: int, height: int, colour: bool = True) -> str:
             right = style.title(fit(f" {panel}", content_width))
         elif row == 1:
             side = fit("", SIDE_WIDTH)
-            right = fit(" " + BORDER["hline"] * (content_width - 2), content_width)
+            right = style.frame(fit(" " + BORDER["hline"] * (content_width - 2),
+                                    content_width))
         else:
             index = row - 2
             if index < len(PANELS):
@@ -719,13 +776,15 @@ def render(view: dict, width: int, height: int, colour: bool = True) -> str:
             if panel == "Projects" and text and index < len(body):
                 marker = "❯ " if index == selected else "  "
                 text = marker + text
-            right = fit(" " + text if text else "", content_width)
-        lines.append(BORDER["vline"] + side + BORDER["vline"] + right
-                     + BORDER["vline"])
+            right = cell(text, content_width)
+        lines.append(style.frame(BORDER["vline"]) + side
+                     + style.frame(BORDER["vline"]) + right
+                     + style.frame(BORDER["vline"]))
 
     # One box, not two: the footer hangs off the same frame as the panels.
-    lines.append(BORDER["mid"][0] + BORDER["hline"] * SIDE_WIDTH + BORDER["bottom"][1]
-                 + BORDER["hline"] * content_width + BORDER["mid"][2])
+    lines.append(style.frame(BORDER["mid"][0] + BORDER["hline"] * SIDE_WIDTH
+                             + BORDER["bottom"][1] + BORDER["hline"] * content_width
+                             + BORDER["mid"][2]))
 
     prompt = view.get("prompt")
     if prompt:
@@ -737,18 +796,16 @@ def render(view: dict, width: int, height: int, colour: bool = True) -> str:
         footer = " " + str(view["message"])
     else:
         footer = footer_line(inner)
-    lines.append(BORDER["vline"] + fit(footer, inner) + BORDER["vline"])
-    lines.append(BORDER["bottom"][0] + BORDER["hline"] * inner + BORDER["bottom"][2])
+    # A prompt is a question, so it is brass; a message is an aside, so it is not.
+    tail = style.accent(fit(footer, inner)) if prompt else style.dim(fit(footer, inner))
+    lines.append(style.frame(BORDER["vline"]) + tail + style.frame(BORDER["vline"]))
+    lines.append(style.frame(BORDER["bottom"][0] + BORDER["hline"] * inner
+                             + BORDER["bottom"][2]))
 
-    rendered = []
-    rendered.append(style.title(lines[0]))
-    rendered.append(style.dim(lines[1]))
-    rendered.extend(lines[2:-3])
-    rendered.append(style.dim(lines[-3]))
-    rendered.append(style.dim(lines[-2]))
-    rendered.append(style.dim(lines[-1]))
-    joined = "\r\n".join(line for line in rendered)
-    return "\x1b[H" + joined + "\x1b[J"
+    joined = "\r\n".join(lines)
+    if not colour:
+        return "\x1b[H" + joined + "\x1b[J"
+    return "\x1b[H" + style.base() + joined + "\x1b[0m\x1b[J"
 
 
 def view_of(state: dict) -> dict:
