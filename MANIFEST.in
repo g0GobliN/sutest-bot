@@ -1,5 +1,6 @@
 include sutest-bot sutest-watch sutest-tui
 include README.md LICENSE CHANGELOG.md SECURITY.md CONTRIBUTING.md CODE_OF_CONDUCT.md SUPPORT.md
+recursive-include assets *.png
 recursive-include tests *.py
 exclude goal*.md
 prune .github
