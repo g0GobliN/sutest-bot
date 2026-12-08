@@ -616,6 +616,76 @@ class OutsideTheChange(unittest.TestCase):
         self.assertIn("`pr-check:900`", note)
 
 
+class TheReportStopsRepeatingItself(unittest.TestCase):
+    """A previous finding already in the table is not listed a second time."""
+
+    def body(self, carried, finding_texts):
+        report = prcheck.Report({"number": 12, "title": "t", "baseRefName": "main",
+                                 "headRefName": "b", "additions": 1, "deletions": 1,
+                                 "changedFiles": 1, "base": {"sha": "x"}})
+        for text in finding_texts:
+            report.add("high", "a.py:1", text, "fix it.")
+        report.carried = carried
+        report.notes.append("code review: 1 changed source file(s)")
+        return prcheck.render(report)
+
+    def test_a_still_present_finding_is_not_listed_twice(self):
+        text = "the parser drops a case."
+        body = self.body(
+            [{"where": "a.py:1", "problem": text, "fix": "f", "status": "still present",
+              "reason": "unchanged"}], [text])
+        self.assertEqual(body.count(text), 1)
+
+    def test_a_fixed_finding_is_still_reported(self):
+        body = self.body(
+            [{"where": "a.py:1", "problem": "the old defect.", "fix": "f",
+              "status": "fixed", "reason": "the guard is back"}], ["a new one."])
+        self.assertIn("the old defect.", body)
+        self.assertIn("\u2705", body)
+
+
+class ThePromptCarriesLess(unittest.TestCase):
+    def test_a_previous_finding_is_one_sentence_in_the_prompt(self):
+        long = "First claim about the parser. " + "Detail that does not need repeating. " * 10
+        previous = [{"severity": "high", "where": "a.py:1", "problem": long, "fix": "x"}]
+        _system, user = prcheck.model_prompt(
+            {"number": 1, "title": "t", "body": "", "base": {"sha": "x"}},
+            previous, "ci", [], "", "diff")
+        listing = user.split("Previous findings:")[1].split("\n\n")[0]
+        self.assertIn("First claim about the parser.", listing)
+        self.assertLess(len(listing), 400)
+
+    def test_a_long_finding_is_cut_to_a_claim(self):
+        self.assertLessEqual(len(prcheck._shorten("word " * 200, 300)), 301)
+
+    def test_short_text_is_untouched(self):
+        self.assertEqual(prcheck._shorten("a defect.", 300), "a defect.")
+
+
+class InlineThreadsHaveABudget(unittest.TestCase):
+    def test_a_pull_request_stops_accepting_new_threads(self):
+        report = prcheck.Report({"number": 1, "title": "t", "base": {"sha": "x"}})
+        for n in range(5):
+            report.add("high", f"a.py:{n}", f"problem {n}", "fix")
+        existing = [{"path": "a.py", "line": n, "body": f"old {n}"}
+                    for n in range(prcheck.MAX_INLINE_TOTAL)]
+        with mock.patch.object(prcheck, "changed_lines",
+                               lambda r: {"a.py": set(range(10))}), \
+             mock.patch.object(prcheck, "own_inline_comments", lambda repo, num: existing):
+            self.assertEqual(prcheck.inline_comments(report, "o/r", "1"), [])
+
+    def test_the_remaining_budget_is_respected(self):
+        report = prcheck.Report({"number": 1, "title": "t", "base": {"sha": "x"}})
+        for n in range(5):
+            report.add("high", f"a.py:{n}", f"problem {n}", "fix")
+        existing = [{"path": "a.py", "line": n, "body": f"old {n}"}
+                    for n in range(prcheck.MAX_INLINE_TOTAL - 2)]
+        with mock.patch.object(prcheck, "changed_lines",
+                               lambda r: {"a.py": set(range(10))}), \
+             mock.patch.object(prcheck, "own_inline_comments", lambda repo, num: existing):
+            self.assertEqual(len(prcheck.inline_comments(report, "o/r", "1")), 2)
+
+
 class CappedFindings(unittest.TestCase):
     def test_a_flood_is_capped_worst_first(self):
         # The real code stores the lowercase word the table prints, so the test
@@ -623,8 +693,18 @@ class CappedFindings(unittest.TestCase):
         findings = [prcheck.Finding("low", f"a.py:{n}", "p", "f") for n in range(20)]
         findings.append(prcheck.Finding("high", "a.py:1", "p", "f"))
         capped = prcheck._capped(findings)
-        self.assertEqual(len(capped), prcheck.MODEL_MAX_FINDINGS)
         self.assertEqual(capped[0].severity, "high")
+        self.assertLessEqual(len(capped), prcheck.MODEL_MAX_FINDINGS)
+
+    def test_low_findings_are_capped_so_the_table_stays_short(self):
+        # The prompt asks for at most three low findings; a round that ignores
+        # that must not be allowed to print twelve advisory lines.
+        findings = [prcheck.Finding("low", f"a.py:{n}", "p", "f") for n in range(9)]
+        findings.append(prcheck.Finding("high", "a.py:1", "p", "f"))
+        capped = prcheck._capped(findings)
+        lows = [f for f in capped if f.severity == "low"]
+        self.assertEqual(len(lows), prcheck.MODEL_MAX_LOW)
+        self.assertEqual(len(capped), prcheck.MODEL_MAX_LOW + 1)
 
     def test_a_short_round_is_untouched(self):
         findings = [prcheck.Finding("LOW", "a.py:1", "p", "f")]
