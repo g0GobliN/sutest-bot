@@ -2093,6 +2093,9 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
     if comments:
         report.notes.append(f"other reviewers: {len(comments)} comment(s) were checked")
     claimed = {item["n"]: item for item in resolved}
+    # Keys written by the carried pass, so the new-finding pass cannot file the
+    # same advisory twice; `seen` below is rebuilt from the table it produced.
+    seen_keys: set[str] = set()
     unfixed = 0
     for index, item in enumerate(previous or [], 1):
         answer = claimed.get(index) or {}
@@ -2106,10 +2109,13 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
             if _states_no_defect(item["problem"], item["fix"]):
                 # Keep it at a severity that does not block. The finding and its
                 # full fix text stay in the table, so nothing is lost and nothing
-                # is silently dropped; the author still reads it.
-                report.add(LOW, item["where"],
-                           "[the fix says no change is needed] " + item["problem"],
-                           item["fix"])
+                # is silently dropped; the author still reads it. The key is
+                # recorded after the relabel, so the new-finding pass below
+                # cannot add the same advisory a second time.
+                problem = "[the fix says no change is needed] " + item["problem"]
+                seen_keys.add(item["where"] + "|" + item["problem"])
+                seen_keys.add(item["where"] + "|" + problem)
+                report.add(LOW, item["where"], problem, item["fix"])
                 print(f"a carried finding whose fix asks for nothing is LOW: "
                       f"{item['where']}", file=sys.stderr)
                 continue
@@ -2140,7 +2146,7 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
     added = 0
     for item in findings:
         key = item["where"] + "|" + item["problem"]
-        if key in seen or _problem_key(item["problem"]) in carried:
+        if key in seen or key in seen_keys or _problem_key(item["problem"]) in carried:
             continue
         # Only a repeat of a claim an earlier round already answered is dropped
         # here. Settling a brand-new finding from the same evidence would also
@@ -2164,10 +2170,10 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
             key = item["where"] + "|" + item["problem"]
         if _states_no_defect(item["problem"], item["fix"]):
             # Same rule for a new finding: full text, LOW severity, still a finding.
-            report.add(LOW, item["where"],
-                       "[the fix says no change is needed] " + item["problem"],
-                       item["fix"])
+            problem = "[the fix says no change is needed] " + item["problem"]
+            key = item["where"] + "|" + problem
             seen.add(key)
+            report.add(LOW, item["where"], problem, item["fix"])
             print(f"a finding whose fix asks for nothing is LOW: "
                   f"{item['where']}", file=sys.stderr)
             continue
