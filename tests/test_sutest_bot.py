@@ -913,6 +913,26 @@ class UnsubstantiatedFindings(unittest.TestCase):
         self.assertEqual(report.findings[0].severity, prcheck.HIGH)
 
 
+class OneAdvisoryPerFinding(unittest.TestCase):
+    """A downgraded finding is listed once, and is not re-filed as new."""
+
+    def test_the_carried_and_new_paths_do_not_both_file_it(self):
+        item = {"where": "x.py:1", "severity": "high",
+                "problem": "the parser drops a case.", "fix": "No change needed.",
+                "repro": "x"}
+        report = prcheck.Report({"number": 12, "title": "t", "base": {"sha": "b"}})
+        report.files = {"x.py": {"added": 2, "deleted": 2, "changes": 4}}
+        with mock.patch.object(prcheck, "gh", return_value="diff"), \
+                mock.patch.object(prcheck, "head_text", return_value=""), \
+                mock.patch.object(prcheck, "trim_diff", side_effect=lambda t, *a, **k: t), \
+                mock.patch.object(prcheck, "changes_since", return_value=""), \
+                mock.patch.object(prcheck, "model_review",
+                                  return_value=("s", [item], [], "")):
+            prcheck.review_with_model(report, [item], "o/r", "12", "head", "prev",
+                                      [], "", "")
+        self.assertEqual(len(report.findings), 1)
+
+
 class UnreadableRef(unittest.TestCase):
     """A ref GitHub cannot resolve must not read as a file full of mojibake."""
 
