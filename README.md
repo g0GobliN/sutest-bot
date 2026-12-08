@@ -334,8 +334,9 @@ Windows Python does not ship.
 ```
 
 Panels: **Dashboard**, **Projects**, **Reviews**, **Issues**, **Activity**, **Settings**,
-**Doctor** (the live report, run on demand) and **Help**. The keys are the same on both
-platforms:
+**Doctor** (the live report, run on demand) and **Help**. Settings is the only panel that
+writes, and it writes the same files `sutest-bot setup` does. The keys are the same on
+both platforms:
 
 | Key | What it does |
 |---|---|
@@ -347,13 +348,26 @@ platforms:
 | `a` | add a project (owner/name or a folder) |
 | `p` / `x` | pause or resume, or stop watching, the selected project |
 | `s` | leave the dashboard and run `sutest-bot setup` |
+| ↑ ↓ then Enter | in Settings: pick a setting, change it, Enter saves |
 | `?` | the key list |
 | `q`, Esc | quit |
 
-It never edits the model settings — `sutest-bot setup` owns those. Add, pause and remove
-go through `sutest-watch`, so the files written are the ones the watcher reads. When
-nothing is configured yet the Dashboard says what is still missing instead of showing an
-empty table, and a narrow window drops the key hints rather than cutting the frame.
+**Settings are editable in place.** In the Settings panel the arrows walk the fields —
+provider, interface, model, endpoint, owners, discovery, activity window and interval —
+and Enter opens the field with its current value already in it; Enter saves, Esc cancels.
+A value the reviewer cannot use (an interface that is not `openai`/`anthropic`, an
+interval under 30 seconds, an endpoint that is not a URL) is refused with the reason and
+nothing is written. Changes go to the same `config.json` the reviewer reads, written
+atomically, and `sutest-bot doctor` sees them on the next run.
+
+The API key is the one field that is not typed visibly and not stored in the config: it
+is written to the key file (`~/.config/sutest-bot/key` on Linux, `%APPDATA%\sutest-bot\key`
+on Windows) as its only line, mode `600`, which is the file the reviewer reads.
+
+Add, pause and remove go through `sutest-watch`, so the files written are the ones the
+watcher reads. When nothing is configured yet the Dashboard says what is still missing
+instead of showing an empty table, and a narrow window drops the key hints rather than
+cutting the frame.
 
 ---
 

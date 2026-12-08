@@ -353,5 +353,116 @@ class NotATerminal(Offline):
         self.assertIn("== Settings ==", text)
 
 
+class Settings(Offline):
+    """Settings are edited in place; the key goes to the key file, not the config."""
+
+    def setUp(self):
+        super().setUp()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name)
+        self.config = self.home / "config.json"
+        self.config.write_text("{}", encoding="utf-8")
+        old = (tui.HOME, tui.CONFIG, tui.CREDENTIALS)
+        tui.HOME, tui.CONFIG, tui.CREDENTIALS = self.home, self.config, self.home / "key"
+
+        def restore():
+            tui.HOME, tui.CONFIG, tui.CREDENTIALS = old
+
+        self.addCleanup(restore)
+
+    def settings(self) -> dict:
+        view = self.view()
+        view["panel"] = tui.SETTINGS_PANEL
+        return tui.load(view)
+
+    def type_into(self, view: dict, text: str) -> dict:
+        view["buffer"] = ""
+        for char in text:
+            view = tui.apply_key(view, char)
+        return tui.apply_key(view, "enter")
+
+    def saved(self) -> dict:
+        return json.loads(self.config.read_text(encoding="utf-8"))
+
+    def test_the_panel_marks_exactly_one_field(self):
+        body = self.settings()["body"]
+        self.assertIn("❯ Provider", "\n".join(body))
+        self.assertEqual(len([line for line in body if line.startswith("❯")]), 1)
+        for label, _section, _key, _ask, _parse in tui.EDITABLE:
+            self.assertTrue(any(line.endswith(label) or label in line for line in body), label)
+
+    def test_the_arrows_walk_the_fields(self):
+        view = tui.apply_key(self.settings(), "down")
+        self.assertEqual(view["field"], 1)
+        self.assertTrue(any(line.startswith("❯ Interface") for line in view["body"]))
+        view = tui.apply_key(view, "up")
+        self.assertTrue(any(line.startswith("❯ Provider") for line in view["body"]))
+
+    def test_enter_prefills_the_value_that_is_there_now(self):
+        view = tui.apply_key(tui.apply_key(self.settings(), "down"), "down")
+        view = tui.apply_key(view, "enter")
+        self.assertIn("model id", view["prompt"])
+        self.assertEqual(view["buffer"], "deepseek/deepseek-v4.1-flash")
+
+    def test_a_typed_model_is_saved_to_the_config(self):
+        view = tui.apply_key(tui.apply_key(self.settings(), "down"), "down")
+        view = self.type_into(tui.apply_key(view, "enter"), "big-model")
+        self.assertEqual(self.saved()["provider"]["model"], "big-model")
+        self.assertEqual(view["message"], "model saved: big-model")
+        self.assertTrue(any("big-model" in line for line in view["body"]))
+
+    def test_what_cannot_be_used_is_refused_and_nothing_is_written(self):
+        view = tui.apply_key(self.settings(), "down")
+        view = self.type_into(tui.apply_key(view, "enter"), "grpc")
+        self.assertIn("not saved", view["message"])
+        self.assertIn("openai or anthropic", view["message"])
+        self.assertEqual(self.saved(), {})
+
+    def test_the_interval_has_a_floor_and_a_ceiling(self):
+        view = self.settings()
+        for _ in range(len(tui.EDITABLE) - 1):
+            view = tui.apply_key(view, "down")
+        self.assertTrue(any(line.startswith("❯ Interval") for line in view["body"]))
+        refused = self.type_into(tui.apply_key(view, "enter"), "5")
+        self.assertIn("not saved", refused["message"])
+        accepted = self.type_into(tui.apply_key(view, "enter"), "300")
+        self.assertEqual(self.saved()["workspace"]["interval"], 300)
+        self.assertEqual(accepted["message"], "interval saved: 300")
+
+    def test_owners_become_a_list(self):
+        view = self.settings()
+        for _ in range(5):  # Owners is the sixth field
+            view = tui.apply_key(view, "down")
+        view = self.type_into(tui.apply_key(view, "enter"), "@alice, bob")
+        self.assertEqual(self.saved()["workspace"]["owners"], ["alice", "bob"])
+
+    def test_escape_changes_nothing(self):
+        view = tui.apply_key(self.settings(), "enter")
+        view = tui.apply_key(view, "zzz"[0])
+        view = tui.apply_key(view, "escape")
+        self.assertIsNone(view["prompt"])
+        self.assertEqual(self.saved(), {})
+
+    def test_the_api_key_is_typed_blind_and_stored_in_the_key_file(self):
+        view = self.settings()
+        for _ in range(4):  # the fifth field
+            view = tui.apply_key(view, "down")
+        self.assertTrue(any(line.startswith("❯ API key") for line in view["body"]))
+        view = tui.apply_key(view, "enter")
+        self.assertTrue(view["secret"])
+        self.assertEqual(view["buffer"], "")
+        for char in "sk-live-123":
+            view = tui.apply_key(view, char)
+        drawn = plain_text(tui.render(view, 110, 24, colour=False))
+        self.assertNotIn("sk-live-123", drawn)
+        self.assertIn("•" * 11, drawn)
+        view = tui.apply_key(view, "enter")
+        self.assertEqual((self.home / "key").read_text(encoding="utf-8").strip(),
+                         "sk-live-123")
+        self.assertNotIn("sk-live-123", self.config.read_text(encoding="utf-8"))
+        self.assertIn("API key saved", view["message"])
+
+
 if __name__ == "__main__":
     unittest.main()
