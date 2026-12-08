@@ -9,6 +9,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The review-engine entries below landed in #17; this branch adds the public
 project files and automation.
 
+### Distribution and identity
+
+- Published to PyPI as `sutest-bot`, so the install is `python -m pip install
+  sutest-bot`; the wheel carries the three console commands and the scripts they
+  run.
+- The SUTRA-family brand mark lives in `assets/logo/` — a field logo, a
+  transparent mark and a 96px raster — and the README is reorganised around it.
+
 ### Provider and workspace
 
 - `~/.config/sutest-bot/config.json` now holds the provider interface, base URL,
