@@ -8,7 +8,7 @@ requests get reviewed. Nothing has to be registered when work moves to another
 project. ``~/.config/sutest-bot/repos`` still pins repositories that should be
 watched while quiet. For every open pull request whose head commit has
 not been reviewed yet it runs ``sutest-bot --greet --status``, which shows a
-"reviewing…" comment that turns into the report and publishes a ``bot-review``
+"reviewing…" comment that turns into the report and publishes a ``sutest-bot``
 commit status.
 
 Open issues in the same repositories are triaged once through ``sutest-bot issue``:

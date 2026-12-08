@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The commit status and every posted report are named `sutest-bot`. The status context was
+  `bot-review`, so the check beside a commit and the first line of each review comment now
+  carry the project's own name. Reports and statuses written under the old name are still
+  recognised, so upgrading does not re-review a commit the tool already answered.
+
 ## [0.1.6] - 2026-12-08
 
 ### Fixed

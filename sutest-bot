@@ -63,8 +63,9 @@ def unlock(handle) -> None:
 
 
 BLOCK = "blocker"
-OUR_CONTEXT = "bot-review"  # our own commit status must never count as evidence
-LEGACY_CONTEXTS = {"sutra-review"}  # pre-rename statuses stay excluded too
+NAME = "sutest-bot"  # the status context, and the name every posted header carries
+OUR_CONTEXT = NAME  # our own commit status must never count as evidence
+LEGACY_CONTEXTS = {"bot-review", "sutra-review"}  # pre-rename statuses stay excluded too
 OUR_CONTEXTS = {OUR_CONTEXT, *LEGACY_CONTEXTS}
 HIGH = "high"
 MEDIUM = "medium"
@@ -858,9 +859,9 @@ def stored_verdict(body: str) -> str:
     # string made an older PASS report read as NEEDS_REVISION.
     head = body.lstrip().split("\n", 1)[0].replace("\u2014", "-")
     head = re.sub(r"\s+", " ", head)
-    if head.startswith("**BOT-REVIEW - PASS**"):
+    if head.startswith(("**SUTEST-BOT - PASS**", "**BOT-REVIEW - PASS**")):
         return "PASS"
-    if head.startswith("**BOT-REVIEW**") and "all good to go" in body:
+    if head.startswith(("**SUTEST-BOT**", "**BOT-REVIEW**")) and "all good to go" in body:
         return "PASS"
     for name in ("BLOCK", "NEEDS_REVISION", "PASS"):
         if f"verdict **{name}**" in body:
@@ -1757,8 +1758,8 @@ def _own_artifact(body: str) -> bool:
     """
     head = body.lstrip()
     return (
-        head.startswith(("**BOT-REVIEW", "⏳ **sutest-bot**", "⏳ **sutra-review**",
-                         "<!-- sutest-bot", "<!-- sutra-review"))
+        head.startswith(("**SUTEST-BOT", "**BOT-REVIEW", "⏳ **sutest-bot**",
+                         "⏳ **sutra-review**", "<!-- sutest-bot", "<!-- sutra-review"))
         or (any(head.startswith(f"{severity} — ") for severity in OWN_INLINE_HEADS)
             and "\n\n→ " in body)
     )
@@ -2595,7 +2596,7 @@ def render_pass(report: Report) -> str:
     title = " ".join((pr.get("title") or "").split()).replace("`", "'")
     title = title or "(untitled)"
     lines = [
-        "**BOT-REVIEW — PASS**",
+        "**SUTEST-BOT — PASS**",
         "",
         f"Reviewed PR #{number} (`{title}`).",
         "",
@@ -2721,7 +2722,7 @@ def render(report: Report) -> str:
             f"the worst are listed above")
     if report.verdict() == "PASS":
         return render_pass(report)
-    out = [f"**BOT-REVIEW** · #{pr.get('number')} {pr.get('title')}", ""]
+    out = [f"**SUTEST-BOT** · #{pr.get('number')} {pr.get('title')}", ""]
     out.append(
         f"`{pr.get('baseRefName')}` ← `{pr.get('headRefName')}` · "
         f"{pr.get('additions')}+ / {pr.get('deletions')}− in {pr.get('changedFiles')} file(s) · "
@@ -3776,7 +3777,7 @@ def issue_triage(issue: dict, context: str) -> tuple[list[str], str, str, str]:
         f"{((c or {}).get('author') or {}).get('login', '?')}: {(c or {}).get('body', '')}"
         for c in comments[-3:] if isinstance(c, dict))
     system = (
-        "You are BOT-REVIEW, triaging a GitHub issue for a maintainer. Return JSON only: "
+        "You are SUTEST-BOT, triaging a GitHub issue for a maintainer. Return JSON only: "
         '{"label": "needs-triage|needs-info|ready-for-agent|ready-for-human|wontfix", '
         '"labels": ["bug|enhancement|documentation|question|performance", '
         '"area:board|area:tests|area:docs|area:cli|area:plugin|area:ci"], '
@@ -3897,7 +3898,7 @@ def review_issue(args) -> int:
         print(f"labelled #{number} {', '.join(labels)}", file=sys.stderr)
     if answer and not args.no_comment:
         body = "\n".join([
-            f"**BOT-REVIEW** · issue #{issue.get('number')} {issue.get('title')}",
+            f"**SUTEST-BOT** · issue #{issue.get('number')} {issue.get('title')}",
             "",
             "Labels: " + ", ".join(f"`{name}`" for name in labels),
             "",
@@ -3981,7 +3982,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--wait-seconds", type=float, default=600.0,
                         help="wait this long for running checks before writing the verdict")
     parser.add_argument("--status", action="store_true",
-                        help="publish the bot-review commit status: pending while reviewing, "
+                        help="publish the sutest-bot commit status: pending while reviewing, "
                              "then success/failure. A head that already has a report keeps it: "
                              "republish its verdict, never review it twice (use --force-review)")
     args = parser.parse_args(argv)

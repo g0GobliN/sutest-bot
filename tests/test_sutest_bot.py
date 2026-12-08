@@ -78,7 +78,7 @@ class PassReport(unittest.TestCase):
         r = report(number=7, title="fix: x", changedFiles=1,
                    checks=[{"bucket": "pass"}, {"bucket": "pass"}, {"bucket": "skipping"}])
         text = prcheck.render_pass(r)
-        self.assertTrue(text.startswith("**BOT-REVIEW — PASS**"))
+        self.assertTrue(text.startswith("**SUTEST-BOT — PASS**"))
         self.assertIn("Reviewed PR #7 (`fix: x`).", text)
         self.assertIn("**Review summary**", text)
         self.assertIn("- No blocking correctness issues identified.", text)
@@ -175,7 +175,8 @@ class NoDefect(unittest.TestCase):
 
 class OwnArtifacts(unittest.TestCase):
     def test_own_output_is_not_a_third_party_comment(self):
-        for body in ("**BOT-REVIEW** · #1 x", "⏳ **sutra-review** is reviewing…",
+        for body in ("**SUTEST-BOT** · #1 x", "**BOT-REVIEW** · #1 x",
+                     "⏳ **sutra-review** is reviewing…",
                      "**BOT-REVIEW — PASS**\n\nall good\n\n<!-- sutra-review sha=abc -->",
                      "**high** — the parser skips a check\n\n→ add the check",
                      "<!-- sutra-review sha=abc -->\nbody"):

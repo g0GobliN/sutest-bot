@@ -127,7 +127,7 @@ there is nothing to work through.
 the question can be answered from the repository's own documentation; otherwise the
 label is the whole action.
 
-**Publishes a commit status** named `bot-review`, so a passing review is visible even
+**Publishes a commit status** named `sutest-bot`, so a passing review is visible even
 where GitHub does not allow the bot to approve its own pull request. A run that finds a
 report for the head republishes that report's verdict instead of reviewing the commit a
 second time.
@@ -145,7 +145,7 @@ commit or reflog entry in the last 24 hours, so a new project needs no registrat
 sutest-bot 12 --repo owner/name                 # collect and print the report
 sutest-bot 12 --repo owner/name --comment       # post it as a comment
 sutest-bot 12 --repo owner/name --review        # submit it as a review, with inline comments
-sutest-bot 12 --repo owner/name --status        # publish the bot-review commit status
+sutest-bot 12 --repo owner/name --status        # publish the sutest-bot commit status
 sutest-bot 12 --repo owner/name --dry-run       # same judgement, write nothing
 
 sutest-bot issue 7 --repo owner/name            # label the issue, answer when grounded
@@ -478,7 +478,7 @@ from the `pr-reviewer` equivalents, and the first save writes the new path.
   Windows branches are unit-tested through the abstraction but not executed on Windows
   in CI.
 - GitHub forbids approving a pull request you authored, so on your own pull requests the
-  pass signal is the `bot-review` commit status, not an approval badge.
+  pass signal is the `sutest-bot` commit status, not an approval badge.
 - The interactive dashboard needs the standard library `curses` module. The Windows
   builds of Python do not ship it, so `sutest-tui` prints its panels as text there
   instead of opening the dashboard; `sutest-bot` and `sutest-watch` are unaffected.
