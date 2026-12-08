@@ -17,7 +17,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   frame off the window. Panels gained Help and a live Doctor, and the dashboard can act:
   run a watcher pass, run the doctor, add a project, pause, resume or remove the selected
   one, and hand over to `sutest-bot setup`. Those writes go through `sutest-watch`, so
-  the files written are the ones the watcher reads.
+  the files written are the   ones the watcher reads.
+- Settings are editable in the dashboard instead of read-only. The Settings panel walks
+  its fields with the arrows, Enter opens the one under the cursor with its current value
+  filled in, and Enter saves it to the same config the reviewer reads; a value the reviewer
+  cannot use is refused with the reason and nothing is written. The API key is typed blind
+  and stored in the key file (mode 600), never in the config.
 
 ### Added
 

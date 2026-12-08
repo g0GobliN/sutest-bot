@@ -100,6 +100,72 @@ PANELS = TABS + ("Help",)
 PROJECTS_PANEL = PANELS.index("Projects")
 DOCTOR_PANEL = PANELS.index("Doctor")
 HELP_PANEL = PANELS.index("Help")
+SETTINGS_PANEL = PANELS.index("Settings")
+
+
+# ------------------------------------------------------------- the settings
+def _text(value: str) -> str:
+    value = str(value).strip()
+    if not value:
+        raise ValueError("this cannot be empty")
+    return value
+
+
+def _interface(value: str) -> str:
+    value = str(value).strip().lower()
+    if value not in ("openai", "anthropic"):
+        raise ValueError("the interface is openai or anthropic")
+    return value
+
+
+def _url(value: str) -> str:
+    value = str(value).strip().rstrip("/")
+    if not value.startswith(("http://", "https://")):
+        raise ValueError("the endpoint must start with http:// or https://")
+    return value
+
+
+def _owners(value: str) -> list[str]:
+    names = [name.strip().lstrip("@") for name in str(value).split(",")]
+    return [name for name in names if name]
+
+
+def _switch(value: str) -> bool:
+    word = str(value).strip().lower()
+    if word in ("on", "true", "yes", "1"):
+        return True
+    if word in ("off", "false", "no", "0"):
+        return False
+    raise ValueError("answer on or off")
+
+
+def _whole(low: int, high: int) -> callable:
+    def parse(value: str) -> int:
+        try:
+            number = int(str(value).strip())
+        except ValueError:
+            raise ValueError("this is a whole number") from None
+        if not low <= number <= high:
+            raise ValueError(f"this is between {low} and {high}")
+        return number
+    return parse
+
+
+# (label, section, key, what the prompt asks for, how the answer is read)
+# The order is the order the Settings panel lists them in, so the arrows walk
+# down the panel line by line. "key" is not a config key: it is the key file.
+EDITABLE = (
+    ("Provider", "provider", "name", "provider name", _text),
+    ("Interface", "provider", "interface", "openai or anthropic", _interface),
+    ("Model", "provider", "model", "model id", _text),
+    ("Endpoint", "provider", "base_url", "base URL", _url),
+    ("API key", "key", "value", "API key (typing is hidden)", _text),
+    ("Owners", "workspace", "owners", "GitHub owners, comma separated", _owners),
+    ("Discovery", "workspace", "discovery", "on or off", _switch),
+    ("Activity", "workspace", "activity_hours", "hours of history (1-168)", _whole(1, 168)),
+    ("Interval", "workspace", "interval", "seconds between passes (30-86400)",
+     _whole(30, 86400)),
+)
 
 # The exact marks `sutest-watch list` prints (its `list` branch sets
 # mark = "pinned" | "paused" | "detected" and formats it to eight columns).
@@ -264,7 +330,56 @@ def tail(path: Path, limit: int = 200) -> list[str]:
     return read_lines(path)[-limit:]
 
 
-def settings_lines() -> list[str]:
+def field_value(section: str, key: str) -> str:
+    """One setting as the panel and the prompt show it. The key has no value."""
+    if section == "key":
+        return ""
+    value = load_config().get(section, {}).get(key)
+    if isinstance(value, list):
+        return ", ".join(str(item) for item in value)
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    return "" if value is None else str(value)
+
+
+def save_setting(section: str, key: str, text: str) -> str:
+    """Write one setting and say what changed. ValueError refuses it.
+
+    The config file is written atomically and only the keys it already had keep
+    their place: the reviewer's defaults stay defaults until someone changes
+    them here. The API key is the exception — it goes to the key file, mode 600,
+    as its only line, which is the file the reviewer reads.
+    """
+    row = next((item for item in EDITABLE if item[1] == section and item[2] == key), None)
+    if row is None:
+        raise ValueError("that setting cannot be changed here")
+    value = row[4](text)
+    if section == "key":
+        CREDENTIALS.parent.mkdir(parents=True, exist_ok=True)
+        CREDENTIALS.write_text(str(value) + "\n", encoding="utf-8")
+        try:
+            os.chmod(CREDENTIALS, 0o600)
+        except OSError:
+            pass
+        _CACHE.clear()
+        return f"API key saved to {CREDENTIALS}"
+    saved = read_json(CONFIG)
+    section_data = saved.get(section)
+    if not isinstance(section_data, dict):
+        section_data = {}
+    section_data[str(key)] = value
+    saved[str(section)] = section_data
+    saved.setdefault("version", 1)
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    temporary = CONFIG.with_suffix(".tmp")
+    temporary.write_text(json.dumps(saved, indent=2, sort_keys=True) + "\n",
+                         encoding="utf-8")
+    temporary.replace(CONFIG)
+    _CACHE.clear()
+    return f"{row[0].lower()} saved: {field_value(section, key)}"
+
+
+def settings_lines(selected: int = 0) -> list[str]:
     config = load_config()
     provider = config["provider"]
     workspace = config["workspace"]
@@ -272,11 +387,10 @@ def settings_lines() -> list[str]:
         host = urllib.parse.urlparse(str(provider.get("base_url") or "")).hostname or "?"
     except ValueError:
         host = "?"
-    key = "set" if key_present() else "not set"
     roots = ", ".join(str(root) for root in workspace.get("roots") or [])
-    discovery = "on" if workspace.get("discovery", True) else "off"
     unit = HOME / ".config/systemd/user/sutest-watch.service"
     interval = f"{int(workspace.get('interval') or 120)}s"
+    activity = f"{workspace.get('activity_hours')}h"
     if os.name == "nt":
         # There is no user service manager here, so a missing systemd unit is not
         # a missing install: it is the wrong question to ask on Windows.
@@ -288,25 +402,39 @@ def settings_lines() -> list[str]:
             unit_state = str(unit)
         except OSError:
             unit_state = f"not installed ({unit})"
-    return [
-        f"Provider      {provider.get('name')}",
-        f"Interface     {provider.get('interface')}",
-        f"Model         {provider.get('model')}",
-        f"Endpoint      {host}",
-        f"API key       {key} ({provider.get('key_env')}; value never shown)",
-        f"Workspace     {roots}",
-        f"Owners        {', '.join(workspace.get('owners') or []) or 'none (discovery off)'}",
-        f"Discovery     {discovery}",
-        f"Activity      {workspace.get('activity_hours')}h",
-        f"Interval      {interval}",
-        f"Service unit  {unit_state}",
-        f"State         {STATE}",
-        f"Repos         {REPOS}",
-        f"Paused        {PAUSED}",
-        f"Log           {LOG}",
+
+    def row(index: int, label: str, value: str) -> str:
+        marker = "❯ " if index == selected else "  "
+        return f"{marker}{label:<14}{value}"
+
+    lines = []
+    for index, (label, section, key, _ask, _parse) in enumerate(EDITABLE):
+        if section == "key":
+            state = ("set" if key_present() else "not set")
+            value = f"{state} ({provider.get('key_env')}; value never shown)"
+        elif key == "base_url":
+            value = host
+        elif key == "activity_hours":
+            value = activity
+        elif key == "interval":
+            value = interval
+        elif key == "owners":
+            value = field_value(section, key) or "none (found under the workspace)"
+        else:
+            value = field_value(section, key)
+        lines.append(row(index, label, value))
+    lines.extend([
+        f"  {'Workspace':<14}{roots}",
+        f"  {'Service unit':<14}{unit_state}",
+        f"  {'State':<14}{STATE}",
+        f"  {'Repos':<14}{REPOS}",
+        f"  {'Paused':<14}{PAUSED}",
+        f"  {'Log':<14}{LOG}",
         "",
-        "Change these with `sutest-bot setup`; this panel writes nothing.",
-    ]
+        "↑ ↓ chooses a field, Enter changes it, Esc cancels. Saved immediately.",
+        "The API key goes to the key file, never into the config.",
+    ])
+    return lines
 
 
 def key_present() -> bool:
@@ -419,6 +547,7 @@ def help_lines() -> list[str]:
         "  Home / End, g / G  first or last line",
         "  r                  read everything again",
         "  d                  run the live Doctor report",
+        "  ↑ ↓ then Enter      in Settings: choose a field and change it",
         "  w                  run one watcher pass now",
         "  a                  add a project (owner/name or a folder)",
         "  p                  pause or resume the selected project",
@@ -426,13 +555,13 @@ def help_lines() -> list[str]:
         "  s                  leave the dashboard and run `sutest-bot setup`",
         "  q, Esc             quit",
         "",
-        "The dashboard never edits the model settings: `sutest-bot setup` does.",
-        "Add, pause and remove go through `sutest-watch`, so the same files the",
-        "watcher reads are the ones written.",
+        "Settings are saved to the same config the reviewer reads; the API key goes",
+        "to the key file (mode 600), never into the config. Add, pause and remove go",
+        "through `sutest-watch`, so the files written are the ones the watcher reads.",
     ]
 
 
-def panel_lines(tab: str, state: dict, doctor: bool = True) -> list[str]:
+def panel_lines(tab: str, state: dict, doctor: bool = True, field: int = 0) -> list[str]:
     if tab == "Dashboard":
         return summary(state)
     if tab == "Projects":
@@ -467,7 +596,7 @@ def panel_lines(tab: str, state: dict, doctor: bool = True) -> list[str]:
     if tab == "Doctor":
         return doctor_report() if doctor else ["Run `sutest-bot doctor --check` for the live report."]
     if tab == "Settings":
-        return settings_lines()
+        return settings_lines(field)
     if tab == "Help":
         return help_lines()
     return []
@@ -600,7 +729,10 @@ def render(view: dict, width: int, height: int, colour: bool = True) -> str:
 
     prompt = view.get("prompt")
     if prompt:
-        footer = f" {prompt}{view.get('buffer', '')}"
+        buffer = str(view.get("buffer", ""))
+        if view.get("secret"):  # a key is typed but never drawn
+            buffer = "•" * len(buffer)
+        footer = f" {prompt}{buffer}"
     elif view.get("message"):
         footer = " " + str(view["message"])
     else:
@@ -620,7 +752,8 @@ def render(view: dict, width: int, height: int, colour: bool = True) -> str:
 
 
 def view_of(state: dict) -> dict:
-    view = {"panel": 0, "offset": 0, "selected": 0, "message": "", "prompt": None,
+    view = {"panel": 0, "offset": 0, "selected": 0, "field": 0, "message": "",
+            "prompt": None, "action": None, "editing": None, "secret": False,
             "buffer": "", "body": [], "state": state}
     return load(view)
 
@@ -628,10 +761,14 @@ def view_of(state: dict) -> dict:
 def load(view: dict) -> dict:
     """Read the panel the view points at, keeping the scroll inside it."""
     panel = PANELS[view["panel"]]
-    view["body"] = panel_lines(panel, view["state"])
+    view["field"] = max(0, min(int(view.get("field", 0)), len(EDITABLE) - 1))
+    view["body"] = panel_lines(panel, view["state"], field=view["field"])
     if panel == "Projects":
         rows = project_rows(detected_projects())
         view["selected"] = max(0, min(int(view.get("selected", 0)), max(0, len(rows) - 1)))
+    elif panel == "Settings":
+        # The arrows walk the fields, so the field has to stay on screen.
+        view["offset"] = max(0, min(view["offset"], view["field"] - 2))
     view["offset"] = max(0, min(int(view.get("offset", 0)), max(0, len(view["body"]) - 1)))
     return view
 
@@ -787,15 +924,25 @@ def apply_key(view: dict, key: str) -> dict:
     if prompt:
         if key == "escape":
             view["prompt"], view["buffer"] = None, ""
+            view["secret"], view["action"], view["editing"] = False, None, None
             view["message"] = "cancelled"
         elif key == "enter":
             entry = str(view.get("buffer", "")).strip()
+            action = view.get("action") or "add"
+            editing = view.get("editing")
             view["prompt"], view["buffer"] = None, ""
-            if entry:
+            view["secret"], view["action"], view["editing"] = False, None, None
+            if action == "setting" and editing:
+                try:
+                    view["message"] = save_setting(editing[0], editing[1], entry)
+                except ValueError as error:
+                    view["message"] = f"not saved: {error}"
+                load(view)
+            elif entry:
                 ok, detail = watcher("add", entry)
                 view["message"] = ("added " if ok else "could not add: ") + detail
                 _CACHE.clear()
-            load(view)
+                load(view)
         elif key == "backspace":
             view["buffer"] = str(view.get("buffer", ""))[:-1]
         elif len(key) == 1 and key.isprintable():
@@ -803,7 +950,7 @@ def apply_key(view: dict, key: str) -> dict:
         return view
 
     view["message"] = ""
-    if key in ("q", "ctrl-c"):
+    if key in ("q", "escape", "ctrl-c"):
         view["quit"] = True
     elif key in ("right", "tab"):
         set_panel(view["panel"] + 1)
@@ -811,6 +958,19 @@ def apply_key(view: dict, key: str) -> dict:
         set_panel(view["panel"] - 1)
     elif len(key) == 1 and key in "12345678":
         set_panel(int(key) - 1)
+    elif view["panel"] == SETTINGS_PANEL and key in ("down", "j"):
+        view["field"] = min(len(EDITABLE) - 1, view.get("field", 0) + 1)
+        load(view)
+    elif view["panel"] == SETTINGS_PANEL and key in ("up", "k"):
+        view["field"] = max(0, view.get("field", 0) - 1)
+        load(view)
+    elif view["panel"] == SETTINGS_PANEL and key == "enter":
+        label, section, field_key, ask, _parse = EDITABLE[view.get("field", 0)]
+        view["prompt"] = f"{ask}: "
+        view["buffer"] = "" if section == "key" else field_value(section, field_key)
+        view["action"] = "setting"
+        view["editing"] = (section, field_key)
+        view["secret"] = section == "key"
     elif key in ("down", "j"):
         view["offset"] = view.get("offset", 0) + 1
     elif key in ("up", "k"):
@@ -844,6 +1004,7 @@ def apply_key(view: dict, key: str) -> dict:
     elif key == "a":
         view["prompt"] = "add a project (owner/name or folder): "
         view["buffer"] = ""
+        view["action"] = "add"
     elif key == "p":
         rows = project_rows(detected_projects())
         if view["panel"] == PROJECTS_PANEL and rows:
