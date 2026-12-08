@@ -170,9 +170,30 @@ def log(message: str) -> None:
         print(f"{stamp} {message.encode('ascii', 'replace').decode('ascii')}", flush=True)
 
 
+# Where an installer puts gh when the PATH this process inherited has not caught up.
+GH_INSTALL_PATHS = (
+    r"C:\Program Files\GitHub CLI\gh.exe",
+    "/opt/homebrew/bin/gh",
+    "/usr/local/bin/gh",
+    "/usr/bin/gh",
+)
+
+
+def _gh_binary() -> str:
+    """The gh executable: PATH first, then where an installer just put it."""
+    found = shutil.which("gh")
+    if found:
+        return found
+    for candidate in GH_INSTALL_PATHS:
+        path = Path(os.path.expandvars(candidate))
+        if path.is_file():
+            return str(path)
+    return ""
+
+
 def gh(*args: str) -> str:
     try:
-        proc = subprocess.run(["gh", *args], capture_output=True, text=True)
+        proc = subprocess.run([_gh_binary() or "gh", *args], capture_output=True, text=True)
     except OSError as error:  # gh is not installed, or not on PATH
         log(f"gh is not available: {error}")
         return ""

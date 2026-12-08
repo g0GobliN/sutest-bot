@@ -2018,5 +2018,112 @@ class FirstRun(unittest.TestCase):
         self.assertIn("cli.github.com", str(caught.exception))
 
 
+class GitHubCliInstall(unittest.TestCase):
+    """setup offers to install gh, and only runs what this machine can drive."""
+
+    def test_windows_uses_winget_when_it_is_there(self):
+        command = prcheck.gh_install_command(
+            platform="windows",
+            which=lambda name: "C:/winget.exe" if name == "winget" else None)
+        self.assertEqual(command[:4], ["winget", "install", "--id", "GitHub.cli"])
+        self.assertIn("--accept-package-agreements", command)
+
+    def test_windows_offers_no_command_without_a_package_manager(self):
+        self.assertEqual(
+            prcheck.gh_install_command(platform="windows", which=lambda name: None), [])
+
+    def test_macos_uses_homebrew(self):
+        self.assertEqual(
+            prcheck.gh_install_command(
+                platform="macos",
+                which=lambda name: "/opt/homebrew/bin/brew" if name == "brew" else None),
+            ["brew", "install", "gh"])
+
+    def test_linux_never_sits_on_a_password_prompt(self):
+        apt = lambda name: "/usr/bin/apt-get" if name == "apt-get" else None
+        self.assertEqual(prcheck.gh_install_command(platform="linux", which=apt), [])
+        self.assertEqual(
+            prcheck.gh_install_command(platform="linux", which=apt, can_elevate=True),
+            ["sudo", "apt-get", "install", "-y", "gh"])
+        self.assertEqual(
+            prcheck.gh_install_command(platform="linux", which=apt, is_root=True),
+            ["apt-get", "install", "-y", "gh"])
+
+    def test_the_manual_hint_matches_the_platform(self):
+        self.assertIn("winget", prcheck.gh_install_hint(platform="windows"))
+        self.assertIn("brew", prcheck.gh_install_hint(platform="macos"))
+
+    def test_a_missing_gh_points_at_setup(self):
+        with mock.patch.object(prcheck, "_gh_binary", return_value=""):
+            state = prcheck._gh_check()
+        self.assertEqual(state.status, prcheck.FAIL)
+        self.assertIn("setup", state.detail)
+
+    def test_a_binary_left_by_an_installer_needs_no_new_shell(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "gh.exe"
+            fake.write_text("", encoding="utf-8")
+            with mock.patch.object(prcheck.shutil, "which", return_value=None), \
+                    mock.patch.object(prcheck, "GH_INSTALL_PATHS", (str(fake),)):
+                self.assertEqual(prcheck._gh_binary(), str(fake))
+        with mock.patch.object(prcheck.shutil, "which", return_value=None), \
+                mock.patch.object(prcheck, "GH_INSTALL_PATHS", ()):
+            self.assertEqual(prcheck._gh_binary(), "")
+
+    def test_setup_asks_then_rechecks_instead_of_just_failing(self):
+        out = io.StringIO()
+        checks = [prcheck.Diagnosis("GitHub CLI", prcheck.FAIL, "not installed; x"),
+                  prcheck.Diagnosis("GitHub CLI", prcheck.PASS,
+                                    "installed and authenticated")]
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(prcheck, "config_path",
+                                   return_value=Path(tmp) / "config.json"), \
+                    mock.patch.object(prcheck, "_gh_check", side_effect=checks), \
+                    mock.patch.object(prcheck, "_confirm", return_value=True) as asked, \
+                    mock.patch.object(prcheck, "install_gh",
+                                      return_value=(True, "gh 2.0 — next: `gh auth login`")) as installed, \
+                    mock.patch.object(prcheck, "_ask", return_value=""), \
+                    mock.patch.object(prcheck.getpass, "getpass", return_value=""), \
+                    mock.patch.object(prcheck, "gh_login", return_value=""), \
+                    mock.patch.object(prcheck, "install_service",
+                                      return_value=("manual", "x")), \
+                    mock.patch.object(prcheck.sys, "stdin", mock.MagicMock()), \
+                    contextlib.redirect_stdout(out):
+                code = prcheck.setup_main(["--dry-run"])
+        self.assertTrue(asked.called, "setup has to ask before installing anything")
+        self.assertEqual(code, 0, "a plan that installs nothing is not a failure")
+        installed.assert_called_once()
+        self.assertIn("GitHub CLI install:", out.getvalue())
+
+    def test_setup_rechecks_after_a_real_install(self):
+        out = io.StringIO()
+        checks = [prcheck.Diagnosis("GitHub CLI", prcheck.FAIL, "not installed; x"),
+                  prcheck.Diagnosis("GitHub CLI", prcheck.PASS,
+                                    "installed and authenticated")]
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(prcheck, "config_path",
+                                   return_value=Path(tmp) / "config.json"), \
+                    mock.patch.object(prcheck, "_gh_check", side_effect=checks) as checked, \
+                    mock.patch.object(prcheck, "_confirm", return_value=True), \
+                    mock.patch.object(prcheck, "install_gh", return_value=(True, "gh 2.0")), \
+                    mock.patch.object(prcheck, "_ask", return_value=""), \
+                    mock.patch.object(prcheck.getpass, "getpass", return_value=""), \
+                    mock.patch.object(prcheck, "gh_login", return_value=""), \
+                    mock.patch.object(prcheck, "install_service",
+                                      return_value=("manual", "x")), \
+                    mock.patch.object(prcheck.sys, "stdin", mock.MagicMock()), \
+                    contextlib.redirect_stdout(out):
+                code = prcheck.setup_main([])
+        self.assertEqual(checked.call_count, 2, "the status is read again after installing")
+        self.assertIn("installed and authenticated", out.getvalue())
+        self.assertEqual(code, 0)
+
+    def test_install_gh_reports_a_refusal_instead_of_raising(self):
+        with mock.patch.object(prcheck, "gh_install_command", return_value=[]):
+            ok, detail = prcheck.install_gh()
+        self.assertFalse(ok)
+        self.assertIn("install it yourself", detail)
+
+
 if __name__ == "__main__":
     unittest.main()

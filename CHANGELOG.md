@@ -4,6 +4,20 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `sutest-bot setup` offers to install the GitHub CLI when it is missing: it asks first,
+  then uses `winget` (Windows), `brew` (macOS) or the system package manager (Linux), and
+  re-checks the result so the wizard carries on instead of printing "install it from
+  cli.github.com". A privileged command is only run when it needs no password; otherwise
+  the exact line to paste is printed. `--install-gh` does the same without asking.
+- All three commands now find `gh` where an installer just put it
+  (`C:\Program Files\GitHub CLI\gh.exe`, `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`)
+  when the PATH this process inherited has not caught up, so a fresh install works
+  without reopening the shell.
+
 ## [0.1.3] - 2026-12-08
 
 ### Fixed
