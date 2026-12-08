@@ -309,26 +309,51 @@ reads `bug, ready-for-agent, area:tests` instead of a lone status label.
 
 ## Dashboard
 
-`sutest-tui` reads the same state and writes nothing. Panels: **Dashboard** (service,
-counts, paths), **Projects** (pinned, paused, detected), **Reviews** (repository, PR,
-reviewed head), **Issues** (triaged issues), **Activity** (the watcher log),
-**Settings** (provider, model, key presence, interval, paths) and **Doctor**. Keys: `q`
-quit, `j`/`k` scroll, `g`/`G`, Tab/arrows and `1`–`7` for a panel, `r` refresh.
+`sutest-tui` is the window on all of it, and the same screen on Linux and Windows —
+it is drawn with ANSI escapes rather than `curses`, so it does not need a module
+Windows Python does not ship.
 
 ```text
-== Dashboard ==
-Sutra Bot Review — Your projects. Always reviewed.
-
-Service      active
-Projects     3 registered, 1 paused
-Reviewed     40 head(s)
-Triaged      54 issue(s)
-
-== Projects ==
-owner/one        pinned
-owner/two        paused
-owner/three      detected
+┌ SUTEST BOT — terminal dashboard                                                          ┐
+│  Your projects. Always reviewed.                                                         │
+│  gh ok   model key set   owners g0GobliN   3 pinned   0 paused                          │
+├────────────────────┼─────────────────────────────────────────────────────────────────────┤
+│ PANELS             │ Dashboard                                                           │
+│                    │ ─────────────────────────────────────────────────────────────────── │
+│▸1. Dashboard       │ Service      active                                                 │
+│ 2. Projects        │ Projects     3 registered, 0 paused                                 │
+│ 3. Reviews         │ Reviewed     40 head(s)                                             │
+│ 4. Issues          │ Triaged      54 issue(s)                                            │
+│ 5. Activity        │                                                                     │
+│ 6. Settings        │ Press ? for every key, 1-7 or Tab to change panel, q to quit.        │
+│ 7. Doctor          │                                                                     │
+│ 8. Help            │                                                                     │
+├────────────────────┴─────────────────────────────────────────────────────────────────────┤
+│ ↑↓ scroll  ·  Tab panel  ·  r refresh  ·  d doctor  ·  w run once  ·  a add  ·  ? keys  │
+└──────────────────────────────────────────────────────────────────────────────────────────┘
 ```
+
+Panels: **Dashboard**, **Projects**, **Reviews**, **Issues**, **Activity**, **Settings**,
+**Doctor** (the live report, run on demand) and **Help**. The keys are the same on both
+platforms:
+
+| Key | What it does |
+|---|---|
+| `1`–`8`, Tab, ← → | change panel |
+| ↑ ↓, `j`/`k`, PgUp/PgDn, `g`/`G` | scroll |
+| `r` | read everything again |
+| `d` | run the live Doctor report |
+| `w` | run one watcher pass now |
+| `a` | add a project (owner/name or a folder) |
+| `p` / `x` | pause or resume, or stop watching, the selected project |
+| `s` | leave the dashboard and run `sutest-bot setup` |
+| `?` | the key list |
+| `q`, Esc | quit |
+
+It never edits the model settings — `sutest-bot setup` owns those. Add, pause and remove
+go through `sutest-watch`, so the files written are the ones the watcher reads. When
+nothing is configured yet the Dashboard says what is still missing instead of showing an
+empty table, and a narrow window drops the key hints rather than cutting the frame.
 
 ---
 

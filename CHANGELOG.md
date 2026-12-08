@@ -6,6 +6,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `sutest-tui` is a real dashboard on every platform. Windows Python ships no curses
+  module, so the interactive screen was unavailable there and the command fell back to
+  a wall of text. The screen is now drawn with ANSI escapes and keys are read with
+  msvcrt on Windows and termios elsewhere, so Linux and Windows show the same frame:
+  a bordered layout, a panel list that marks where you are, a status line (gh, model
+  key, owners, pinned and paused counts) and a footer of keys that never pushes the
+  frame off the window. Panels gained Help and a live Doctor, and the dashboard can act:
+  run a watcher pass, run the doctor, add a project, pause, resume or remove the selected
+  one, and hand over to `sutest-bot setup`. Those writes go through `sutest-watch`, so
+  the files written are the ones the watcher reads.
+
 ### Added
 
 - `sutest-bot setup` offers to install the GitHub CLI when it is missing: it asks first,
