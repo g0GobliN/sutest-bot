@@ -448,17 +448,17 @@ def short_path(value) -> str:
     """
     text = str(value)
     flat = text.replace("\\", "/")
-    home = str(HOME)
+    wide = str(HOME).replace("\\", "/").rstrip("/")
+    if not wide:
+        return text
     separator = "\\" if "\\" in text and "/" not in text else "/"
-    for base in {home, home.replace("\\", "/"), home.replace("/", "\\")}:
-        wide = base.replace("\\", "/").rstrip("/")
-        if not wide:
-            continue
-        if flat == wide:
-            return "~"
-        if flat.startswith(wide + "/"):
-            tail = flat[len(wide) + 1:]
-            return "~" + separator + (tail.replace("/", separator) if separator == "\\" else tail)
+    if flat == wide:
+        return "~"
+    if flat.startswith(wide + "/"):
+        tail = flat[len(wide) + 1:]
+        # Always rebuild with the chosen separator, so a backslash path whose tail
+        # happens to contain `/` does not come back with both spellings.
+        return "~" + separator + tail.replace("/", separator)
     return text
 
 
