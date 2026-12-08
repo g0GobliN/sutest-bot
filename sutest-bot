@@ -2104,7 +2104,13 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
         })
         if not fixed:
             if _states_no_defect(item["problem"], item["fix"]):
-                print(f"dropped a carried finding whose fix asks for nothing: "
+                # Keep it at a severity that does not block. The finding and its
+                # full fix text stay in the table, so nothing is lost and nothing
+                # is silently dropped; the author still reads it.
+                report.add(LOW, item["where"],
+                           "[the fix says no change is needed] " + item["problem"],
+                           item["fix"])
+                print(f"a carried finding whose fix asks for nothing is LOW: "
                       f"{item['where']}", file=sys.stderr)
                 continue
             # A thread belongs to the round that first reported the finding. From
@@ -2157,8 +2163,13 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
                     "problem": "[no repro: unproven] " + item["problem"]}
             key = item["where"] + "|" + item["problem"]
         if _states_no_defect(item["problem"], item["fix"]):
-            print(f"dropped a finding whose fix asks for nothing: {item['where']}",
-                  file=sys.stderr)
+            # Same rule for a new finding: full text, LOW severity, still a finding.
+            report.add(LOW, item["where"],
+                       "[the fix says no change is needed] " + item["problem"],
+                       item["fix"])
+            seen.add(key)
+            print(f"a finding whose fix asks for nothing is LOW: "
+                  f"{item['where']}", file=sys.stderr)
             continue
         seen.add(key)
         report.add(item["severity"], item["where"], item["problem"], item["fix"])
@@ -2175,28 +2186,53 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
           + (f" · {summary}" if summary else ""), file=sys.stderr)
 
 
-NO_DEFECT = re.compile(
-    r"^\W*(?:"
-    r"no (?:change|fix|action) (?:is )?(?:needed|required|necessary)"
-    r"|no (?:bug|defect)(?: here)?"
-    r"|no finding"
+# A finding whose own fix column says there is nothing to change must not block a
+# pull request on its own contradiction (issue #50).
+#
+# The verdict only has to come first:
+#
+#   "No change needed; this finding is not reproducible against the current code."
+#
+# The old pattern required the verdict to be the entire cell, so that sentence
+# reached the report as a HIGH and blocked a merge.
+#
+# What this does NOT do: decide whether the tail is a reason or an instruction by
+# parsing English. Twenty-two rounds did that and each produced a sentence the
+# previous round had not taught it. A wrong answer here is not silent either way:
+# a contradictory finding is reported as a visible advisory instead of a blocker
+# (see the call sites), so a real fix that this mislabels still reaches the author.
+_VERDICT_OPENERS = (
+    # A qualifier window covers "No real/further/code change needed" without an
+    # adjective list that each round has to extend.
+    # A closed adjective set: a wildcard window could read a real fix as a verdict,
+    # and a missing adjective only makes the cell block (the safe direction).
+    r"no (?:(?:further|code|other|more|additional|functional|real|actual|"
+    r"substantive|genuine)\s+){0,3}"
+    r"(?:changes?|fix(?:es)?|actions?) (?:is |are )?(?:needed|required|necessary)"
+    # "No further work is required" is the same verdict with a different noun.
+    r"|no (?:further|more|additional|other)?\s*(?:work|changes?)\s+(?:is |are )?(?:needed|required|necessary)"
+    r"|no (?:bugs?|defects?|findings?)(?: here)?(?=\s*(?:[.;,:!?)]|$))"
     r"|not a (?:finding|defect)"
     r"|nothing to (?:fix|change)"
     r"|n/?a\b"
-    r")"
-    r"(?:[.;,]\s*(?:re-?verify|confirm|double-check)\b[^.;]*)?"
-    r"[.\s]*$",
-    re.IGNORECASE)
-
+)
+_VERDICT = re.compile(r"^\W*(?:" + _VERDICT_OPENERS + r")(?![A-Za-z])", re.IGNORECASE)
 
 def _states_no_defect(problem: str, fix: str) -> bool:
-    """True when a finding's own text says there is nothing to change.
+    """True when a finding's own fix column opens with a no-defect verdict.
 
-    A reviewer that argues a line is fine and then files it as a finding blocks the
-    pull request on its own contradiction. Only the fix column can excuse it: the
-    problem column may explain a real defect before it argues the line is safe.
+    Only the fix column counts: the problem column may explain a real defect before
+    it argues the line is safe.
+
+    The tail is *not* classified. Whether "No change needed; add the check" is a
+    reason or an instruction is not decidable by word lists -- every round taught
+    the list one more sentence and the next round produced another, and the last
+    two rounds demanded opposite behaviour for the same sentence. A contradictory
+    cell is therefore downgraded to a visible advisory and never dropped, so the
+    worst case is that the author reads a note instead of a blocker. Nothing is
+    lost, and there is no list to grow.
     """
-    return bool(NO_DEFECT.search(fix or ""))
+    return bool(_VERDICT.match((fix or "").strip()))
 
 
 def dedupe_findings(findings: list[Finding]) -> list[Finding]:
