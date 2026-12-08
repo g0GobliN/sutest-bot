@@ -1,7 +1,10 @@
 """Tests for the dashboard's data layer; the curses drawing itself is not tested."""
 
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
+import json
 import sys
 import tempfile
 import unittest
@@ -142,9 +145,11 @@ class Panels(unittest.TestCase):
             (home / ".dsh").mkdir()
             credentials = home / ".dsh/.credentials.yaml"
             config = home / "config.json"
-            config.write_text(
-                '{"provider": {"key_env": "SUTEST_TEST_KEY", '
-                f'"key_file": "{credentials}"}}}}', encoding="utf-8")
+            # json.dumps, not an f-string: a Windows path in JSON needs escaped
+            # backslashes, and a raw one makes the config unreadable.
+            config.write_text(json.dumps({"provider": {
+                "key_env": "SUTEST_TEST_KEY",
+                "key_file": str(credentials)}}), encoding="utf-8")
             old = (tui.HOME, tui.CONFIG, tui.CREDENTIALS)
             tui.HOME, tui.CONFIG, tui.CREDENTIALS = home, config, home / "key"
             try:
@@ -171,6 +176,31 @@ class Panels(unittest.TestCase):
                 tui.CONFIG = old
         self.assertEqual(name, "MY_KEY")
         self.assertEqual(path, Path("~/.creds/keys.yaml").expanduser())
+
+
+class Tty(io.StringIO):
+    """A stream that claims to be a terminal, so main takes the interactive path."""
+
+    def isatty(self) -> bool:
+        return True
+
+
+class WithoutCurses(unittest.TestCase):
+    """The dashboard only reads state, so a platform without curses still gets it."""
+
+    def test_the_plain_panels_are_printed_and_the_reason_is_said(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            state.write_text("{}", encoding="utf-8")
+            out, err = Tty(), io.StringIO()
+            with mock.patch.object(tui, "STATE", state), \
+                    mock.patch.object(tui, "curses", None), \
+                    mock.patch.object(sys, "stdout", out), \
+                    mock.patch.object(sys, "stdin", Tty()), \
+                    mock.patch.object(sys, "stderr", err):
+                self.assertEqual(tui.main([]), 0)
+        self.assertIn("Dashboard", out.getvalue())
+        self.assertIn("curses", err.getvalue())
 
 
 if __name__ == "__main__":

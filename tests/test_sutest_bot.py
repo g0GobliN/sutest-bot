@@ -888,10 +888,12 @@ class DeletedByTheChange(unittest.TestCase):
         """Moved or reworded code is not answered code."""
         item = {"where": "a.py:10",
                 "problem": "the row says `the whole sentence that only exists before`"}
-        self.assertEqual(
-            prcheck._deleted_here(item, "o/r", "base1", "head1",
-                                  "diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n"
-                                  "@@ -1 +1 @@\n-old\n+new\n"), "")
+        # Both sides of the file are stubbed: the point is the settle rule, not gh.
+        with mock.patch.object(prcheck, "head_text", return_value=""):
+            self.assertEqual(
+                prcheck._deleted_here(item, "o/r", "base1", "head1",
+                                      "diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n"
+                                      "@@ -1 +1 @@\n-old\n+new\n"), "")
 
     def test_a_quoted_sentence_that_the_change_deletes_is_settled(self):
         item = {"where": "pr-check:2035",
@@ -1718,6 +1720,8 @@ class ConfigFiles(unittest.TestCase):
         self.assertEqual(prcheck.configured_key(provider), "stored")
 
     def test_a_world_readable_key_file_is_refused(self):
+        if os.name == "nt":
+            self.skipTest("Windows has no group and other permission bits to test")
         root = self.isolated()
         path = root / "key"
         path.write_text("stored\n", encoding="utf-8")
@@ -1730,7 +1734,11 @@ class ConfigFiles(unittest.TestCase):
         target.write_text("stored\n", encoding="utf-8")
         target.chmod(0o600)
         path = root / "key"
-        path.symlink_to(target)
+        try:
+            path.symlink_to(target)
+        except (OSError, NotImplementedError):
+            # Windows needs SeCreateSymbolicLinkPrivilege, or developer mode.
+            self.skipTest("this platform will not create a symlink without a privilege")
         self.assertEqual(prcheck.configured_key({"key_env": "NOPE", "key_file": ""}), "")
 
     def test_the_key_resolution_order_is_env_then_file_then_legacy(self):
@@ -1805,6 +1813,24 @@ class ConfigFiles(unittest.TestCase):
         self.assertEqual(workspace.get("owners"), [])
 
 
+class FirstRun(unittest.TestCase):
+    """A bare command, and a machine without gh, both have to say what to do."""
+
+    def test_no_arguments_names_the_ways_to_start(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(prcheck.main([]), 2)
+        text = out.getvalue()
+        self.assertIn("sutest-bot setup", text)
+        self.assertIn("sutest-bot doctor", text)
+        self.assertIn("--repo owner/name", text)
+
+    def test_a_missing_gh_is_named_instead_of_raised_raw(self):
+        with mock.patch.object(prcheck.subprocess, "run",
+                               side_effect=FileNotFoundError(2, "no gh")):
+            with self.assertRaises(prcheck.GhError) as caught:
+                prcheck.gh("pr", "view", "1")
+        self.assertIn("cli.github.com", str(caught.exception))
 
 
 if __name__ == "__main__":
