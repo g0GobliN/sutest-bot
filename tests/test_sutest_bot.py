@@ -700,6 +700,30 @@ class AManifestClaimComesWithItsCounterpart(unittest.TestCase):
     def test_no_repo_means_no_context(self):
         self.assertEqual(prcheck.referenced_files(self.DIFF, "", ""), "")
 
+    def test_one_manifest_never_borrows_anothers_package(self):
+        # Two crates in one diff: each may only fetch its own module-name.
+        diff = (
+            "diff --git a/rust/core-rs/pyproject.toml b/rust/core-rs/pyproject.toml\n"
+            "+++ b/rust/core-rs/pyproject.toml\n"
+            "+module-name = \"core_rs._native\"\n"
+            "diff --git a/rust/engine-rs/pyproject.toml b/rust/engine-rs/pyproject.toml\n"
+            "+++ b/rust/engine-rs/pyproject.toml\n"
+            "+module-name = \"engine_rs._native\"\n")
+        asked = []
+        with mock.patch.object(prcheck, "head_text",
+                               side_effect=lambda r, s, p: (asked.append(p), "x")[1]):
+            prcheck.referenced_files(diff, "o/r", "sha")
+        self.assertNotIn("rust/core-rs/python/engine_rs/__init__.py", asked)
+        self.assertNotIn("rust/engine-rs/python/core_rs/__init__.py", asked)
+        self.assertIn("rust/core-rs/python/core_rs/__init__.py", asked)
+        self.assertIn("rust/engine-rs/python/engine_rs/__init__.py", asked)
+
+    def test_the_context_is_bounded(self):
+        big = "x" * 50_000
+        with mock.patch.object(prcheck, "head_text", return_value=big):
+            text = prcheck.referenced_files(self.DIFF, "o/r", "sha")
+        self.assertLess(len(text), 9_000)
+
 
 class AnEmptyIncrementIsExplained(unittest.TestCase):
     """'no diff returned' was printed both for a failed call and for no change."""

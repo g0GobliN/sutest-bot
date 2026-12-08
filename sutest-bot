@@ -1432,7 +1432,8 @@ CITED_MAX_FILES = 8
 CITED_MAX_CHARS = 60_000
 
 
-def referenced_files(diff_text: str, repo: str, sha: str, limit: int = 2500) -> str:
+def referenced_files(diff_text: str, repo: str, sha: str,
+                     per_file: int = 2000, total: int = 8000) -> str:
     """The files a diff's own claims depend on, read from the head of the push.
 
     A diff of a manifest says `module-name = core_rs._native`; whether that is
@@ -1441,33 +1442,41 @@ def referenced_files(diff_text: str, repo: str, sha: str, limit: int = 2500) -> 
     "high" findings naming symbols the crate does not have, while the crate
     declares `#[pymodule] fn _native` and the package exists beside it.
 
-    The counterpart is fetched, never inferred: for a manifest, the crate's
-    `src/lib.rs`, its `Cargo.toml`, and the package directory its own
-    `module-name` names. Only text files are read, so a built `.so` is never
-    handed to the model as mojibake.
+    Each manifest is read on its own section of the diff, so one crate's
+    `module-name` is never attributed to another. Read from the head, never
+    inferred: for a manifest, its own directory's Cargo.toml and src/lib.rs, and
+    the package that its own `module-name` names. Text files only, so a built
+    `.so` is never handed to the model as mojibake, and the whole block is
+    bounded so this context cannot crowd out the diff it annotates.
     """
     if not repo or not sha:
         return ""
     text_suffix = (".rs", ".py", ".toml", ".cfg", ".ini", ".json", ".pyi", ".txt", ".md")
+    sections = re.split(r"(?m)^(?=diff --git )", diff_text)
     wanted: list[str] = []
-    for manifest in re.findall(r"^\+\+\+ b/(.+)$", diff_text, re.M):
-        if not manifest.endswith(("pyproject.toml", "Cargo.toml")):
+    for section in sections:
+        header = re.search(r"^\+\+\+ b/(.+)$", section, re.M)
+        if not header or not header.group(1).endswith(("pyproject.toml", "Cargo.toml")):
             continue
+        manifest = header.group(1)
         crate = manifest.rsplit("/", 1)[0]
         wanted.extend([f"{crate}/Cargo.toml", f"{crate}/src/lib.rs"])
-        for name in re.findall(r'module-name\s*=\s*"([A-Za-z_][\w.]*)"', diff_text):
-            package = name.split(".")[0]
-            wanted.append(f"{crate}/python/{package}/__init__.py")
+        # This crate's own module name, from this section alone.
+        for name in re.findall(r'module-name\s*=\s*"([A-Za-z_][\w.]*)"', section):
+            wanted.append(f"{crate}/python/{name.split('.')[0]}/__init__.py")
     out: list[str] = []
     seen: set[str] = set()
+    budget = total
     for path in wanted:
-        if len(out) >= 6 or path in seen or not path.endswith(text_suffix):
+        if budget <= 0 or path in seen or not path.endswith(text_suffix):
             continue
         seen.add(path)
         body = head_text(repo, sha, path)
         if not body.strip():
             continue
-        out.append(f"--- {path}\n{body[:limit]}")
+        take = body[:min(per_file, budget)]
+        budget -= len(take)
+        out.append(f"--- {path}\n{take}")
     if not out:
         return ""
     return ("\n\nThe head of the files these claims depend on. Check a claim against this "
