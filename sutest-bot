@@ -1913,8 +1913,8 @@ def model_prompt(pr: dict, previous: list[dict] | None, ci: str,
         "\"problem\": \"what is wrong\", \"fix\": \"the concrete change\", "
         "\"repro\": \"the exact input, state or line that shows the defect\"}]}. "
         "One finding is one or two sentences: name the defect and the line it is on, "
-        "not the reasoning that led you to it. A problem over 300 characters or a fix "
-        "over 200 is cut, so spend them on the claim. "
+        "not the reasoning that led you to it. A problem or repro over 300 characters, "
+        "or a fix over 200, is cut, so spend them on the claim. "
         "Every finding must carry a repro: the smallest input, request or code state that "
         "demonstrates the defect. A finding you cannot demonstrate is not a defect, so do not "
         "report one. Do not reason about what a regular expression or a control-flow path "
@@ -2400,18 +2400,17 @@ def _capped(findings: list[Finding]) -> list[Finding]:
     are buried between restatements of the same point. The cap keeps the worst
     and says below how many were left out, so nothing is lost silently.
     """
-    if len(findings) <= MODEL_MAX_FINDINGS:
-        return _drop_extra_lows(findings)
     ranked = sorted(findings, key=lambda f: (SEVERITY_ORDER.get(
         str(f.severity).lower(), len(SEVERITY_ORDER)), f.where))
     return _drop_extra_lows(ranked[:MODEL_MAX_FINDINGS])
 
 
 def _drop_extra_lows(findings: list[Finding]) -> list[Finding]:
-    """At most MODEL_MAX_LOW low findings, worst first; the prompt asked for it.
+    """At most MODEL_MAX_LOW low findings; the prompt asked for three.
 
     A round that returns nine lows was not enforcing its own instruction, and
-    nine advisory lines is the wall of text the cap exists to prevent.
+    nine advisory lines is the wall of text the cap exists to prevent. Blocking
+    findings are never dropped here, whatever their number.
     """
     lows = [f for f in findings if str(f.severity).lower() == LOW]
     if len(lows) <= MODEL_MAX_LOW:
@@ -2422,12 +2421,18 @@ def _drop_extra_lows(findings: list[Finding]) -> list[Finding]:
 
 def render(report: Report) -> str:
     pr = report.pr
-    before = len(dedupe_findings(report.findings))
-    report.findings = _capped(dedupe_findings(report.findings))
-    if len(report.findings) < before:
+    deduped = dedupe_findings(report.findings)
+    before = len(deduped)
+    report.findings = _capped(deduped)
+    left = before - len(report.findings)
+    if left:
+        # Say which cap was hit: a round over the total and a round over the low
+        # cap are different complaints, and a note naming the wrong one sends the
+        # reader looking for findings that were never there.
+        reason = (f"the {MODEL_MAX_FINDINGS}-finding cap" if before > MODEL_MAX_FINDINGS
+                  else f"the {MODEL_MAX_LOW}-low cap")
         report.notes.append(
-            f"{before - len(report.findings)} further finding(s) fell outside this "
-            f"round's {MODEL_MAX_FINDINGS}; the worst are listed above")
+            f"{left} further finding(s) fell outside {reason}; the worst are listed above")
     if report.verdict() == "PASS":
         return render_pass(report)
     out = [f"**BOT-REVIEW** · #{pr.get('number')} {pr.get('title')}", ""]
