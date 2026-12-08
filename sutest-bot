@@ -262,6 +262,31 @@ def _quote_gone(item: dict) -> bool:
     return bool(spans) and spans[0] not in current
 
 
+def _first_sentence(text: str, limit: int) -> str:
+    """The opening claim of a finding, so a prompt can name it without repeating it."""
+    text = " ".join(text.split())
+    match = re.search(r"[.!?](?:\s|$)", text)
+    if match and match.end() <= limit:
+        return text[:match.end()].strip()
+    return _shorten(text, limit)
+
+
+def _shorten(text: str, limit: int) -> str:
+    """The text cut at a sentence end, or at the limit, never mid-word.
+
+    A finding is a claim, not an essay: one round's problem cells ran to 1,553
+    characters, which is four times the defect and buries the finding beside it.
+    """
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    end = max(cut.rfind(". "), cut.rfind("; "), cut.rfind("? "))
+    if end > limit // 2:
+        return cut[:end + 1].strip()
+    space = cut.rfind(" ")
+    return (cut[:space] if space > limit // 2 else cut).rstrip(" ,;:") + "…"
+
+
 def _problem_key(problem: str) -> str:
     return re.sub(r"\W+", " ", problem).strip().lower()[:80]
 
@@ -1092,8 +1117,10 @@ MODEL_MAX_COMMENTS = 12  # third-party comments read in one round
 COMMENT_MAX_CHARS = 1200  # characters kept from one such comment
 MODEL_MAX_INCREMENT = 40_000  # characters of the fix diff handed to the model
 OWN_INLINE_HEADS = ("**blocker**", "**high**", "**medium**", "**low**")
-MODEL_MAX_FINDINGS = 12  # a thorough round beats a short one; the cap keeps it finite
+MODEL_MAX_FINDINGS = 8  # enough to cover a real round; twelve made a wall of text
+MODEL_MAX_LOW = 3  # the prompt already asks for three; ranking now enforces it
 MAX_INLINE = 6  # threads one round may open, so a round cannot flood the diff
+MAX_INLINE_TOTAL = 30  # threads the bot may ever open on one pull request
 
 
 def config_dir() -> pathlib.Path:
@@ -1885,6 +1912,9 @@ def model_prompt(pr: dict, previous: list[dict] | None, ci: str,
         "\"findings\": [{\"file\": \"path\", \"line\": 12, \"severity\": \"blocker|high|medium|low\", "
         "\"problem\": \"what is wrong\", \"fix\": \"the concrete change\", "
         "\"repro\": \"the exact input, state or line that shows the defect\"}]}. "
+        "One finding is one or two sentences: name the defect and the line it is on, "
+        "not the reasoning that led you to it. A problem over 300 characters or a fix "
+        "over 200 is cut, so spend them on the claim. "
         "Every finding must carry a repro: the smallest input, request or code state that "
         "demonstrates the defect. A finding you cannot demonstrate is not a defect, so do not "
         "report one. Do not reason about what a regular expression or a control-flow path "
@@ -1920,8 +1950,12 @@ def model_prompt(pr: dict, previous: list[dict] | None, ci: str,
             "pull request would merge still has the problem; start that finding's problem "
             "with the author's login. Do not repeat a comment the code fixes or refutes."
         )
+    # One sentence per previous finding: the model needs to recognise the claim
+    # it is answering, not to re-read it. Twelve carried problems of 600
+    # characters added 7.5 KB to every re-review prompt.
     listing = "\n".join(
-        f"{i}. [{item['severity']}] `{item['where']}` — {item['problem']}"
+        f"{i}. [{item['severity']}] `{item['where']}` — "
+        f"{_first_sentence(str(item['problem']), 160)}"
         for i, item in enumerate(previous, 1)
     )
     parts = [
@@ -1987,9 +2021,9 @@ def model_review(diff_text: str, pr: dict,
         findings.append({
             "severity": severity,
             "where": where,
-            "problem": str(item.get("problem") or "").strip(),
-            "fix": str(item.get("fix") or "").strip(),
-            "repro": str(item.get("repro") or "").strip(),
+            "problem": _shorten(str(item.get("problem") or "").strip(), 300),
+            "fix": _shorten(str(item.get("fix") or "").strip(), 200),
+            "repro": _shorten(str(item.get("repro") or "").strip(), 300),
         })
     resolved = []
     for item in parsed.get("resolved") or []:
@@ -2367,10 +2401,23 @@ def _capped(findings: list[Finding]) -> list[Finding]:
     and says below how many were left out, so nothing is lost silently.
     """
     if len(findings) <= MODEL_MAX_FINDINGS:
-        return findings
+        return _drop_extra_lows(findings)
     ranked = sorted(findings, key=lambda f: (SEVERITY_ORDER.get(
         str(f.severity).lower(), len(SEVERITY_ORDER)), f.where))
-    return ranked[:MODEL_MAX_FINDINGS]
+    return _drop_extra_lows(ranked[:MODEL_MAX_FINDINGS])
+
+
+def _drop_extra_lows(findings: list[Finding]) -> list[Finding]:
+    """At most MODEL_MAX_LOW low findings, worst first; the prompt asked for it.
+
+    A round that returns nine lows was not enforcing its own instruction, and
+    nine advisory lines is the wall of text the cap exists to prevent.
+    """
+    lows = [f for f in findings if str(f.severity).lower() == LOW]
+    if len(lows) <= MODEL_MAX_LOW:
+        return findings
+    keep = {id(f) for f in lows[:MODEL_MAX_LOW]}
+    return [f for f in findings if str(f.severity).lower() != LOW or id(f) in keep]
 
 
 def render(report: Report) -> str:
@@ -2434,15 +2481,35 @@ def render(report: Report) -> str:
     if report.carried:
         out.append("")
         out.append(f"**Previous round** — {report.carried_commit or 'the review before this one'}")
+        # A finding still present is already in the table above, with its fix:
+        # repeating it here made 45% of a review body a copy of the section
+        # before it. Only what the table cannot show is listed -- what got
+        # fixed, and what this round could not judge.
+        # A finding still present is already in the table above, with its fix:
+        # repeating it here made 45% of a review body a copy of the section
+        # before it. Only what the table cannot show is listed -- what got
+        # fixed, and what this round could not judge.
+        in_table = {_problem_key(f.problem) for f in report.findings}
         seen_carried: set[tuple[str, str]] = set()
+        hidden = 0
         for item in report.carried:
             key = (str(item.get("where")), _problem_key(str(item.get("problem") or "")))
             if key in seen_carried:
                 continue
             seen_carried.add(key)
+            problem = str(item.get("problem") or "")
+            shown = (_problem_key(problem) in in_table
+                     or _problem_key("[the fix says no change is needed] "
+                                     + problem) in in_table)
+            if item["status"] == "still present" and shown:
+                hidden += 1
+                continue
             mark = {"fixed": "✅", "still present": "❌"}.get(item["status"], "•")
-            reason = f" — {item['reason']}" if item.get("reason") else ""
-            out.append(f"- {mark} `{item['where']}` — {item['problem']}{reason}")
+            reason = f" — {_first_sentence(item['reason'], 120)}" if item.get("reason") else ""
+            out.append(f"- {mark} `{item['where']}` — "
+                       f"{_first_sentence(str(item['problem']), 200)}{reason}")
+        if hidden:
+            out.append(f"- {hidden} finding(s) still present, listed above")
 
     logs = failed_log_excerpt(report)
     if logs:
@@ -3768,9 +3835,15 @@ def inline_comments(
     posted_bodies = {(str(item.get("path") or ""), _body_key(item["body"]))
                      for item in posted}
     comments: list[tuple[Finding, dict]] = []
+    # A pull request nobody converges on used to collect more than seventy
+    # threads, one per finding per round. Past this budget a new finding is
+    # still in the table; the diff stops growing comments.
+    budget = MAX_INLINE_TOTAL - len({_comment_key(str(p.get("path") or ""),
+                                                  p.get("line"), p["body"])
+                                     for p in posted})
     seen: set[str] = set()
     for finding in report.findings:
-        if len(comments) >= MAX_INLINE:
+        if len(comments) >= min(MAX_INLINE, max(budget, 0)):
             # The cap bounds one post. The findings past it are not threaded, which
             # is correct: they were never posted, so a later round may still file
             # one. `continue` here read as "skip this one" but ran for every
