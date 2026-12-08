@@ -736,8 +736,8 @@ class AnEmptyIncrementIsExplained(unittest.TestCase):
         with mock.patch.object(prcheck, "gh", return_value="diff"), \
                 mock.patch.object(prcheck, "head_text", return_value=""), \
                 mock.patch.object(prcheck, "trim_diff", side_effect=lambda t, *a, **k: t), \
-                mock.patch.object(prcheck, "changes_since", return_value=""), \
-                mock.patch.object(prcheck, "_compare_failed", return_value=failed), \
+                mock.patch.object(prcheck, "changes_since",
+                                  return_value=("", failed)), \
                 mock.patch.object(prcheck, "model_review",
                                   return_value=("s", [item], [], "")):
             prcheck.review_with_model(report, [], "o/r", "1", "head", "prev", [], "", "")
@@ -921,9 +921,24 @@ class Prompt(unittest.TestCase):
 
 class Increment(unittest.TestCase):
     def test_same_or_missing_commit_has_no_increment(self):
-        self.assertEqual(prcheck.changes_since("o/r", "", "abc"), "")
-        self.assertEqual(prcheck.changes_since("o/r", "abc", "abc"), "")
-        self.assertEqual(prcheck.changes_since("", "abc", "def"), "")
+        self.assertEqual(prcheck.changes_since("o/r", "", "abc"), ("", False))
+        self.assertEqual(prcheck.changes_since("o/r", "abc", "abc"), ("", False))
+        self.assertEqual(prcheck.changes_since("", "abc", "def"), ("", False))
+
+    def test_a_failed_call_is_reported_not_hidden(self):
+        # A non-zero exit and a timeout both mean "we could not tell", which the
+        # caller must not print as "nothing changed".
+        with mock.patch.object(prcheck.subprocess, "run",
+                               side_effect=OSError("no gh")):
+            self.assertEqual(prcheck.changes_since("o/r", "a", "b"), ("", True))
+        failed = mock.Mock(returncode=1, stdout="", stderr="")
+        with mock.patch.object(prcheck.subprocess, "run", return_value=failed):
+            self.assertEqual(prcheck.changes_since("o/r", "a", "b"), ("", True))
+        ok = mock.Mock(returncode=0, stdout="diff --git a/x b/x\n", stderr="")
+        with mock.patch.object(prcheck.subprocess, "run", return_value=ok):
+            diff, failed_flag = prcheck.changes_since("o/r", "a", "b")
+        self.assertTrue(diff.startswith("diff --git"))
+        self.assertFalse(failed_flag)
 
 
 class PassMentionsComments(unittest.TestCase):
@@ -1092,7 +1107,7 @@ class NewFindingsAreSettledToo(unittest.TestCase):
                 mock.patch.object(prcheck, "trim_diff", side_effect=lambda t, *a, **k: t), \
                 mock.patch.object(prcheck, "model_review",
                                   return_value=("s", [item], [], "")), \
-                mock.patch.object(prcheck, "changes_since", return_value=""):
+                mock.patch.object(prcheck, "changes_since", return_value=("", False)):
             report = self.report()
             prcheck.review_with_model(report, [], "o/r", "12", "head", "prev",
                                       [], "", "")
@@ -1113,7 +1128,7 @@ class NewFindingsAreSettledToo(unittest.TestCase):
                 mock.patch.object(prcheck, "trim_diff", side_effect=lambda t, *a, **k: t), \
                 mock.patch.object(prcheck, "model_review",
                                   return_value=("s", [item], [], "")), \
-                mock.patch.object(prcheck, "changes_since", return_value=""):
+                mock.patch.object(prcheck, "changes_since", return_value=("", False)):
             prcheck.review_with_model(report, [], "o/r", "12", "head", "prev",
                                       [], "", "")
         self.assertEqual(report.findings, [])
@@ -1133,7 +1148,7 @@ class UnsubstantiatedFindings(unittest.TestCase):
                 mock.patch.object(prcheck, "trim_diff", side_effect=lambda t, *a, **k: t), \
                 mock.patch.object(prcheck, "model_review",
                                   return_value=("s", [item], [], "")), \
-                mock.patch.object(prcheck, "changes_since", return_value=""):
+                mock.patch.object(prcheck, "changes_since", return_value=("", False)):
             report = self.report()
             prcheck.review_with_model(report, [], "o/r", "12", "head", "prev", [], "", "")
         return report
@@ -1176,7 +1191,7 @@ class OneAdvisoryPerFinding(unittest.TestCase):
         with mock.patch.object(prcheck, "gh", return_value="diff"), \
                 mock.patch.object(prcheck, "head_text", return_value=""), \
                 mock.patch.object(prcheck, "trim_diff", side_effect=lambda t, *a, **k: t), \
-                mock.patch.object(prcheck, "changes_since", return_value=""), \
+                mock.patch.object(prcheck, "changes_since", return_value=("", False)), \
                 mock.patch.object(prcheck, "model_review",
                                   return_value=("s", [item], [], "")):
             prcheck.review_with_model(report, [item], "o/r", "12", "head", "prev",
