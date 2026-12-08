@@ -16,6 +16,7 @@ are printed with a note: the dashboard is a reader, so the data is still there.
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
 import os
 import re
@@ -40,12 +41,30 @@ def _utf8_console() -> None:
     if os.name == "nt":
         try:
             import ctypes
-            ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+            kernel32 = ctypes.windll.kernel32
+            previous = kernel32.GetConsoleOutputCP()
+            # The code page belongs to the console, not to this process, and it
+            # outlives it: a shell handed back a code page it did not set draws
+            # its next prompt over what is already on screen. Change it only when
+            # it is not UTF-8, and put it back on the way out.
+            if previous and previous != 65001:
+                sys.stdout.flush()
+                if kernel32.SetConsoleOutputCP(65001):
+                    atexit.register(lambda page=previous: _put_code_page(page))
         except Exception:  # no console attached, or no kernel32 to ask
             pass
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, ValueError):
+        pass
+
+
+def _put_code_page(page: int) -> None:
+    """Give the console back the code page this process found."""
+    try:
+        import ctypes
+        ctypes.windll.kernel32.SetConsoleOutputCP(page)
+    except Exception:  # the console closed before it ran
         pass
 
 
@@ -243,12 +262,17 @@ def settings_lines() -> list[str]:
     discovery = "on" if workspace.get("discovery", True) else "off"
     unit = HOME / ".config/systemd/user/sutest-watch.service"
     interval = f"{int(workspace.get('interval') or 120)}s"
-    try:
-        match = re.search(r"--interval\s+(\d+)", unit.read_text(encoding="utf-8"))
-        interval = f"{match.group(1)}s" if match else interval
-        unit_state = str(unit)
-    except OSError:
-        unit_state = f"not installed ({unit})"
+    if os.name == "nt":
+        # There is no user service manager here, so a missing systemd unit is not
+        # a missing install: it is the wrong question to ask on Windows.
+        unit_state = "none (no user service on Windows; run sutest-watch)"
+    else:
+        try:
+            match = re.search(r"--interval\s+(\d+)", unit.read_text(encoding="utf-8"))
+            interval = f"{match.group(1)}s" if match else interval
+            unit_state = str(unit)
+        except OSError:
+            unit_state = f"not installed ({unit})"
     return [
         f"Provider      {provider.get('name')}",
         f"Interface     {provider.get('interface')}",
