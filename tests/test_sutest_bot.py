@@ -674,6 +674,18 @@ class InlineThreadsHaveABudget(unittest.TestCase):
              mock.patch.object(prcheck, "own_inline_comments", lambda repo, num: existing):
             self.assertEqual(prcheck.inline_comments(report, "o/r", "1"), [])
 
+    def test_a_pull_request_near_the_budget_gets_only_what_is_left(self):
+        # Twenty-nine threads posted, one slot left: the round may open one.
+        report = prcheck.Report({"number": 1, "title": "t", "base": {"sha": "x"}})
+        for n in range(5):
+            report.add("high", f"a.py:{n}", f"problem {n}", "fix")
+        existing = [{"path": "a.py", "line": n, "body": f"old {n}"}
+                    for n in range(prcheck.MAX_INLINE_TOTAL - 1)]
+        with mock.patch.object(prcheck, "changed_lines",
+                               lambda r: {"a.py": set(range(10))}), \
+             mock.patch.object(prcheck, "own_inline_comments", lambda repo, num: existing):
+            self.assertEqual(len(prcheck.inline_comments(report, "o/r", "1")), 1)
+
     def test_the_remaining_budget_is_respected(self):
         report = prcheck.Report({"number": 1, "title": "t", "base": {"sha": "x"}})
         for n in range(5):

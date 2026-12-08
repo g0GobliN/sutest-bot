@@ -2485,10 +2485,6 @@ def render(report: Report) -> str:
         # repeating it here made 45% of a review body a copy of the section
         # before it. Only what the table cannot show is listed -- what got
         # fixed, and what this round could not judge.
-        # A finding still present is already in the table above, with its fix:
-        # repeating it here made 45% of a review body a copy of the section
-        # before it. Only what the table cannot show is listed -- what got
-        # fixed, and what this round could not judge.
         in_table = {_problem_key(f.problem) for f in report.findings}
         seen_carried: set[tuple[str, str]] = set()
         hidden = 0
@@ -3843,6 +3839,8 @@ def inline_comments(
                                      for p in posted})
     seen: set[str] = set()
     for finding in report.findings:
+        # `budget` is the threads this pull request has left in total, so this
+        # round may open that many and no more: a PR with 29 threads gets one.
         if len(comments) >= min(MAX_INLINE, max(budget, 0)):
             # The cap bounds one post. The findings past it are not threaded, which
             # is correct: they were never posted, so a later round may still file
