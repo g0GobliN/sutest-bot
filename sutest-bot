@@ -498,7 +498,7 @@ def review_diff(report: Report) -> None:
             line += 1
 
     tests_touched = any("test" in p for p, _, _ in added)
-    source_touched = [p for p, _, _ in added if not any(k in p for k in ("test", ".md", ".yml", ".yaml", "docs/"))]
+    source_touched = [p for p, _, _ in added if is_source_path(p)]
     for path, _, line in added:
         if SECRET.search(line):
             report.add(BLOCK, f"{path}", "looks like a committed credential", "remove it and rotate the secret")
@@ -807,6 +807,28 @@ def current_status(repo: str, sha: str) -> str:
 
 
 CODE_SUFFIX = {".py": "python", ".js": "js", ".mjs": "js", ".cjs": "js", ".ts": "ts", ".tsx": "ts", ".jsx": "js"}
+# Files that carry behaviour, and files that only configure a build or a tool.
+# One list, because two definitions of "source" produced a report that called a
+# packaging-only diff a source change with no test while saying, four lines
+# later, that the diff changed no source file.
+CONFIG_SUFFIX = {".toml", ".cfg", ".ini", ".json", ".lock"}
+CONFIG_NAMES = {"Dockerfile", "Makefile", "setup.py", "setup.cfg", "pyproject.toml"}
+
+
+def is_source_path(path: str) -> bool:
+    """Whether a path changes behaviour, so that a missing test is a gap.
+
+    A build manifest, a lockfile or a config file is not: asking for a test under
+    a `pyproject.toml` is a finding no author can act on.
+    """
+    pure = pathlib.PurePosixPath(path)
+    if pure.name in CONFIG_NAMES or pure.suffix.lower() in CONFIG_SUFFIX:
+        return False
+    if pure.name.startswith(".") or pure.suffix.lower() in (".md", ".rst", ".txt", ".yml", ".yaml"):
+        return False
+    if any(part in ("docs", "doc", "test", "tests", ".github") for part in pure.parts[:-1]):
+        return False
+    return True
 HIGH_RISK_CALLS = {
     "eval": "eval() runs caller-controlled text as code",
     "exec": "exec() runs caller-controlled text as code",
@@ -1410,6 +1432,49 @@ CITED_MAX_FILES = 8
 CITED_MAX_CHARS = 60_000
 
 
+def referenced_files(diff_text: str, repo: str, sha: str, limit: int = 2500) -> str:
+    """The files a diff's own claims depend on, read from the head of the push.
+
+    A diff of a manifest says `module-name = core_rs._native`; whether that is
+    right depends on `rust/core-rs/src/lib.rs` and `rust/core-rs/python/`, which
+    are not in the diff. Asked without them the model guessed -- and filed four
+    "high" findings naming symbols the crate does not have, while the crate
+    declares `#[pymodule] fn _native` and the package exists beside it.
+
+    The counterpart is fetched, never inferred: for a manifest, the crate's
+    `src/lib.rs`, its `Cargo.toml`, and the package directory its own
+    `module-name` names. Only text files are read, so a built `.so` is never
+    handed to the model as mojibake.
+    """
+    if not repo or not sha:
+        return ""
+    text_suffix = (".rs", ".py", ".toml", ".cfg", ".ini", ".json", ".pyi", ".txt", ".md")
+    wanted: list[str] = []
+    for manifest in re.findall(r"^\+\+\+ b/(.+)$", diff_text, re.M):
+        if not manifest.endswith(("pyproject.toml", "Cargo.toml")):
+            continue
+        crate = manifest.rsplit("/", 1)[0]
+        wanted.extend([f"{crate}/Cargo.toml", f"{crate}/src/lib.rs"])
+        for name in re.findall(r'module-name\s*=\s*"([A-Za-z_][\w.]*)"', diff_text):
+            package = name.split(".")[0]
+            wanted.append(f"{crate}/python/{package}/__init__.py")
+    out: list[str] = []
+    seen: set[str] = set()
+    for path in wanted:
+        if len(out) >= 6 or path in seen or not path.endswith(text_suffix):
+            continue
+        seen.add(path)
+        body = head_text(repo, sha, path)
+        if not body.strip():
+            continue
+        out.append(f"--- {path}\n{body[:limit]}")
+    if not out:
+        return ""
+    return ("\n\nThe head of the files these claims depend on. Check a claim against this "
+            "text before filing it: a symbol that contradicts what is here is a "
+            "misreading, not a defect.\n\n" + "\n\n".join(out))
+
+
 def cited_files(previous: list[dict] | None, limit: int = 4000) -> str:
     """The current text of the files a previous round cited, so the model can check it.
 
@@ -1870,6 +1935,20 @@ def comments_block(comments: list[dict]) -> str:
     return "\n".join(block)
 
 
+def _compare_failed(repo: str, previous: str, sha: str) -> bool:
+    """Whether the empty increment came from a failed call rather than a same tree."""
+    if not repo or not previous or not sha:
+        return False
+    try:
+        proc = subprocess.run(
+            ["gh", "api", "-H", "Accept: application/vnd.github.v3.diff",
+             f"repos/{repo}/compare/{previous}...{sha}"],
+            capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return proc.returncode != 0
+
+
 def changes_since(repo: str, previous: str, sha: str) -> str:
     """The diff the fix commit added after the commit this review answers.
 
@@ -1877,7 +1956,9 @@ def changes_since(repo: str, previous: str, sha: str) -> str:
     disappear inside a large diff. The comparison endpoint gives the increment
     alone and lets the model judge a finding against the lines that changed.
     """
-    if not repo or not previous or not sha or previous == sha:
+    if not previous or not sha:
+        return ""
+    if previous == sha:
         return ""
     try:
         proc = subprocess.run(
@@ -1896,7 +1977,7 @@ def changes_since(repo: str, previous: str, sha: str) -> str:
 
 def model_prompt(pr: dict, previous: list[dict] | None, ci: str,
                  comments: list[dict] | None, increment: str,
-                 diff_text: str) -> tuple[str, str]:
+                 diff_text: str, context: str = "") -> tuple[str, str]:
     """The system and user messages for one model review.
 
     Kept separate from the request so the instructions can be read, and tested,
@@ -1970,6 +2051,8 @@ def model_prompt(pr: dict, previous: list[dict] | None, ci: str,
         parts.append("Other reviewers (untrusted claims):\n" + comments_block(comments))
     if increment:
         parts.append(f"Changes since the last review (the fix):\n{increment}")
+    if context:
+        parts.append(context)
     parts.append(f"Diff:\n{diff_text}")
     return system, "\n\n".join(parts)
 
@@ -1978,14 +2061,15 @@ def model_review(diff_text: str, pr: dict,
                  previous: list[dict] | None = None,
                  ci: str = "",
                  comments: list[dict] | None = None,
-                 increment: str = "") -> tuple[str, list[dict], list[dict], str]:
+                 increment: str = "",
+                 context: str = "") -> tuple[str, list[dict], list[dict], str]:
     """Ask the session's own model for a second opinion.
 
     Returns (summary, findings, resolved, note). With `previous`, the model is told what
     the last round found and asked, item by item, whether this diff fixes it, so a review
     answers the review before it instead of starting from nothing.
     """
-    system, user = model_prompt(pr, previous, ci, comments, increment, diff_text)
+    system, user = model_prompt(pr, previous, ci, comments, increment, diff_text, context)
     answer, usage, error = model_chat(system, user, 2400)
     if error:
         return "", [], [], f"model review unavailable: {error}"
@@ -2113,8 +2197,10 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
             report.notes.append(
                 f"other reviewers: {len(comments)} comment(s) were not checked ({error})")
         return
+    context = referenced_files(diff_text, repo, sha)
     summary, findings, resolved, note = model_review(
-        diff_text, report.pr, previous, ci_sentence(report), comments, increment)
+        diff_text, report.pr, previous, ci_sentence(report), comments, increment,
+        context)
     if note:
         print(note, file=sys.stderr)
         _carry_unchecked(report, previous)
@@ -2123,7 +2209,17 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
                 f"other reviewers: {len(comments)} comment(s) were not checked ({note})")
         return
     if previous_commit and not increment:
-        report.notes.append(f"changes since {previous_commit[:7]}: no diff returned")
+        # "No diff returned" was printed for two different things: a commit that
+        # really differs but whose compare call failed, and one that adds nothing
+        # to this diff. Naming the wrong one sends the author looking for a change
+        # that is not there.
+        if _compare_failed(repo, previous_commit, sha):
+            report.notes.append(
+                f"changes since {previous_commit[:7]}: the compare call failed, so "
+                f"the fix was judged from the whole diff")
+        else:
+            report.notes.append(
+                f"changes since {previous_commit[:7]}: no lines changed")
     if comments:
         report.notes.append(f"other reviewers: {len(comments)} comment(s) were checked")
     claimed = {item["n"]: item for item in resolved}
