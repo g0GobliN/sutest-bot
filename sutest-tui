@@ -441,14 +441,19 @@ def short_path(value) -> str:
     """A path with the home directory as ``~``: a screen should not carry a name."""
     text = str(value)
     home = str(HOME)
-    # Both spellings of the same directory: a config may have been written with
-    # forward slashes and the platform constant with backslashes, or the reverse.
+    # Compare with one separator spelling, then keep the tail as it was written.
+    # A config may hold `C:\Users\someone\repos` while HOME is `C:/Users/someone`,
+    # or the reverse, and matching raw strings left the name on screen.
+    flat = text.replace("\\", "/")
     for base in (home, home.replace("\\", "/")):
-        if text == base:
+        wide = base.replace("\\", "/")
+        if flat == wide:
             return "~"
-        for separator in ("/", "\\"):
-            if text.startswith(base + separator):
-                return "~" + text[len(base):]
+        if flat.startswith(wide + "/"):
+            # The tail keeps its own spelling: shorten only the home prefix.
+            tail = text[len(base):].lstrip("/\\") if text.startswith(base) else flat[len(wide) + 1:]
+            separator = "\\" if "\\" in text and "/" not in text else "/"
+            return "~" + separator + tail.replace("/", separator)
     return text
 
 
