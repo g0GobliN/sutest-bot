@@ -317,29 +317,9 @@ The screen wears the SUTRA mark: deep indigo field, parchment ink, brass for the
 the name and whatever is selected (24-bit colour where the console supports it, the
 nearest 256-colour values otherwise, nothing at all with `NO_COLOR`).
 
-```text
-┌ ◉ SUTEST BOT ───────────────────────────────────────────────────────────── sutra alive ┐
-│  Your projects. Always reviewed.                                                       │
-│  gh ok   model key set   owners g0GobliN   3 pinned   0 paused                         │
-├────────────────────┼───────────────────────────────────────────────────────────────────┤
-│ PANELS             │ Dashboard                                                         │
-│                    │ ───────────────────────────────────────────────────────────────── │
-│▸1. Dashboard       │ Sutra Bot Review — Your projects. Always reviewed.                │
-│ 2. Projects        │                                                                   │
-│ 3. Reviews         │ Service      active                                               │
-│ 4. Issues          │ Projects     3 registered, 0 paused                               │
-│ 5. Activity        │ Reviewed     40 head(s)                                           │
-│ 6. Settings        │ Triaged      54 issue(s)                                          │
-│ 7. Doctor          │                                                                   │
-│ 8. Help            │ Press ? for every key, 1-8 or Tab to change panel, q to quit.     │
-│                    │                                                                   │
-│                    │                                                                   │
-│                    │                                                                   │
-│                    │                                                                   │
-├────────────────────┴───────────────────────────────────────────────────────────────────┤
-│ Tab panel  ·  r refresh  ·  d doctor  ·  ? keys  ·  q quit                             │
-└────────────────────────────────────────────────────────────────────────────────────────┘
-```
+![sutest-tui, the dashboard](https://raw.githubusercontent.com/g0GobliN/sutest-bot/main/assets/screenshot/dashboard.png)
+
+The same screen as text, for pipes and logs, is `sutest-tui --plain`.
 
 Panels: **Dashboard**, **Projects**, **Reviews**, **Issues**, **Activity**, **Settings**,
 **Doctor** (the live report, run on demand) and **Help**. Settings is the only panel that
@@ -367,6 +347,8 @@ A value the reviewer cannot use (an interface that is not `openai`/`anthropic`, 
 interval under 30 seconds, an endpoint that is not a URL) is refused with the reason and
 nothing is written. Changes go to the same `config.json` the reviewer reads, written
 atomically, and `sutest-bot doctor` sees them on the next run.
+
+![sutest-tui, the Settings panel](https://raw.githubusercontent.com/g0GobliN/sutest-bot/main/assets/screenshot/settings.png)
 
 The API key is the one field that is not typed visibly and not stored in the config: it
 is written to the key file (`~/.config/sutest-bot/key` on Linux, `%APPDATA%\sutest-bot\key`
