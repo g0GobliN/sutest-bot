@@ -131,13 +131,21 @@ class Panels(unittest.TestCase):
             paused = Path(tmp) / "paused"
             repos.write_text("", encoding="utf-8")
             paused.write_text("", encoding="utf-8")
-            old = (tui.REPOS, tui.PAUSED, tui.service_state)
+            # The hint depends on the machine, not on the code: a host with a key
+            # file and `gh` installed has no next step to print. Pin every input
+            # so the test asserts the hint, not this laptop's configuration.
+            old = (tui.REPOS, tui.PAUSED, tui.service_state, tui.key_present,
+                   tui.shutil_which, tui.detected_projects)
             tui.REPOS, tui.PAUSED = repos, paused
             tui.service_state = lambda: "active"
+            tui.key_present = lambda: False
+            tui.shutil_which = lambda name: "/usr/bin/gh"
+            tui.detected_projects = lambda: []
             try:
                 lines = tui.summary({})
             finally:
-                tui.REPOS, tui.PAUSED, tui.service_state = old
+                (tui.REPOS, tui.PAUSED, tui.service_state, tui.key_present,
+                 tui.shutil_which, tui.detected_projects) = old
         self.assertTrue(any("sutest-bot setup" in line for line in lines))
 
     def test_a_comment_or_empty_credential_is_not_a_key(self):
