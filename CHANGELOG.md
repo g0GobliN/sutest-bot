@@ -18,6 +18,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The selection mark in a list is the only brass in the body, so it reads at a glance
   without a grey reverse-video block. Width and layout are unchanged: every painted
   line is still exactly the window's width.
+- The README shows the screen instead of describing it: `assets/screenshot/` holds real
+  pictures of the dashboard and the Settings panel, rendered from the dashboard's own
+  output with its own colours, and PyPI shows the same images. The selection marker is
+  now `▸` and the header seal a plain `●`, both of which every console font has; the
+  fancier glyphs rendered as empty boxes in Consolas.
 
 ## [0.1.4] - 2026-12-08
 

@@ -269,7 +269,7 @@ class Screen(Offline):
 
     def test_the_header_carries_the_seal_and_the_family_name(self):
         text = plain_text(tui.render(self.view(), 90, 20, colour=False))
-        self.assertIn("◉ SUTEST BOT", text)
+        self.assertIn("● SUTEST BOT", text)
         self.assertIn("sutra alive", text)
         self.assertIn("Always reviewed", text)
 
@@ -279,13 +279,13 @@ class Screen(Offline):
         with mock.patch.object(tui, "truecolour", return_value=True):
             drawn = tui.render(view, 90, 20, colour=True)
         self.assertIn("\x1b[0;1;38;2;214;178;94", drawn, "the mark is brass, bold")
-        self.assertIn("❯", plain_text(drawn))
+        self.assertIn("▸", plain_text(drawn))
 
     def test_the_projects_panel_marks_the_selected_row(self):
         view = self.view(panel=tui.PROJECTS_PANEL,
                          body=["owner/one  pinned", "owner/two  detected"], selected=1)
         text = plain_text(tui.render(view, 90, 20, colour=False))
-        marked = [line for line in text.split("\r\n") if "❯" in line]
+        marked = [line for line in text.split("\r\n") if "▸" in line]
         self.assertEqual(len(marked), 1)
         self.assertIn("owner/two", marked[0])
 
@@ -426,17 +426,17 @@ class Settings(Offline):
 
     def test_the_panel_marks_exactly_one_field(self):
         body = self.settings()["body"]
-        self.assertIn("❯ Provider", "\n".join(body))
-        self.assertEqual(len([line for line in body if line.startswith("❯")]), 1)
+        self.assertIn("▸ Provider", "\n".join(body))
+        self.assertEqual(len([line for line in body if line.startswith("▸")]), 1)
         for label, _section, _key, _ask, _parse in tui.EDITABLE:
             self.assertTrue(any(line.endswith(label) or label in line for line in body), label)
 
     def test_the_arrows_walk_the_fields(self):
         view = tui.apply_key(self.settings(), "down")
         self.assertEqual(view["field"], 1)
-        self.assertTrue(any(line.startswith("❯ Interface") for line in view["body"]))
+        self.assertTrue(any(line.startswith("▸ Interface") for line in view["body"]))
         view = tui.apply_key(view, "up")
-        self.assertTrue(any(line.startswith("❯ Provider") for line in view["body"]))
+        self.assertTrue(any(line.startswith("▸ Provider") for line in view["body"]))
 
     def test_enter_prefills_the_value_that_is_there_now(self):
         view = tui.apply_key(tui.apply_key(self.settings(), "down"), "down")
@@ -462,7 +462,7 @@ class Settings(Offline):
         view = self.settings()
         for _ in range(len(tui.EDITABLE) - 1):
             view = tui.apply_key(view, "down")
-        self.assertTrue(any(line.startswith("❯ Interval") for line in view["body"]))
+        self.assertTrue(any(line.startswith("▸ Interval") for line in view["body"]))
         refused = self.type_into(tui.apply_key(view, "enter"), "5")
         self.assertIn("not saved", refused["message"])
         accepted = self.type_into(tui.apply_key(view, "enter"), "300")
@@ -487,7 +487,7 @@ class Settings(Offline):
         view = self.settings()
         for _ in range(4):  # the fifth field
             view = tui.apply_key(view, "down")
-        self.assertTrue(any(line.startswith("❯ API key") for line in view["body"]))
+        self.assertTrue(any(line.startswith("▸ API key") for line in view["body"]))
         view = tui.apply_key(view, "enter")
         self.assertTrue(view["secret"])
         self.assertEqual(view["buffer"], "")

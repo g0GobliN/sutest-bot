@@ -404,7 +404,7 @@ def settings_lines(selected: int = 0) -> list[str]:
             unit_state = f"not installed ({unit})"
 
     def row(index: int, label: str, value: str) -> str:
-        marker = "❯ " if index == selected else "  "
+        marker = "▸ " if index == selected else "  "
         return f"{marker}{label:<14}{value}"
 
     lines = []
@@ -727,13 +727,15 @@ def render(view: dict, width: int, height: int, colour: bool = True) -> str:
     def cell(text: str, columns: int) -> str:
         """One content cell; the selection mark is the only brass in the body."""
         padded = (" " + text) if text else ""
-        if padded.startswith(" ❯"):
-            return " " + style.accent("❯") + fit(padded[2:], columns - 2)
+        if padded.startswith(" ▸"):
+            return " " + style.accent("▸") + fit(padded[2:], columns - 2)
         return fit(padded, columns)
 
     lines: list[str] = []
     # The header carries the mark: the seal, the name, the family it belongs to.
-    seal, family = " ◉ SUTEST BOT ", " sutra alive "
+    # A plain filled circle, not a fancy seal glyph: it has to render in every
+    # console font, and the brass already carries the mark.
+    seal, family = " ● SUTEST BOT ", " sutra alive "
     if len(seal) + len(family) + 2 <= inner:
         rule = BORDER["hline"] * (inner - len(seal) - len(family))
         lines.append(BORDER["top"][0] + style.title(seal) + style.frame(rule)
@@ -774,7 +776,7 @@ def render(view: dict, width: int, height: int, colour: bool = True) -> str:
             body_index = offset + index
             text = body[body_index] if 0 <= body_index < len(body) else ""
             if panel == "Projects" and text and index < len(body):
-                marker = "❯ " if index == selected else "  "
+                marker = "▸ " if index == selected else "  "
                 text = marker + text
             right = cell(text, content_width)
         lines.append(style.frame(BORDER["vline"]) + side
