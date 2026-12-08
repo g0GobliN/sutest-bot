@@ -662,6 +662,111 @@ class ThePromptCarriesLess(unittest.TestCase):
         self.assertEqual(prcheck._shorten("a defect.", 300), "a defect.")
 
 
+class AManifestClaimComesWithItsCounterpart(unittest.TestCase):
+    """The model guessed a module path because only the manifest was in the diff."""
+
+    DIFF = (
+        "diff --git a/rust/core-rs/pyproject.toml b/rust/core-rs/pyproject.toml\n"
+        "new file mode 100644\n"
+        "+++ b/rust/core-rs/pyproject.toml\n"
+        "@@ -0,0 +1,3 @@\n"
+        "+[tool.maturin]\n"
+        "+module-name = \"core_rs._native\"\n"
+        "+python-source = \"python\"\n")
+
+    def files(self, asked):
+        def head_text(repo, sha, path):
+            asked.append(path)
+            return {
+                "rust/core-rs/Cargo.toml": "[lib]\nname = \"_native\"\n",
+                "rust/core-rs/src/lib.rs": "#[pymodule]\nfn _native() {}\n",
+                "rust/core-rs/python/core_rs/__init__.py": "from ._native import *\n",
+            }.get(path, "")
+        return head_text
+
+    def test_the_crate_and_package_are_included(self):
+        asked = []
+        with mock.patch.object(prcheck, "head_text", side_effect=self.files(asked)):
+            text = prcheck.referenced_files(self.DIFF, "o/r", "sha")
+        self.assertIn("fn _native", text)
+        self.assertIn("python/core_rs/__init__.py", text)
+
+    def test_single_quoted_module_name_is_read_too(self):
+        diff = self.DIFF.replace('module-name = "core_rs._native"',
+                                 "module-name = 'core_rs._native'")
+        asked = []
+        with mock.patch.object(prcheck, "head_text", side_effect=self.files(asked)):
+            prcheck.referenced_files(diff, "o/r", "sha")
+        self.assertIn("rust/core-rs/python/core_rs/__init__.py", asked)
+
+    def test_a_binary_is_never_read_as_text(self):
+        asked = []
+        with mock.patch.object(prcheck, "head_text", side_effect=self.files(asked)):
+            prcheck.referenced_files(self.DIFF, "o/r", "sha")
+        self.assertFalse([p for p in asked if p.endswith((".so", ".pyd", ".dll"))])
+
+    def test_a_diff_without_a_manifest_fetches_nothing(self):
+        asked = []
+        with mock.patch.object(prcheck, "head_text",
+                               side_effect=lambda r, s, p: (asked.append(p), "")[1]):
+            text = prcheck.referenced_files(
+                "diff --git a/x.py b/x.py\n+++ b/x.py\n+print(1)\n", "o/r", "sha")
+        self.assertEqual(text, "")
+        self.assertEqual(asked, [])
+
+    def test_no_repo_means_no_context(self):
+        self.assertEqual(prcheck.referenced_files(self.DIFF, "", ""), "")
+
+    def test_one_manifest_never_borrows_anothers_package(self):
+        # Two crates in one diff: each may only fetch its own module-name.
+        diff = (
+            "diff --git a/rust/core-rs/pyproject.toml b/rust/core-rs/pyproject.toml\n"
+            "+++ b/rust/core-rs/pyproject.toml\n"
+            "+module-name = \"core_rs._native\"\n"
+            "diff --git a/rust/engine-rs/pyproject.toml b/rust/engine-rs/pyproject.toml\n"
+            "+++ b/rust/engine-rs/pyproject.toml\n"
+            "+module-name = \"engine_rs._native\"\n")
+        asked = []
+        with mock.patch.object(prcheck, "head_text",
+                               side_effect=lambda r, s, p: (asked.append(p), "x")[1]):
+            prcheck.referenced_files(diff, "o/r", "sha")
+        self.assertNotIn("rust/core-rs/python/engine_rs/__init__.py", asked)
+        self.assertNotIn("rust/engine-rs/python/core_rs/__init__.py", asked)
+        self.assertIn("rust/core-rs/python/core_rs/__init__.py", asked)
+        self.assertIn("rust/engine-rs/python/engine_rs/__init__.py", asked)
+
+    def test_the_context_is_bounded(self):
+        big = "x" * 50_000
+        with mock.patch.object(prcheck, "head_text", return_value=big):
+            text = prcheck.referenced_files(self.DIFF, "o/r", "sha")
+        self.assertLess(len(text), 9_000)
+
+
+class AnEmptyIncrementIsExplained(unittest.TestCase):
+    """'no diff returned' was printed both for a failed call and for no change."""
+
+    def run_review(self, failed):
+        item = {"where": "a.py:1", "severity": "low", "problem": "p.", "fix": "f",
+                "repro": "x"}
+        report = prcheck.Report({"number": 1, "title": "t", "base": {"sha": "b"}})
+        report.files = {"a.py": {"added": 1, "deleted": 1, "changes": 2}}
+        with mock.patch.object(prcheck, "gh", return_value="diff"), \
+                mock.patch.object(prcheck, "head_text", return_value=""), \
+                mock.patch.object(prcheck, "trim_diff", side_effect=lambda t, *a, **k: t), \
+                mock.patch.object(prcheck, "changes_since",
+                                  return_value=("", failed)), \
+                mock.patch.object(prcheck, "model_review",
+                                  return_value=("s", [item], [], "")):
+            prcheck.review_with_model(report, [], "o/r", "1", "head", "prev", [], "", "")
+        return " ".join(report.notes)
+
+    def test_a_failed_compare_says_the_compare_failed(self):
+        self.assertIn("compare call failed", self.run_review(failed=True))
+
+    def test_a_same_tree_says_no_lines_changed(self):
+        self.assertIn("no lines changed", self.run_review(failed=False))
+
+
 class InlineThreadsHaveABudget(unittest.TestCase):
     def test_a_pull_request_stops_accepting_new_threads(self):
         report = prcheck.Report({"number": 1, "title": "t", "base": {"sha": "x"}})
@@ -721,6 +826,42 @@ class CappedFindings(unittest.TestCase):
     def test_a_short_round_is_untouched(self):
         findings = [prcheck.Finding("LOW", "a.py:1", "p", "f")]
         self.assertEqual(prcheck._capped(findings), findings)
+
+
+class APackagingDiffAsksForNoTest(unittest.TestCase):
+    """Four pyproject.toml files are a build change, not an untested source change."""
+
+    DIFF = (
+        "diff --git a/rust/core-rs/pyproject.toml b/rust/core-rs/pyproject.toml\n"
+        "--- a/rust/core-rs/pyproject.toml\n"
+        "+++ b/rust/core-rs/pyproject.toml\n"
+        "@@ -0,0 +1,3 @@\n"
+        "+[build-system]\n"
+        "+requires = [\"maturin>=1.7,<2\"]\n"
+        "+build-backend = \"maturin\"\n")
+
+    def review(self, diff):
+        report = prcheck.Report({"number": 1, "title": "t", "base": {"sha": "x"}})
+        with mock.patch.object(prcheck, "gh", return_value=diff):
+            prcheck.review_diff(report)
+        return report
+
+    def test_a_build_manifest_is_not_source(self):
+        report = self.review(self.DIFF)
+        self.assertFalse([f for f in report.findings if f.where == "tests"])
+
+    def test_a_python_change_still_asks_for_a_test(self):
+        diff = ("diff --git a/pkg/mod.py b/pkg/mod.py\n--- a/pkg/mod.py\n"
+                "+++ b/pkg/mod.py\n@@ -1,1 +1,2 @@\n x = 1\n+y = 2\n")
+        report = self.review(diff)
+        self.assertTrue([f for f in report.findings if f.where == "tests"])
+
+    def test_a_toml_file_path_is_not_source(self):
+        self.assertFalse(prcheck.is_source_path("rust/core-rs/pyproject.toml"))
+        self.assertFalse(prcheck.is_source_path("Cargo.lock"))
+        self.assertFalse(prcheck.is_source_path(".github/workflows/t.yml"))
+        self.assertTrue(prcheck.is_source_path("pkg/mod.py"))
+        self.assertTrue(prcheck.is_source_path("src/lib.rs"))
 
 
 class TheCapsDoNotEatRealFindings(unittest.TestCase):
@@ -797,9 +938,24 @@ class Prompt(unittest.TestCase):
 
 class Increment(unittest.TestCase):
     def test_same_or_missing_commit_has_no_increment(self):
-        self.assertEqual(prcheck.changes_since("o/r", "", "abc"), "")
-        self.assertEqual(prcheck.changes_since("o/r", "abc", "abc"), "")
-        self.assertEqual(prcheck.changes_since("", "abc", "def"), "")
+        self.assertEqual(prcheck.changes_since("o/r", "", "abc"), ("", False))
+        self.assertEqual(prcheck.changes_since("o/r", "abc", "abc"), ("", False))
+        self.assertEqual(prcheck.changes_since("", "abc", "def"), ("", False))
+
+    def test_a_failed_call_is_reported_not_hidden(self):
+        # A non-zero exit and a timeout both mean "we could not tell", which the
+        # caller must not print as "nothing changed".
+        with mock.patch.object(prcheck.subprocess, "run",
+                               side_effect=OSError("no gh")):
+            self.assertEqual(prcheck.changes_since("o/r", "a", "b"), ("", True))
+        failed = mock.Mock(returncode=1, stdout="", stderr="")
+        with mock.patch.object(prcheck.subprocess, "run", return_value=failed):
+            self.assertEqual(prcheck.changes_since("o/r", "a", "b"), ("", True))
+        ok = mock.Mock(returncode=0, stdout="diff --git a/x b/x\n", stderr="")
+        with mock.patch.object(prcheck.subprocess, "run", return_value=ok):
+            diff, failed_flag = prcheck.changes_since("o/r", "a", "b")
+        self.assertTrue(diff.startswith("diff --git"))
+        self.assertFalse(failed_flag)
 
 
 class PassMentionsComments(unittest.TestCase):
@@ -970,7 +1126,7 @@ class NewFindingsAreSettledToo(unittest.TestCase):
                 mock.patch.object(prcheck, "trim_diff", side_effect=lambda t, *a, **k: t), \
                 mock.patch.object(prcheck, "model_review",
                                   return_value=("s", [item], [], "")), \
-                mock.patch.object(prcheck, "changes_since", return_value=""):
+                mock.patch.object(prcheck, "changes_since", return_value=("", False)):
             report = self.report()
             prcheck.review_with_model(report, [], "o/r", "12", "head", "prev",
                                       [], "", "")
@@ -991,7 +1147,7 @@ class NewFindingsAreSettledToo(unittest.TestCase):
                 mock.patch.object(prcheck, "trim_diff", side_effect=lambda t, *a, **k: t), \
                 mock.patch.object(prcheck, "model_review",
                                   return_value=("s", [item], [], "")), \
-                mock.patch.object(prcheck, "changes_since", return_value=""):
+                mock.patch.object(prcheck, "changes_since", return_value=("", False)):
             prcheck.review_with_model(report, [], "o/r", "12", "head", "prev",
                                       [], "", "")
         self.assertEqual(report.findings, [])
@@ -1011,7 +1167,7 @@ class UnsubstantiatedFindings(unittest.TestCase):
                 mock.patch.object(prcheck, "trim_diff", side_effect=lambda t, *a, **k: t), \
                 mock.patch.object(prcheck, "model_review",
                                   return_value=("s", [item], [], "")), \
-                mock.patch.object(prcheck, "changes_since", return_value=""):
+                mock.patch.object(prcheck, "changes_since", return_value=("", False)):
             report = self.report()
             prcheck.review_with_model(report, [], "o/r", "12", "head", "prev", [], "", "")
         return report
@@ -1054,7 +1210,7 @@ class OneAdvisoryPerFinding(unittest.TestCase):
         with mock.patch.object(prcheck, "gh", return_value="diff"), \
                 mock.patch.object(prcheck, "head_text", return_value=""), \
                 mock.patch.object(prcheck, "trim_diff", side_effect=lambda t, *a, **k: t), \
-                mock.patch.object(prcheck, "changes_since", return_value=""), \
+                mock.patch.object(prcheck, "changes_since", return_value=("", False)), \
                 mock.patch.object(prcheck, "model_review",
                                   return_value=("s", [item], [], "")):
             prcheck.review_with_model(report, [item], "o/r", "12", "head", "prev",
