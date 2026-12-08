@@ -691,6 +691,14 @@ class AManifestClaimComesWithItsCounterpart(unittest.TestCase):
         self.assertIn("fn _native", text)
         self.assertIn("python/core_rs/__init__.py", text)
 
+    def test_single_quoted_module_name_is_read_too(self):
+        diff = self.DIFF.replace('module-name = "core_rs._native"',
+                                 "module-name = 'core_rs._native'")
+        asked = []
+        with mock.patch.object(prcheck, "head_text", side_effect=self.files(asked)):
+            prcheck.referenced_files(diff, "o/r", "sha")
+        self.assertIn("rust/core-rs/python/core_rs/__init__.py", asked)
+
     def test_a_binary_is_never_read_as_text(self):
         asked = []
         with mock.patch.object(prcheck, "head_text", side_effect=self.files(asked)):
