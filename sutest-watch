@@ -117,16 +117,46 @@ def first_existing(primary: Path, legacy: Path) -> Path:
     return primary if primary.exists() or not legacy.exists() else legacy
 
 
+def _utf8_console() -> None:
+    """The log lines are prose with em dashes, and a cp932 console cannot encode
+    them: without this the watcher dies on its own status line.
+
+    Windows keeps its own code page, so UTF-8 is asked for explicitly there; a
+    console that still cannot encode a character gets a replacement rather than an
+    exception. The log file is always UTF-8, so the record itself is exact.
+    """
+    if os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+        except Exception:  # no console attached, or no kernel32 to ask
+            pass
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
+
+_utf8_console()
+
+
 def log(message: str) -> None:
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
     LOG.parent.mkdir(parents=True, exist_ok=True)
     with LOG.open("a", encoding="utf-8") as handle:
         handle.write(f"{stamp} {message}\n")
-    print(f"{stamp} {message}", flush=True)
+    try:
+        print(f"{stamp} {message}", flush=True)
+    except UnicodeEncodeError:  # a console that replaced reconfigure, or a closed pipe
+        print(f"{stamp} {message.encode('ascii', 'replace').decode('ascii')}", flush=True)
 
 
 def gh(*args: str) -> str:
-    proc = subprocess.run(["gh", *args], capture_output=True, text=True)
+    try:
+        proc = subprocess.run(["gh", *args], capture_output=True, text=True)
+    except OSError as error:  # gh is not installed, or not on PATH
+        log(f"gh is not available: {error}")
+        return ""
     if proc.returncode != 0:
         log(f"gh {' '.join(args)} failed: {proc.stderr.strip()[:300]}")
         return ""
