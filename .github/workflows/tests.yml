@@ -29,7 +29,7 @@ jobs:
         # tracebacks, which are what a red run has to be read for.
         run: |
           set -o pipefail
-          python3 -m unittest discover -s tests -v 2>&1 | tail -n 200
+          python3 -m unittest discover -s tests 2>&1 | tail -n 60
       - name: Run the test module directly
         run: |
           python3 tests/test_sutest_bot.py
@@ -64,7 +64,7 @@ jobs:
       - name: Run the test suite
         run: |
           set -o pipefail
-          python -m unittest discover -s tests -v 2>&1 | tail -n 200
+          python -m unittest discover -s tests 2>&1 | tail -n 60
       - name: The commands answer on Windows
         run: |
           python sutest-bot > bare.txt || true
