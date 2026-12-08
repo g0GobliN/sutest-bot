@@ -148,42 +148,29 @@ class Dedupe(unittest.TestCase):
 
 
 class NoDefect(unittest.TestCase):
-    def test_a_fix_that_asks_for_nothing_is_not_a_finding(self):
-        self.assertTrue(prcheck._states_no_defect(
-            "the guard reads wrong", "No change needed."))
-        self.assertTrue(prcheck._states_no_defect(
-            "argued in circles", "No bug here."))
-        self.assertTrue(prcheck._states_no_defect(
-            "argued in circles",
-            "No change needed; re-verify the zero-delta filtering is intentional."))
-        # The exact shape a model round produced on a public-readiness pull
-        # request: the problem column argued there is no defect and the fix was
-        # the placeholder "n/a". It reached the report as a high finding.
-        self.assertTrue(prcheck._states_no_defect(
-            "... No finding.", "n/a"))
-        self.assertTrue(prcheck._states_no_defect(
-            "argued in circles", "No finding."))
-        self.assertTrue(prcheck._states_no_defect(
-            "argued in circles", "Not a defect."))
-        self.assertFalse(prcheck._states_no_defect(
-            "the constant is unset", "Name the constant in the config."))
+    """A fix column that opens with a verdict does not block (issue #50).
 
-    def test_a_fix_that_also_prescribes_something_is_kept(self):
-        self.assertFalse(prcheck._states_no_defect(
-            "the parser skips the check",
-            "No change to the parser is needed, but add a null check before the loop."))
-        self.assertFalse(prcheck._states_no_defect(
-            "the callee trusts its input",
-            "No fix is required in the caller; guard the callee."))
-        self.assertFalse(prcheck._states_no_defect(
-            "a real defect", "No change needed there, but the loop must run twice."))
+    The tail is deliberately not classified: a contradictory cell becomes a
+    visible advisory, so a real fix is never lost and no word list has to grow.
+    """
 
-    def test_a_real_fix_is_a_finding(self):
-        self.assertFalse(prcheck._states_no_defect(
-            "the arm mixes prices", "Re-price only when every session states a cost."))
-        self.assertFalse(prcheck._states_no_defect(
-            "the tag is missing", "Add the tag before the CLI parses the prompt."))
+    def test_a_verdict_with_a_reason_is_no_defect(self):
+        for fix in ("No change needed.",
+                    "No change needed; this finding is not reproducible against the current code.",
+                    "No change needed; the value is set by the caller.",
+                    "No change needed; add the `>` row check to the filter.",
+                    "No finding.", "No findings.", "No bugs.", "Not a defect.",
+                    "n/a", "nothing to change", "No further work is required.",
+                    # A contradictory cell that happens to mention a fix is still
+                    # an advisory: visible, not blocking, nothing dropped.
+                    "No change needed is not what I mean here; add the check."):
+            self.assertTrue(prcheck._states_no_defect("x", fix), fix)
 
+    def test_a_plain_fix_is_never_a_verdict(self):
+        for fix in ("Add a `>` row check to the filter.",
+                    "Guard the call with a try/except.",
+                    "Name the constant in the config."):
+            self.assertFalse(prcheck._states_no_defect("x", fix), fix)
 
 
 class OwnArtifacts(unittest.TestCase):
@@ -1669,6 +1656,8 @@ class ConfigFiles(unittest.TestCase):
         workspace = prcheck.load_config()["workspace"]
         self.assertFalse(workspace["discovery"])
         self.assertEqual(workspace.get("owners"), [])
+
+
 
 
 if __name__ == "__main__":
