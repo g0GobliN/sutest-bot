@@ -1456,9 +1456,13 @@ def referenced_files(diff_text: str, repo: str, sha: str,
     wanted: list[str] = []
     for section in sections:
         header = re.search(r"^\+\+\+ b/(.+)$", section, re.M)
-        if not header or not header.group(1).endswith(("pyproject.toml", "Cargo.toml")):
+        if not header:
             continue
         manifest = header.group(1)
+        # Match the basename outright: `endswith` also accepted `notpyproject.toml`
+        # and would have fetched its directory as if it were a crate root.
+        if pathlib.PurePosixPath(manifest).name not in ("pyproject.toml", "Cargo.toml"):
+            continue
         crate = manifest.rsplit("/", 1)[0]
         wanted.extend([f"{crate}/Cargo.toml", f"{crate}/src/lib.rs"])
         # This crate's own module name, from this section alone.
@@ -1474,10 +1478,15 @@ def referenced_files(diff_text: str, repo: str, sha: str,
         body = head_text(repo, sha, path)
         if not body.strip():
             continue
-        take = body[:min(per_file, budget)]
-        # The header is part of the block, so it is part of the budget.
+        # The header is part of the block, so it comes out of the budget before
+        # the body is sized: header plus body always fits inside `total`.
+        if budget <= len(path) + 6:
+            break
+        take = body[:max(0, min(per_file, budget - len(path) - 6))]
+        if not take.strip():
+            continue
         out.append(f"--- {path}\n{take}")
-        budget -= len(take) + len(path) + 5
+        budget -= len(take) + len(path) + 6
     if not out:
         return ""
     return ("\n\nThe head of the files these claims depend on. Check a claim against this "
