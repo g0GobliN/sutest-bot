@@ -881,6 +881,51 @@ class NewFindingsAreSettledToo(unittest.TestCase):
         self.assertEqual(report.findings, [])
 
 
+class UnsubstantiatedFindings(unittest.TestCase):
+    """A claim the model cannot show must not gate, and must not cite gone code."""
+
+    def report(self):
+        report = prcheck.Report({"number": 12, "title": "t", "base": {"sha": "base"}})
+        report.files = {"x.py": {"added": 2, "deleted": 2, "changes": 4}}
+        return report
+
+    def review(self, item, diff, head=""):
+        with mock.patch.object(prcheck, "gh", return_value=diff), \
+                mock.patch.object(prcheck, "head_text", return_value=head), \
+                mock.patch.object(prcheck, "trim_diff", side_effect=lambda t, *a, **k: t), \
+                mock.patch.object(prcheck, "model_review",
+                                  return_value=("s", [item], [], "")), \
+                mock.patch.object(prcheck, "changes_since", return_value=""):
+            report = self.report()
+            prcheck.review_with_model(report, [], "o/r", "12", "head", "prev", [], "", "")
+        return report
+
+    def test_a_finding_about_a_function_this_diff_deletes_is_dropped(self):
+        diff = ("diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n"
+                "@@ -1,4 +1,2 @@\n-def _comma_is_instruction(text):\n"
+                "-    return False\n def keep():\n     pass\n")
+        item = {"where": "x.py:2", "severity": "high",
+                "problem": "`_comma_is_instruction` skips a preposition wrongly.",
+                "fix": "scan the remainder.", "repro": "x"}
+        report = self.review(item, diff, head="def keep():\n    pass\n")
+        self.assertEqual(report.findings, [])
+
+    def test_a_blocking_finding_without_a_repro_is_low(self):
+        item = {"where": "x.py:1", "severity": "high",
+                "problem": "the parser drops a case.", "fix": "keep it."}
+        report = self.review(item, "diff --git a/x.py b/x.py\n")
+        self.assertEqual(len(report.findings), 1)
+        self.assertEqual(report.findings[0].severity, prcheck.LOW)
+        self.assertIn("no repro", report.findings[0].problem)
+
+    def test_a_demonstrated_finding_keeps_its_severity(self):
+        item = {"where": "x.py:1", "severity": "high",
+                "problem": "the parser drops a case.", "fix": "keep it.",
+                "repro": "parse('a') returns None"}
+        report = self.review(item, "diff --git a/x.py b/x.py\n")
+        self.assertEqual(report.findings[0].severity, prcheck.HIGH)
+
+
 class UnreadableRef(unittest.TestCase):
     """A ref GitHub cannot resolve must not read as a file full of mojibake."""
 
