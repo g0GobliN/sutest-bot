@@ -313,24 +313,32 @@ reads `bug, ready-for-agent, area:tests` instead of a lone status label.
 it is drawn with ANSI escapes rather than `curses`, so it does not need a module
 Windows Python does not ship.
 
+The screen wears the SUTRA mark: deep indigo field, parchment ink, brass for the seal,
+the name and whatever is selected (24-bit colour where the console supports it, the
+nearest 256-colour values otherwise, nothing at all with `NO_COLOR`).
+
 ```text
-┌ SUTEST BOT — terminal dashboard                                                          ┐
-│  Your projects. Always reviewed.                                                         │
-│  gh ok   model key set   owners g0GobliN   3 pinned   0 paused                          │
-├────────────────────┼─────────────────────────────────────────────────────────────────────┤
-│ PANELS             │ Dashboard                                                           │
-│                    │ ─────────────────────────────────────────────────────────────────── │
-│▸1. Dashboard       │ Service      active                                                 │
-│ 2. Projects        │ Projects     3 registered, 0 paused                                 │
-│ 3. Reviews         │ Reviewed     40 head(s)                                             │
-│ 4. Issues          │ Triaged      54 issue(s)                                            │
-│ 5. Activity        │                                                                     │
-│ 6. Settings        │ Press ? for every key, 1-7 or Tab to change panel, q to quit.        │
-│ 7. Doctor          │                                                                     │
-│ 8. Help            │                                                                     │
-├────────────────────┴─────────────────────────────────────────────────────────────────────┤
-│ ↑↓ scroll  ·  Tab panel  ·  r refresh  ·  d doctor  ·  w run once  ·  a add  ·  ? keys  │
-└──────────────────────────────────────────────────────────────────────────────────────────┘
+┌ ◉ SUTEST BOT ───────────────────────────────────────────────────────────── sutra alive ┐
+│  Your projects. Always reviewed.                                                       │
+│  gh ok   model key set   owners g0GobliN   3 pinned   0 paused                         │
+├────────────────────┼───────────────────────────────────────────────────────────────────┤
+│ PANELS             │ Dashboard                                                         │
+│                    │ ───────────────────────────────────────────────────────────────── │
+│▸1. Dashboard       │ Sutra Bot Review — Your projects. Always reviewed.                │
+│ 2. Projects        │                                                                   │
+│ 3. Reviews         │ Service      active                                               │
+│ 4. Issues          │ Projects     3 registered, 0 paused                               │
+│ 5. Activity        │ Reviewed     40 head(s)                                           │
+│ 6. Settings        │ Triaged      54 issue(s)                                          │
+│ 7. Doctor          │                                                                   │
+│ 8. Help            │ Press ? for every key, 1-8 or Tab to change panel, q to quit.     │
+│                    │                                                                   │
+│                    │                                                                   │
+│                    │                                                                   │
+│                    │                                                                   │
+├────────────────────┴───────────────────────────────────────────────────────────────────┤
+│ Tab panel  ·  r refresh  ·  d doctor  ·  ? keys  ·  q quit                             │
+└────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 Panels: **Dashboard**, **Projects**, **Reviews**, **Issues**, **Activity**, **Settings**,

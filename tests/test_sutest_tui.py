@@ -5,6 +5,7 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -260,10 +261,25 @@ class Screen(Offline):
     def test_colour_is_opt_out(self):
         coloured = tui.render(self.view(), 80, 20, colour=True)
         bare = tui.render(self.view(), 80, 20, colour=False)
-        self.assertIn("\x1b[1;36m", coloured)
-        self.assertNotIn("\x1b[1;36m", bare)
-        self.assertNotIn("\x1b[7m", bare)
+        self.assertIn("38;", coloured)
+        self.assertIn("48;", coloured, "the frame paints the indigo field")
+        self.assertNotIn("38;", bare)
+        self.assertNotIn("48;", bare)
         self.assertIn("\x1b[H", bare, "the frame still goes to the home position")
+
+    def test_the_header_carries_the_seal_and_the_family_name(self):
+        text = plain_text(tui.render(self.view(), 90, 20, colour=False))
+        self.assertIn("◉ SUTEST BOT", text)
+        self.assertIn("sutra alive", text)
+        self.assertIn("Always reviewed", text)
+
+    def test_the_selection_mark_is_the_only_brass_in_the_body(self):
+        view = self.view(panel=tui.PROJECTS_PANEL, body=["owner/one", "owner/two"],
+                         selected=1)
+        with mock.patch.object(tui, "truecolour", return_value=True):
+            drawn = tui.render(view, 90, 20, colour=True)
+        self.assertIn("\x1b[0;1;38;2;214;178;94", drawn, "the mark is brass, bold")
+        self.assertIn("❯", plain_text(drawn))
 
     def test_the_projects_panel_marks_the_selected_row(self):
         view = self.view(panel=tui.PROJECTS_PANEL,
@@ -272,6 +288,29 @@ class Screen(Offline):
         marked = [line for line in text.split("\r\n") if "❯" in line]
         self.assertEqual(len(marked), 1)
         self.assertIn("owner/two", marked[0])
+
+
+class Palette(unittest.TestCase):
+    def test_true_colour_uses_the_mark_itself(self):
+        with mock.patch.object(tui, "truecolour", return_value=True):
+            colours = tui.palette()
+        self.assertEqual(colours["bg"], "48;2;25;25;47")
+        self.assertEqual(colours["ink"], "38;2;236;229;205")
+        self.assertEqual(colours["brass"], "38;2;214;178;94")
+
+    def test_a_256_colour_console_gets_the_nearest_three(self):
+        with mock.patch.object(tui, "truecolour", return_value=False):
+            colours = tui.palette()
+        self.assertEqual(colours["bg"], "48;5;17")
+        for role in ("ink", "brass", "muted"):
+            self.assertTrue(colours[role].startswith("38;5;"), role)
+
+    def test_the_console_is_asked_before_the_palette_is_chosen(self):
+        with mock.patch.dict(os.environ, {"COLORTERM": "truecolor",
+                                         "TERM": "xterm-256color"}):
+            self.assertTrue(tui.truecolour())
+        with mock.patch.dict(os.environ, {"COLORTERM": "", "TERM": "xterm-256color"}):
+            self.assertFalse(tui.truecolour())
 
 
 class Keys(unittest.TestCase):

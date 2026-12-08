@@ -6,6 +6,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-08
+
+### Changed
+
+- The dashboard wears the SUTRA mark. The frame is painted in the mark's own
+  three colours — the deep indigo field, parchment for the text and brass for the seal,
+  the name and whatever is selected — with the eye's seal in the header beside the name
+  and `sutra alive` on the right. A console that reports 24-bit colour gets the exact
+  values; everything else gets the nearest 256-colour three; `NO_COLOR` gets none of it.
+  The selection mark in a list is the only brass in the body, so it reads at a glance
+  without a grey reverse-video block. Width and layout are unchanged: every painted
+  line is still exactly the window's width.
+
+## [0.1.4] - 2026-12-08
+
 ### Changed
 
 - `sutest-tui` is a real dashboard on every platform. Windows Python ships no curses
@@ -17,7 +32,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   frame off the window. Panels gained Help and a live Doctor, and the dashboard can act:
   run a watcher pass, run the doctor, add a project, pause, resume or remove the selected
   one, and hand over to `sutest-bot setup`. Those writes go through `sutest-watch`, so
-  the files written are the   ones the watcher reads.
+  the files written are the ones the watcher reads.
 - Settings are editable in the dashboard instead of read-only. The Settings panel walks
   its fields with the arrows, Enter opens the one under the cursor with its current value
   filled in, and Enter saves it to the same config the reviewer reads; a value the reviewer
