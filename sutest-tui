@@ -8,13 +8,14 @@ heads, recent activity and the Doctor report. It writes nothing.
     sutest-tui              # the interactive dashboard
     sutest-tui --plain      # print the data panels and exit (pipes, logs)
 
-When stdout is not a TTY the plain panels are printed instead of starting curses.
+When stdout is not a TTY the plain panels are printed instead of starting curses,
+and on a platform whose Python ships no curses module (Windows) the plain panels
+are printed with a note: the dashboard is a reader, so the data is still there.
 """
 
 from __future__ import annotations
 
 import argparse
-import curses
 import json
 import os
 import re
@@ -22,6 +23,33 @@ import subprocess
 import sys
 import urllib.parse
 from pathlib import Path
+
+try:
+    import curses
+except ImportError:  # the Windows builds of CPython ship no _curses module
+    curses = None  # type: ignore[assignment]
+
+def _utf8_console() -> None:
+    """The panels carry prose with em dashes, and a cp932 console cannot encode
+    them: without this the dashboard dies on its own output.
+
+    Windows keeps its own code page, so UTF-8 is asked for explicitly there; a
+    console that still cannot encode a character gets a replacement rather than an
+    exception.
+    """
+    if os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+        except Exception:  # no console attached, or no kernel32 to ask
+            pass
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
+
+_utf8_console()
 
 HOME = Path.home()
 
@@ -248,7 +276,10 @@ def key_present() -> bool:
     if os.environ.get(name, "").strip():
         return True
     try:
-        if (CREDENTIALS.exists() and (CREDENTIALS.stat().st_mode & 0o077) == 0
+        # Windows mode bits are not meaningful, so the per-user config directory is
+        # the protection there; the same rule the reviewer applies.
+        if (CREDENTIALS.exists()
+                and (os.name == "nt" or (CREDENTIALS.stat().st_mode & 0o077) == 0)
                 and CREDENTIALS.read_text(encoding="utf-8").strip()):
             return True
     except OSError:
@@ -471,6 +502,13 @@ def main(argv: list[str]) -> int:
     state = read_json(STATE)
     if args.plain or not sys.stdout.isatty() or not sys.stdin.isatty():
         print(plain(state))
+        return 0
+    if curses is None:
+        print(plain(state))
+        print("\nthe interactive dashboard needs the curses module, which this "
+              "platform does not ship; the panels above are the plain output "
+              "(`sutest-tui --plain` prints it on any platform).",
+              file=sys.stderr)
         return 0
     try:
         curses.wrapper(run, state)

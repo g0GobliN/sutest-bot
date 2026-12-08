@@ -38,6 +38,35 @@ jobs:
           ./sutest-watch --help >/dev/null
           ./sutest-tui --help >/dev/null
 
+  windows:
+    # The scripts carry Windows branches a Linux runner never reaches: the console
+    # encoding that cp932 breaks, the POSIX-only key-file mode check, and the
+    # dashboard on a Python that ships no curses module.
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.11", "3.13"]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Compile the executables
+        run: python -m py_compile sutest-bot sutest-watch sutest-tui
+      - name: Run the test suite
+        run: python -m unittest discover -s tests -v
+      - name: The commands answer on Windows
+        run: |
+          python sutest-bot > bare.txt || true
+          grep -q "sutest-bot setup" bare.txt
+          python sutest-watch --help > /dev/null
+          python sutest-tui --plain > /dev/null
+          python sutest-tui > /dev/null 2>&1
+
   package:
     runs-on: ubuntu-latest
     steps:
