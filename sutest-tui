@@ -438,22 +438,27 @@ def settings_lines(selected: int = 0) -> list[str]:
 
 
 def short_path(value) -> str:
-    """A path with the home directory as ``~``: a screen should not carry a name."""
+    """A path with the home directory as ``~``: a screen should not carry a name.
+
+    Compared on one separator spelling, because a config may hold
+    ``C:\\Users\\someone\\repos`` while ``HOME`` is ``C:/Users/someone``, or the
+    reverse; matching raw strings left the account name on screen. The tail is
+    sliced from the same flattened string the prefix matched, so the offset is
+    always right, and the tail keeps the spelling of the original path.
+    """
     text = str(value)
-    home = str(HOME)
-    # Compare with one separator spelling, then keep the tail as it was written.
-    # A config may hold `C:\Users\someone\repos` while HOME is `C:/Users/someone`,
-    # or the reverse, and matching raw strings left the name on screen.
     flat = text.replace("\\", "/")
-    for base in (home, home.replace("\\", "/")):
-        wide = base.replace("\\", "/")
+    home = str(HOME)
+    separator = "\\" if "\\" in text and "/" not in text else "/"
+    for base in {home, home.replace("\\", "/"), home.replace("/", "\\")}:
+        wide = base.replace("\\", "/").rstrip("/")
+        if not wide:
+            continue
         if flat == wide:
             return "~"
         if flat.startswith(wide + "/"):
-            # The tail keeps its own spelling: shorten only the home prefix.
-            tail = text[len(base):].lstrip("/\\") if text.startswith(base) else flat[len(wide) + 1:]
-            separator = "\\" if "\\" in text and "/" not in text else "/"
-            return "~" + separator + tail.replace("/", separator)
+            tail = flat[len(wide) + 1:]
+            return "~" + separator + (tail.replace("/", separator) if separator == "\\" else tail)
     return text
 
 

@@ -408,6 +408,11 @@ class Privacy(unittest.TestCase):
                              "~/AppData/Local/x")
             self.assertEqual(tui.short_path("C:\\Users\\someone\\repos"),
                              "~\\repos")
+            # A mixed spelling is one path: shorten the prefix, keep the tail.
+            self.assertEqual(tui.short_path("C:/Users/someone/repos/x"), "~/repos/x")
+            self.assertEqual(tui.short_path("C:/Users/someone"), "~")
+            # A path outside the home directory is untouched.
+            self.assertEqual(tui.short_path("/srv/data"), "/srv/data")
             self.assertEqual(tui.short_path("D:/work"), "D:/work")
 
     def test_a_settings_panel_never_carries_the_user_name(self):
