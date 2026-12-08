@@ -4,6 +4,22 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-08
+
+### Fixed
+
+- Windows: `sutest-bot setup` offered to install the watcher *service* and planned a
+  systemd unit in `~/.config/systemd/user`, which nothing on Windows reads. Setup now
+  says there is no user service on Windows and what to do instead — keep
+  `sutest-watch` running in a terminal, or add it to Task Scheduler at logon. The
+  dashboard's service panel and `sutest-bot doctor` say the same rather than reporting
+  a missing install.
+- Windows: all three commands switched the console to UTF-8 and never switched it back.
+  The code page belongs to the console, not to the process, so the shell handed control
+  afterwards could repaint its prompt over the last lines on screen. The code page is
+  now changed only when it is not already UTF-8, and restored when the process ends.
+- `setup --dry-run` said "would" twice: `Service: would — would write …`.
+
 ## [0.1.2] - 2026-12-08
 
 ### Fixed

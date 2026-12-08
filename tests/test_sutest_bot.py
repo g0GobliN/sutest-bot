@@ -1677,7 +1677,8 @@ class Setup(unittest.TestCase):
     def test_a_missing_unit_is_written_and_a_missing_systemctl_is_reported(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "sutest-watch.service"
-            with mock.patch.object(prcheck, "service_path", return_value=path), \
+            with mock.patch.object(prcheck, "_systemd_units_apply", return_value=True), \
+                    mock.patch.object(prcheck, "service_path", return_value=path), \
                     mock.patch.object(prcheck.shutil, "which", return_value=None):
                 state, _ = prcheck.install_service(30)
             self.assertEqual(state, "manual")
@@ -1687,11 +1688,39 @@ class Setup(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "sutest-watch.service"
             path.write_text("custom\n", encoding="utf-8")
-            with mock.patch.object(prcheck, "service_path", return_value=path), \
+            with mock.patch.object(prcheck, "_systemd_units_apply", return_value=True), \
+                    mock.patch.object(prcheck, "service_path", return_value=path), \
                     mock.patch.object(prcheck.shutil, "which", return_value=None):
                 state, _ = prcheck.install_service(30)
             self.assertEqual(state, "manual")
             self.assertEqual(path.read_text(encoding="utf-8"), "custom\n")
+
+    def test_a_platform_without_user_services_writes_no_unit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sutest-watch.service"
+            with mock.patch.object(prcheck, "_systemd_units_apply", return_value=False), \
+                    mock.patch.object(prcheck, "service_path", return_value=path):
+                state, detail = prcheck.install_service(30)
+            self.assertEqual(state, "manual")
+            self.assertIn("Task Scheduler", detail)
+            self.assertFalse(path.exists(), "nothing reads a systemd unit on Windows")
+
+    def test_a_dry_run_says_what_it_would_do_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sutest-watch.service"
+            with mock.patch.object(prcheck, "_systemd_units_apply", return_value=True), \
+                    mock.patch.object(prcheck, "service_path", return_value=path):
+                state, detail = prcheck.install_service(30, dry_run=True)
+            self.assertEqual(state, "would")
+            self.assertFalse(detail.startswith("would"), detail)
+            self.assertIn(str(path), detail)
+            self.assertFalse(path.exists())
+
+    def test_the_service_check_names_the_platform_it_is_on(self):
+        with mock.patch.object(prcheck, "_systemd_units_apply", return_value=False):
+            state = prcheck._service_check()
+        self.assertEqual(state.status, prcheck.WARNING)
+        self.assertIn("sutest-watch", state.detail)
 
 
 class FakeResponse:

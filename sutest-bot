@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import atexit
 import getpass
 import json
 import os
@@ -156,12 +157,30 @@ def _utf8_console() -> None:
     if os.name == "nt":
         try:
             import ctypes
-            ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+            kernel32 = ctypes.windll.kernel32
+            previous = kernel32.GetConsoleOutputCP()
+            # The code page belongs to the console, not to this process, and it
+            # outlives it: a shell handed back a code page it did not set draws
+            # its next prompt over what is already on screen. Change it only when
+            # it is not UTF-8, and put it back on the way out.
+            if previous and previous != 65001:
+                sys.stdout.flush()
+                if kernel32.SetConsoleOutputCP(65001):
+                    atexit.register(lambda page=previous: _put_code_page(page))
         except Exception:  # no console attached, or no kernel32 to ask
             pass
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, ValueError):
+        pass
+
+
+def _put_code_page(page: int) -> None:
+    """Give the console back the code page this process found."""
+    try:
+        import ctypes
+        ctypes.windll.kernel32.SetConsoleOutputCP(page)
+    except Exception:  # the console closed before this ran
         pass
 
 
@@ -2827,6 +2846,9 @@ def _gh_check() -> Diagnosis:
 
 
 def _service_check() -> Diagnosis:
+    if not _systemd_units_apply():
+        return Diagnosis("watcher service", WARNING,
+                         "no user service on this platform; run sutest-watch directly")
     if not shutil.which("systemctl"):
         return Diagnosis("watcher service", WARNING, "systemctl not found; run the watcher directly")
     try:
@@ -3005,6 +3027,11 @@ def service_path() -> pathlib.Path:
     return pathlib.Path.home() / ".config/systemd/user" / SERVICE_NAME
 
 
+def _systemd_units_apply() -> bool:
+    """A systemd user unit is only meaningful away from Windows."""
+    return os.name != "nt"
+
+
 def service_unit_text(interval: int = 120, watcher: str = "") -> str:
     command = watcher or "%h/.local/bin/sutest-watch"
     return (
@@ -3049,6 +3076,11 @@ def register_project(project: str, dry_run: bool = False) -> tuple[bool, str]:
 
 def install_service(interval: int = 120, dry_run: bool = False) -> tuple[str, str]:
     """Install the watcher unit only when there is none; start it either way."""
+    if not _systemd_units_apply():
+        # Writing a unit here would leave a file nothing reads and a setup that
+        # claims a service is running. Say what does work on this platform.
+        return "manual", ("no user service on Windows; keep sutest-watch running in a "
+                          "terminal, or add it to Task Scheduler at logon")
     path = service_path()
     watcher = watcher_path()
     if not watcher:
@@ -3060,7 +3092,7 @@ def install_service(interval: int = 120, dry_run: bool = False) -> tuple[str, st
         if current != text:
             kept = True
     elif dry_run:
-        return "would", f"would write {path}"
+        return "would", f"write {path}"
     else:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -3068,7 +3100,7 @@ def install_service(interval: int = 120, dry_run: bool = False) -> tuple[str, st
         except OSError as error:
             return "failed", f"cannot write {path}: {error}"
     if dry_run:
-        return "would", "would reload and start the user service"
+        return "would", "reload and start the user service"
     if not shutil.which("systemctl"):
         return "manual", "systemctl is not available; start sutest-watch yourself"
     for args in (["daemon-reload"], ["enable", "--now", SERVICE_NAME]):
