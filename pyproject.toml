@@ -28,6 +28,8 @@ classifiers = [
 
 [project.urls]
 Homepage = "https://github.com/g0GobliN/sutest-bot"
+Repository = "https://github.com/g0GobliN/sutest-bot"
+Changelog = "https://github.com/g0GobliN/sutest-bot/blob/main/CHANGELOG.md"
 Issues = "https://github.com/g0GobliN/sutest-bot/issues"
 Security = "https://github.com/g0GobliN/sutest-bot/security/advisories/new"
 
