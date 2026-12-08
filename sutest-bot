@@ -2400,9 +2400,11 @@ def _capped(findings: list[Finding]) -> list[Finding]:
     are buried between restatements of the same point. The cap keeps the worst
     and says below how many were left out, so nothing is lost silently.
     """
+    # Lows first, then the total: slicing before the low cap let the low cap
+    # remove nothing while the total cap removed a real finding.
     ranked = sorted(findings, key=lambda f: (SEVERITY_ORDER.get(
         str(f.severity).lower(), len(SEVERITY_ORDER)), f.where))
-    return _drop_extra_lows(ranked[:MODEL_MAX_FINDINGS])
+    return _drop_extra_lows(ranked)[:MODEL_MAX_FINDINGS]
 
 
 def _drop_extra_lows(findings: list[Finding]) -> list[Finding]:
@@ -2422,17 +2424,23 @@ def _drop_extra_lows(findings: list[Finding]) -> list[Finding]:
 def render(report: Report) -> str:
     pr = report.pr
     deduped = dedupe_findings(report.findings)
-    before = len(deduped)
-    report.findings = _capped(deduped)
-    left = before - len(report.findings)
-    if left:
-        # Say which cap was hit: a round over the total and a round over the low
-        # cap are different complaints, and a note naming the wrong one sends the
-        # reader looking for findings that were never there.
-        reason = (f"the {MODEL_MAX_FINDINGS}-finding cap" if before > MODEL_MAX_FINDINGS
-                  else f"the {MODEL_MAX_LOW}-low cap")
+    # Count each cap separately: a mixed round hits both, and a note naming the
+    # wrong one sends the reader looking for findings that were never there.
+    after_lows = _drop_extra_lows(sorted(
+        deduped, key=lambda f: (SEVERITY_ORDER.get(str(f.severity).lower(),
+                                                  len(SEVERITY_ORDER)), f.where)))
+    report.findings = after_lows[:MODEL_MAX_FINDINGS]
+    dropped = len(deduped) - len(report.findings)
+    if dropped:
+        by_low = len(deduped) - len(after_lows)
+        caps = []
+        if by_low:
+            caps.append(f"the {MODEL_MAX_LOW}-low cap")
+        if dropped > by_low:
+            caps.append(f"the {MODEL_MAX_FINDINGS}-finding cap")
         report.notes.append(
-            f"{left} further finding(s) fell outside {reason}; the worst are listed above")
+            f"{dropped} further finding(s) fell outside {' and '.join(caps)}; "
+            f"the worst are listed above")
     if report.verdict() == "PASS":
         return render_pass(report)
     out = [f"**BOT-REVIEW** · #{pr.get('number')} {pr.get('title')}", ""]
@@ -2490,7 +2498,10 @@ def render(report: Report) -> str:
         # repeating it here made 45% of a review body a copy of the section
         # before it. Only what the table cannot show is listed -- what got
         # fixed, and what this round could not judge.
-        in_table = {_problem_key(f.problem) for f in report.findings}
+        # Keyed on where *and* problem: two findings on different lines can share
+        # their first eighty normalised characters, and hiding one because the
+        # other is in the table would drop a finding the reader has not seen.
+        in_table = {(f.where, _problem_key(f.problem)) for f in report.findings}
         seen_carried: set[tuple[str, str]] = set()
         hidden = 0
         for item in report.carried:
@@ -2499,9 +2510,10 @@ def render(report: Report) -> str:
                 continue
             seen_carried.add(key)
             problem = str(item.get("problem") or "")
-            shown = (_problem_key(problem) in in_table
-                     or _problem_key("[the fix says no change is needed] "
-                                     + problem) in in_table)
+            where = str(item.get("where") or "")
+            shown = ((where, _problem_key(problem)) in in_table
+                     or (where, _problem_key("[the fix says no change is needed] "
+                                             + problem)) in in_table)
             if item["status"] == "still present" and shown:
                 hidden += 1
                 continue

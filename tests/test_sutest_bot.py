@@ -723,6 +723,41 @@ class CappedFindings(unittest.TestCase):
         self.assertEqual(prcheck._capped(findings), findings)
 
 
+class TheCapsDoNotEatRealFindings(unittest.TestCase):
+    def test_a_blocker_survives_a_flood_of_lows(self):
+        findings = [prcheck.Finding("low", f"a.py:{n}", "p", "f") for n in range(20)]
+        findings.append(prcheck.Finding("blocker", "a.py:99", "data loss", "fix"))
+        capped = prcheck._capped(findings)
+        self.assertEqual([f.severity for f in capped].count("blocker"), 1)
+
+    def test_a_mixed_round_names_both_caps(self):
+        report = prcheck.Report({"number": 1, "title": "t", "baseRefName": "main",
+                                 "headRefName": "b", "additions": 1, "deletions": 1,
+                                 "changedFiles": 1, "base": {"sha": "x"}})
+        for n in range(6):
+            report.add("low", f"a.py:{n}", f"low defect {n}.", "f")
+        for n in range(6):
+            report.add("high", f"b.py:{n}", f"high defect {n}.", "f")
+        report.notes.append("code review: 2 changed source file(s)")
+        body = prcheck.render(report)
+        self.assertIn("3-low cap", body)
+        self.assertIn("8-finding cap", body)
+
+
+class ASharedPrefixIsNotTheSameFinding(unittest.TestCase):
+    def test_a_finding_on_another_line_is_still_listed(self):
+        report = prcheck.Report({"number": 1, "title": "t", "baseRefName": "main",
+                                 "headRefName": "b", "additions": 1, "deletions": 1,
+                                 "changedFiles": 1, "base": {"sha": "x"}})
+        shared = "the parser drops a case in the guard clause. " * 2
+        report.add("high", "a.py:1", shared, "fix")
+        report.carried = [{"where": "z.py:9", "problem": shared, "fix": "f",
+                           "status": "still present", "reason": "unchanged"}]
+        report.notes.append("code review: 1 changed source file(s)")
+        body = prcheck.render(report)
+        self.assertIn("z.py:9", body)
+
+
 class Prompt(unittest.TestCase):
     def _prompt(self, **overrides):
         parts = dict(pr={"number": 9, "title": "fix: x", "body": "body"},
