@@ -392,6 +392,33 @@ class NotATerminal(Offline):
         self.assertIn("== Settings ==", text)
 
 
+class Privacy(unittest.TestCase):
+    def test_the_home_directory_is_shown_as_a_tilde(self):
+        with mock.patch.object(tui, "HOME", Path("C:/Users/someone")):
+            self.assertEqual(tui.short_path("C:/Users/someone"), "~")
+            self.assertEqual(tui.short_path("C:/Users/someone/AppData/Local/x"),
+                             "~/AppData/Local/x")
+            self.assertEqual(tui.short_path("C:\\Users\\someone\\repos"),
+                             "~\\repos")
+            self.assertEqual(tui.short_path("D:/work"), "D:/work")
+
+    def test_a_settings_panel_never_carries_the_user_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            old = (tui.HOME, tui.STATE, tui.REPOS, tui.PAUSED, tui.LOG, tui.CONFIG)
+            tui.HOME = home
+            tui.STATE = home / "data" / "state.json"
+            tui.REPOS, tui.PAUSED = home / "repos", home / "paused"
+            tui.LOG, tui.CONFIG = home / "reviewer.log", home / "config.json"
+            try:
+                body = "\n".join(tui.settings_lines(0))
+            finally:
+                (tui.HOME, tui.STATE, tui.REPOS, tui.PAUSED, tui.LOG,
+                 tui.CONFIG) = old
+        self.assertNotIn(str(home), body)
+        self.assertIn("~", body)
+
+
 class Settings(Offline):
     """Settings are edited in place; the key goes to the key file, not the config."""
 
