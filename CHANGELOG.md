@@ -4,6 +4,23 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-08
+
+### Fixed
+
+- Windows: the installed commands returned success whatever the review said. Windows
+  cannot replace a process image, so `os.execv` started the script separately and the
+  wrapper exited 0 immediately; the verdict is in the exit code (0 PASS, 1
+  NEEDS_REVISION, 2 BLOCK, 4 ERROR), and the watcher reads it, so on Windows every
+  review looked like a pass. The wrapper now waits for the script and exits with its
+  code.
+
+### Changed
+
+- This release also carries the review-engine work merged from `main` after 0.1.1 was
+  cut: manifest context is matched by basename, both quote styles, the increment call
+  reports its own failure, and a diff without a manifest asks for no context.
+
 ## [0.1.1] - 2026-12-08
 
 ### Fixed
