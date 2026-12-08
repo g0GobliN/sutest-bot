@@ -8,21 +8,31 @@ that installed the package, so a virtual environment or pipx stays isolated.
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 
 
 def _run(name: str) -> None:
-    """Replace this wrapper with the script, under the installing interpreter.
+    """Run the script under the installing interpreter.
 
-    ``execv`` gives the script its real ``__file__`` and a real ``argv[0]``, so
-    sibling lookups resolve next to the packaged copy and no state leaks from
-    the wrapper process.
+    On POSIX ``execv`` replaces this wrapper, so the script gets its real
+    ``__file__`` and ``argv[0]``, sibling lookups resolve next to the packaged
+    copy, and no state leaks from the wrapper process.
+
+    Windows cannot replace a process image: ``execv`` starts the script as a
+    separate process and exits 0 at once. The verdict would then be lost, which
+    matters because these commands use their exit code as the answer (0 PASS,
+    1 NEEDS_REVISION, 2 BLOCK, 4 ERROR) and the watcher reads it. There the
+    wrapper waits for the script and exits with the code it gave.
     """
     path = Path(__file__).resolve().parent / name
     if not path.exists():
         raise SystemExit(f"{name} is missing from the installed package; reinstall sutest-bot")
-    os.execv(sys.executable, [sys.executable, str(path), *sys.argv[1:]])
+    call = [sys.executable, str(path), *sys.argv[1:]]
+    if os.name == "nt":
+        raise SystemExit(subprocess.run(call).returncode)
+    os.execv(sys.executable, call)
 
 
 def bot() -> None:
