@@ -144,12 +144,42 @@ class GhError(RuntimeError):
     """
 
 
+def _utf8_console() -> None:
+    """Reports are prose with em dashes and middle dots in them, and a cp932
+    console (the Windows default in Japan) cannot encode those: without this the
+    review crashes while printing its own verdict.
+
+    Windows keeps its own code page, so UTF-8 is asked for explicitly there; a
+    console that still cannot encode a character gets a replacement rather than an
+    exception.
+    """
+    if os.name == "nt":
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+        except Exception:  # no console attached, or no kernel32 to ask
+            pass
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
+
+_utf8_console()
+
+
 def gh(*args: str, check: bool = True) -> str:
     call = ["gh", *args]
     if REPO and args[:1] in (("pr",), ("issue",), ("repo",), ("run",)) and "-R" not in args:
         # `gh <group> <subcommand> -R owner/name …`
         call = ["gh", args[0], args[1], "-R", REPO, *args[2:]] if len(args) > 1 else ["gh", *args]
-    proc = subprocess.run(call, capture_output=True, text=True)
+    try:
+        proc = subprocess.run(call, capture_output=True, text=True)
+    except FileNotFoundError as error:
+        raise GhError(
+            "the GitHub CLI (gh) is not on PATH: install it from https://cli.github.com, "
+            "run `gh auth login`, then `sutest-bot doctor`"
+        ) from error
     if check and proc.returncode != 0:
         raise GhError(f"gh {' '.join(args)} failed: {proc.stderr.strip()}")
     return proc.stdout
@@ -3633,7 +3663,20 @@ def issue_main(argv: list[str]) -> int:
         return 4
 
 
+BARE_USAGE = """sutest-bot - review one pull request, triage one issue.
+
+  sutest-bot setup                        configure the model and the projects
+  sutest-bot doctor                       check the installation
+  sutest-bot 12 --repo owner/name         review that pull request
+  sutest-bot issue 7 --repo owner/name    triage that issue
+  sutest-bot --help                       every flag
+"""
+
+
 def main(argv: list[str]) -> int:
+    if not argv:
+        print(BARE_USAGE)
+        return 2
     if argv and argv[0] == "config":
         return config_main(argv[1:])
     if argv and argv[0] == "setup":
