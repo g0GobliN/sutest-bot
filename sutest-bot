@@ -1475,8 +1475,9 @@ def referenced_files(diff_text: str, repo: str, sha: str,
         if not body.strip():
             continue
         take = body[:min(per_file, budget)]
-        budget -= len(take)
+        # The header is part of the block, so it is part of the budget.
         out.append(f"--- {path}\n{take}")
+        budget -= len(take) + len(path) + 5
     if not out:
         return ""
     return ("\n\nThe head of the files these claims depend on. Check a claim against this "
@@ -1944,44 +1945,36 @@ def comments_block(comments: list[dict]) -> str:
     return "\n".join(block)
 
 
-def _compare_failed(repo: str, previous: str, sha: str) -> bool:
-    """Whether the empty increment came from a failed call rather than a same tree."""
-    if not repo or not previous or not sha:
-        return False
-    try:
-        proc = subprocess.run(
-            ["gh", "api", "-H", "Accept: application/vnd.github.v3.diff",
-             f"repos/{repo}/compare/{previous}...{sha}"],
-            capture_output=True, text=True, timeout=60)
-    except (OSError, subprocess.SubprocessError):
-        return True
-    return proc.returncode != 0
-
-
-def changes_since(repo: str, previous: str, sha: str) -> str:
-    """The diff the fix commit added after the commit this review answers.
+def changes_since(repo: str, previous: str, sha: str) -> tuple[str, bool]:
+    """(the diff the fix added, whether the compare call failed).
 
     ``gh pr diff`` shows the whole pull request on every round, so a fix can
     disappear inside a large diff. The comparison endpoint gives the increment
     alone and lets the model judge a finding against the lines that changed.
+
+    The failure is reported rather than returned as an empty string: "" meant
+    both "same tree" and "the call failed", and the caller printed the wrong one.
+    Asking a second time to disambiguate doubled the call and its timeout.
     """
-    if not previous or not sha:
-        return ""
-    if previous == sha:
-        return ""
+    if not previous or not sha or previous == sha:
+        return "", False
+    if not repo:
+        # Nothing to ask: this is not a failed call, and saying so would send the
+        # author looking for a failure that never happened.
+        return "", False
     try:
         proc = subprocess.run(
             ["gh", "api", "-H", "Accept: application/vnd.github.v3.diff",
              f"repos/{repo}/compare/{previous}...{sha}"],
             capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError):
-        return ""
+        return "", True
     if proc.returncode != 0:
-        return ""
+        return "", True
     text = proc.stdout.strip()
     if len(text) > MODEL_MAX_INCREMENT:
         text = text[:MODEL_MAX_INCREMENT] + "\n[changes truncated]"
-    return text
+    return text, False
 
 
 def model_prompt(pr: dict, previous: list[dict] | None, ci: str,
@@ -2196,8 +2189,9 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
         # Kept before trimming: the settle checks below ask about the net change of
         # the whole pull request, and trim_diff drops files nobody cited.
         whole = diff_text
+        compare_failed = False
         if not increment and previous_commit:
-            increment = changes_since(repo, previous_commit, sha)
+            increment, compare_failed = changes_since(repo, previous_commit, sha)
         diff_text = trim_diff(diff_text, previous, MODEL_MAX_DIFF)
     except (SystemExit, GhError) as error:
         print(f"model review unavailable: {error}", file=sys.stderr)
@@ -2222,7 +2216,7 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
         # really differs but whose compare call failed, and one that adds nothing
         # to this diff. Naming the wrong one sends the author looking for a change
         # that is not there.
-        if _compare_failed(repo, previous_commit, sha):
+        if compare_failed:
             report.notes.append(
                 f"changes since {previous_commit[:7]}: the compare call failed, so "
                 f"the fix was judged from the whole diff")
@@ -4092,7 +4086,7 @@ def review(args) -> int:
     # The second needs the comments and the diff, so both are read here once and
     # handed to the model as well instead of being fetched twice.
     comments = other_review_comments(repo, number) if repo and number else []
-    increment = changes_since(repo, previous_commit, sha) if previous_commit else ""
+    increment = changes_since(repo, previous_commit, sha)[0] if previous_commit else ""
     whole = ""
     if repo and number:
         try:
