@@ -3,6 +3,7 @@
 import importlib.machinery
 import importlib.util
 import contextlib
+import io
 import os
 import subprocess
 import sys
@@ -359,6 +360,19 @@ class Lifecycle(unittest.TestCase):
             watch.pass_once(state, dry_run=False, limit=5, bots=False, hours=24,
                             auto=True, issues=False)
         self.assertTrue(pulls.called)
+
+
+class ConsoleEncoding(unittest.TestCase):
+    """A console that cannot encode the log line must not kill the watcher."""
+
+    def test_an_em_dash_does_not_raise_on_a_cp932_console(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "reviewer.log"
+            narrow = io.TextIOWrapper(io.BytesIO(), encoding="cp932", errors="strict")
+            with mock.patch.object(sys, "stdout", narrow), \
+                    mock.patch.object(watch, "LOG", log):
+                watch.log("no repository has a commit in the last 24h — nothing to watch")
+            self.assertIn("—", log.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
