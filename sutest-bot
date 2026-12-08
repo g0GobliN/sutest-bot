@@ -1735,6 +1735,19 @@ def _named_removed(item: dict, diff_text: str, head: str) -> str:
     return ""
 
 
+def _names_deleted_code(item: dict, diff_text: str, repo: str, sha: str) -> bool:
+    """True when a finding quotes a name this diff removes and the head lacks.
+
+    Reuses the carried-finding rule, now for a brand-new finding too: two rounds
+    argued about a function the commit under review had deleted, because only a
+    carried item was ever checked against the head.
+    """
+    cited = str(item.get("where") or "").rpartition(":")[0] or str(item.get("where") or "")
+    if not cited or cited == "?":
+        return False
+    return bool(_named_removed(item, diff_text, head_text(repo, sha, cited)))
+
+
 def _symbols(item: dict) -> list[str]:
     """The identifiers a finding names in backticks, longest first."""
     text = " ".join(str(item.get(k) or "") for k in ("problem", "fix"))
@@ -1870,7 +1883,13 @@ def model_prompt(pr: dict, previous: list[dict] | None, ci: str,
         "Read the diff and report only problems this diff introduces. "
         "Answer with JSON only: {\"summary\": \"one sentence about what the change does and its main risk\", "
         "\"findings\": [{\"file\": \"path\", \"line\": 12, \"severity\": \"blocker|high|medium|low\", "
-        "\"problem\": \"what is wrong\", \"fix\": \"the concrete change\"}]}. "
+        "\"problem\": \"what is wrong\", \"fix\": \"the concrete change\", "
+        "\"repro\": \"the exact input, state or line that shows the defect\"}]}. "
+        "Every finding must carry a repro: the smallest input, request or code state that "
+        "demonstrates the defect. A finding you cannot demonstrate is not a defect, so do not "
+        "report one. Do not reason about what a regular expression or a control-flow path "
+        "would do by reading it and calling that a defect; if you are not certain, say so in "
+        "the summary and report nothing. "
         "Put the line number the problem is on. A problem that belongs to the file as a "
         "whole gets the nearest line this diff adds; never send 1 as a placeholder, "
         "because a comment on line 1 hides where the problem is. "
@@ -1970,6 +1989,7 @@ def model_review(diff_text: str, pr: dict,
             "where": where,
             "problem": str(item.get("problem") or "").strip(),
             "fix": str(item.get("fix") or "").strip(),
+            "repro": str(item.get("repro") or "").strip(),
         })
     resolved = []
     for item in parsed.get("resolved") or []:
@@ -2123,6 +2143,19 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
             print(f"dropped a finding that repeats a settled one: {item['where']}",
                   file=sys.stderr)
             continue
+        if whole and repo and sha and _names_deleted_code(item, whole, repo, sha):
+            # The finding quotes a definition this diff deletes and that is in no
+            # added line and in no copy of the cited file at the head: it describes
+            # code that no longer exists.
+            print(f"dropped a finding about code this diff deletes: {item['where']}",
+                  file=sys.stderr)
+            continue
+        if not item.get("repro") and item["severity"] in (HIGH, BLOCK):
+            # A blocking claim the model could not demonstrate is not a blocker.
+            # It stays in the table at LOW, marked, so the author still reads it.
+            item = {**item, "severity": LOW,
+                    "problem": "[no repro: unproven] " + item["problem"]}
+            key = item["where"] + "|" + item["problem"]
         if _states_no_defect(item["problem"], item["fix"]):
             print(f"dropped a finding whose fix asks for nothing: {item['where']}",
                   file=sys.stderr)
