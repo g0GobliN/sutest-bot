@@ -4,6 +4,35 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-08
+
+### Fixed
+
+- Windows: the watcher and the dashboard died with `UnicodeEncodeError` printing their
+  own lines, because a cp932 console cannot encode the em dashes those lines contain.
+  All three commands now ask the console for UTF-8 and replace anything it still cannot
+  render; the log file stays UTF-8, so the record is exact.
+- Windows: the dashboard reported no key while a key file existed — the POSIX mode
+  check rejects every Windows file, which has no group or other bits. It now applies
+  the same platform rule the reviewer already used.
+- `sutest-tui` crashed on import on every Windows Python, which ships no `_curses`
+  module. It now prints the panels as text and says why the interactive dashboard is
+  unavailable.
+- `sutest-bot` with no arguments ran a review and failed with `[WinError 2]` when `gh`
+  was missing. It now prints the ways to start, and a missing `gh` is named with the
+  install link instead of a raw `FileNotFoundError`.
+
+### Added
+
+- A `windows-latest` CI job (Python 3.9, 3.11 and 3.13) runs the suite and the three
+  commands, so the Windows branches are exercised rather than assumed.
+
+### Changed
+
+- README: install, then `sutest-bot setup`, then usage. The three commands are named at
+  install time, the dashboard included, and the install-from-a-checkout instructions
+  moved to Contributing.
+
 ## [Unreleased]
 
 The review-engine entries below landed in #17; this branch adds the public

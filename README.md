@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/g0GobliN/sutest-bot/main/assets/logo/sutest-bot.png" width="180" alt="sutest-bot — an engraved stone seal with a machine aperture eye, cream on navy.">
+  <img src="https://raw.githubusercontent.com/g0GobliN/sutest-bot/main/assets/logo/sutest-bot.png" width="180" alt="sutest-bot — an engraved stone seal with a carved eye and one verdict bar, cream on navy.">
 </p>
 
 <h1 align="center">SUTEST BOT</h1>
@@ -28,40 +28,23 @@ One command:
 python -m pip install sutest-bot
 ```
 
-Or keep it out of your system Python:
+You need Python 3.9 or newer and the `gh` CLI, authenticated once with `gh auth login`
+(the token needs `repo` scope on a classic token). That is the whole prerequisite list:
+the model, the API key and the projects are all set up in the next step.
 
-```bash
-pipx install sutest-bot
-```
+That one install gives you three commands:
 
-Either way you get three commands on `PATH`: `sutest-bot`, `sutest-watch` and `sutest-tui`.
-
-### Requirements
-
-| | |
+| Command | What it is for |
 |---|---|
-| **Python** | 3.9 or newer. Both scripts use the standard library only. |
-| **GitHub** | The `gh` CLI, authenticated with a token that can read pull requests, post reviews, comments and commit statuses, and edit issues (`repo` scope on a classic token). |
-| **A model** | Optional. Configure one with `sutest-bot setup`; without a key only the deterministic checks run. The key is never written to the repository or a log. |
+| **`sutest-bot`** | reviews one pull request, or triages one issue |
+| **`sutest-watch`** | finds your projects and reviews every new push, on a loop |
+| **`sutest-tui`** | the dashboard: what was reviewed, what was labelled, the doctor report |
 
-### From source
+`sutest-tui` is a reader — it opens the same state the other two write. On a platform
+without `curses` (Windows) it prints the same panels as text instead.
 
-```bash
-git clone https://github.com/g0GobliN/sutest-bot.git
-cd sutest-bot
-python -m pip install --user .
-```
-
-Or without installing, into any directory on `PATH`:
-
-```bash
-cp sutest-bot sutest-watch sutest-tui ~/.local/bin/
-chmod +x ~/.local/bin/sutest-bot ~/.local/bin/sutest-watch ~/.local/bin/sutest-tui
-```
-
-`sutest-watch` runs `~/.local/bin/sutest-bot`, so keep both in that directory or put it first on `PATH`. The pip and pipx installs create the three commands as console entry points, with the scripts they run installed inside the package; a virtual environment or pipx therefore stays isolated, and the commands run under the interpreter of the environment that installed the package.
-
-`sutest-tui` is the optional dashboard; it reads the same state and writes nothing.
+If you keep tools in their own environment, `pipx install sutest-bot` installs the same
+three commands when you have pipx.
 
 ---
 
@@ -71,16 +54,24 @@ chmod +x ~/.local/bin/sutest-bot ~/.local/bin/sutest-watch ~/.local/bin/sutest-t
 sutest-bot setup
 ```
 
-The wizard:
+The wizard is the setup. In one pass it:
 
 1. shows `gh` authentication status;
 2. asks which API to use — a preset (CommandCode, OpenAI, Anthropic, DeepSeek, Groq, OpenRouter) or a custom OpenAI/Anthropic-compatible endpoint;
 3. asks for the base URL, model id and key; a key can be exported instead of saved;
-4. asks where you keep your projects, with your home directory as the default;
+4. asks where you keep your projects, with your home directory as the default — every
+   repository under it is found from then on, so there is no folder to register by hand;
 5. asks which GitHub owner(s) to watch (default: the authenticated account);
 6. writes `~/.config/sutest-bot/config.json` and offers the watcher service.
 
 It never prints or writes the key: a key typed at the prompt is used for that run only, and the wizard prints the `export` line to make it permanent. An existing service unit is never overwritten.
+
+Then check the installation and look at what it found:
+
+```bash
+sutest-bot doctor        # PASS / WARNING / FAIL for each piece
+sutest-tui               # the dashboard over the same state
+```
 
 For a scripted install, `--service` installs and starts the unit; an interactive run asks instead:
 
@@ -453,9 +444,14 @@ from the `pr-reviewer` equivalents, and the first save writes the new path.
   in CI.
 - GitHub forbids approving a pull request you authored, so on your own pull requests the
   pass signal is the `bot-review` commit status, not an approval badge.
-- The dashboard needs the standard library `curses` module. The Windows builds of Python
-  do not ship it, so `sutest-tui` is unavailable there; `sutest-bot` and `sutest-watch`
-  work normally.
+- The interactive dashboard needs the standard library `curses` module. The Windows
+  builds of Python do not ship it, so `sutest-tui` prints its panels as text there
+  instead of opening the dashboard; `sutest-bot` and `sutest-watch` are unaffected.
+  A cp932 console cannot encode the em dashes in the reports and log lines, so on
+  Windows the scripts ask the console for UTF-8 and replace anything it still cannot
+  render rather than failing.
+- Group and other permission bits do not exist on Windows, so the key-file mode check
+  is POSIX-only; the per-user configuration directory is the protection there.
 - The deterministic checks are heuristics (credential patterns, conflict markers,
   leftover debug, tests for source changes); the model pass is what reads intent.
 
@@ -472,3 +468,25 @@ git clone https://github.com/g0GobliN/sutest-bot.git
 cd sutest-bot
 python -m unittest discover -s tests -v
 ```
+
+The suite runs on Linux and on Windows in CI, because the scripts carry Windows
+branches a Linux runner never reaches: the console encoding, the POSIX-only mode
+checks and the curses-less dashboard.
+
+### Install from a checkout
+
+```bash
+python -m pip install --user .
+```
+
+Or copy the three scripts into a directory on `PATH`:
+
+```bash
+cp sutest-bot sutest-watch sutest-tui ~/.local/bin/
+chmod +x ~/.local/bin/sutest-bot ~/.local/bin/sutest-watch ~/.local/bin/sutest-tui
+```
+
+`sutest-watch` runs `sutest-bot` from `~/.local/bin`, so keep the three together or put
+that directory first on `PATH`. The pip and pipx installs create them as console entry
+points with the scripts they run installed inside the package, so a virtual environment
+or pipx stays isolated and the commands run under the interpreter that installed them.
