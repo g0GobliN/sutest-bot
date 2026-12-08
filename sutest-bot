@@ -187,17 +187,132 @@ def _put_code_page(page: int) -> None:
 _utf8_console()
 
 
+# Where an installer puts gh when the PATH this process inherited has not caught up.
+GH_INSTALL_PATHS = (
+    r"C:\Program Files\GitHub CLI\gh.exe",
+    "/opt/homebrew/bin/gh",
+    "/usr/local/bin/gh",
+    "/usr/bin/gh",
+)
+
+
+def _gh_binary() -> str:
+    """The gh executable: PATH first, then where an installer just put it.
+
+    A running process cannot see a PATH change made after it started, so a setup
+    that installs gh itself would otherwise have to be run again from a new shell.
+    """
+    found = shutil.which("gh")
+    if found:
+        return found
+    for candidate in GH_INSTALL_PATHS:
+        path = pathlib.Path(os.path.expandvars(candidate))
+        if path.is_file():
+            return str(path)
+    return ""
+
+
+def _platform() -> str:
+    return "windows" if os.name == "nt" else "macos" if sys.platform == "darwin" else "linux"
+
+
+def gh_install_command(platform: str = "", which=None, is_root: bool = False,
+                       can_elevate: bool = False) -> list[str]:
+    """The command that installs gh here, or [] when this machine has no route.
+
+    A privileged command is returned only when it needs no password: a wizard that
+    sits on a sudo prompt is worse than one line the user can paste.
+    """
+    find = which or shutil.which
+    platform = platform or _platform()
+    if platform == "windows":
+        if find("winget"):
+            return ["winget", "install", "--id", "GitHub.cli", "--exact",
+                    "--accept-package-agreements", "--accept-source-agreements"]
+        if find("choco"):
+            return ["choco", "install", "gh", "-y"]
+        return []
+    if platform == "macos":
+        return ["brew", "install", "gh"] if find("brew") else []
+    for manager, command in (
+            ("dnf", ["dnf", "install", "-y", "gh"]),
+            ("zypper", ["zypper", "--non-interactive", "install", "gh"]),
+            ("pacman", ["pacman", "-S", "--noconfirm", "github-cli"]),
+            ("apt-get", ["apt-get", "install", "-y", "gh"])):
+        if not find(manager):
+            continue
+        if is_root:
+            return command
+        return ["sudo", *command] if can_elevate else []
+    return []
+
+
+def gh_install_hint(platform: str = "", which=None) -> str:
+    """The line a person can paste when this run may not install for them."""
+    find = which or shutil.which
+    platform = platform or _platform()
+    if platform == "windows":
+        return "winget install --id GitHub.cli --exact"
+    if platform == "macos":
+        return "brew install gh"
+    if find("apt-get"):
+        return "sudo apt install gh  (see github.com/cli/cli#installation)"
+    if find("dnf"):
+        return "sudo dnf install gh"
+    if find("pacman"):
+        return "sudo pacman -S github-cli"
+    return "https://cli.github.com"
+
+
+def install_gh(dry_run: bool = False) -> tuple[bool, str]:
+    """Install the GitHub CLI when this machine has an installer for it."""
+    is_root = os.name != "nt" and getattr(os, "geteuid", lambda: 1)() == 0
+    can_elevate = is_root
+    if os.name != "nt" and not is_root and shutil.which("sudo"):
+        try:
+            can_elevate = subprocess.run(["sudo", "-n", "true"], capture_output=True,
+                                         timeout=10).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            can_elevate = False
+    command = gh_install_command(is_root=is_root, can_elevate=can_elevate)
+    if not command:
+        return False, f"no installer this run may use; install it yourself: {gh_install_hint()}"
+    if dry_run:
+        return True, f"would run {' '.join(command)}"
+    try:
+        # Deliberately not silent: the platform installer may need to ask for
+        # consent itself, and a blocked prompt is worse than a failed one.
+        proc = subprocess.run(command, capture_output=True, text=True, timeout=900)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return False, f"{' '.join(command)}: {error}"
+    binary = _gh_binary()
+    if not binary:
+        # A platform installer reports its own failures as a log path; the exit
+        # code and the command to run by hand are more useful than that path.
+        return False, (f"'{' '.join(command)}' did not finish — a platform installer can "
+                       "need an elevation prompt; run it in a terminal yourself, then "
+                       "re-run setup")
+    try:
+        version = subprocess.run([binary, "--version"], capture_output=True, text=True,
+                                 timeout=60).stdout.splitlines()[0]
+    except (OSError, subprocess.TimeoutExpired, IndexError):
+        version = binary
+    return True, f"{version} — next: `gh auth login`"
+
+
 def gh(*args: str, check: bool = True) -> str:
-    call = ["gh", *args]
+    binary = _gh_binary() or "gh"
+    call = [binary, *args]
     if REPO and args[:1] in (("pr",), ("issue",), ("repo",), ("run",)) and "-R" not in args:
         # `gh <group> <subcommand> -R owner/name …`
-        call = ["gh", args[0], args[1], "-R", REPO, *args[2:]] if len(args) > 1 else ["gh", *args]
+        call = ([binary, args[0], args[1], "-R", REPO, *args[2:]]
+                if len(args) > 1 else [binary, *args])
     try:
         proc = subprocess.run(call, capture_output=True, text=True)
     except FileNotFoundError as error:
         raise GhError(
-            "the GitHub CLI (gh) is not on PATH: install it from https://cli.github.com, "
-            "run `gh auth login`, then `sutest-bot doctor`"
+            "the GitHub CLI (gh) is not installed: `sutest-bot setup` offers to install it, "
+            "or see https://cli.github.com; then run `gh auth login`"
         ) from error
     if check and proc.returncode != 0:
         raise GhError(f"gh {' '.join(args)} failed: {proc.stderr.strip()}")
@@ -2833,10 +2948,12 @@ def _repo_entry_ok(line: str) -> bool:
 
 
 def _gh_check() -> Diagnosis:
-    if not shutil.which("gh"):
-        return Diagnosis("GitHub CLI", FAIL, "gh is not on PATH; install it from cli.github.com")
+    binary = _gh_binary()
+    if not binary:
+        return Diagnosis("GitHub CLI", FAIL,
+                         "not installed; `sutest-bot setup` can install it (or see cli.github.com)")
     try:
-        proc = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True,
+        proc = subprocess.run([binary, "auth", "status"], capture_output=True, text=True,
                               timeout=10)
     except (OSError, subprocess.TimeoutExpired) as error:
         return Diagnosis("GitHub CLI", WARNING, f"auth status could not be read: {error}")
@@ -3132,7 +3249,7 @@ def _confirm(prompt: str) -> bool:
 
 def gh_login() -> str:
     """The authenticated login, or "" with a reason printed. Never blocks silently."""
-    if not shutil.which("gh"):
+    if not _gh_binary():
         print("GitHub CLI: not installed, so the owner default is unknown.")
         return ""
     state = _gh_check()
@@ -3222,6 +3339,8 @@ def setup_main(argv: list[str]) -> int:
                         help="non-interactive; accept the shown plan")
     parser.add_argument("--no-service", action="store_true",
                         help="do not install or start the user service")
+    parser.add_argument("--install-gh", action="store_true",
+                        help="install the GitHub CLI when it is missing")
     parser.add_argument("--service", action="store_true",
                         help="install and start the user service without a prompt")
     parser.add_argument("--interval", type=int, default=None,
@@ -3240,6 +3359,19 @@ def setup_main(argv: list[str]) -> int:
 
     gh_state = _gh_check()
     print(f"{gh_state.status:<8} GitHub CLI: {gh_state.detail}")
+    failed = 0
+    if gh_state.status != PASS and gh_state.detail.startswith("not installed") and (
+            args.install_gh or (interactive and _confirm(
+                "Install the GitHub CLI now? [y/N] "))):
+        installed, detail = install_gh(dry_run=args.dry_run)
+        print(f"{PASS if installed else FAIL:<8} GitHub CLI install: {detail}")
+        if not installed:
+            failed += 1
+        elif not args.dry_run:
+            gh_state = _gh_check()
+            print(f"{gh_state.status:<8} GitHub CLI: {gh_state.detail}")
+            if gh_state.status != PASS:
+                print("          run `gh auth login` once, then `sutest-bot doctor`")
     print()
     config = load_config()
     provider = dict(config["provider"])
@@ -3296,7 +3428,6 @@ def setup_main(argv: list[str]) -> int:
     if not roots:
         roots = list(config["workspace"].get("roots") or [str(pathlib.Path.home())])
     normalized: list[str] = []
-    failed = 0
     for root in roots:
         path = pathlib.Path(root).expanduser()
         if not path.exists():

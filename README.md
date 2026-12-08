@@ -32,6 +32,11 @@ You need Python 3.9 or newer and the `gh` CLI, authenticated once with `gh auth 
 (the token needs `repo` scope on a classic token). That is the whole prerequisite list:
 the model, the API key and the projects are all set up in the next step.
 
+If `gh` is missing, `setup` does not just tell you: it asks whether to install it, then
+runs `winget` on Windows, `brew` on macOS or the system package manager on Linux, and
+re-checks afterwards. It never runs a privileged command that would stop for a password —
+in that case it prints the exact line to paste instead.
+
 That one install gives you three commands:
 
 | Command | What it is for |
@@ -56,7 +61,7 @@ sutest-bot setup
 
 The wizard is the setup. In one pass it:
 
-1. shows `gh` authentication status;
+1. shows `gh` authentication status, and offers to install `gh` when it is absent;
 2. asks which API to use — a preset (CommandCode, OpenAI, Anthropic, DeepSeek, Groq, OpenRouter) or a custom OpenAI/Anthropic-compatible endpoint;
 3. asks for the base URL, model id and key; a key can be exported instead of saved;
 4. asks where you keep your projects, with your home directory as the default — every
@@ -82,6 +87,7 @@ sutest-bot setup --interface openai --provider-name Local \
 sutest-bot setup --interface anthropic --model claude-sonnet-4-5 \
   --key-env ANTHROPIC_API_KEY --workspace ~/projects --test-api --service
 sutest-bot setup --interface openai --base-url ... --model ... --dry-run
+sutest-bot setup --yes --install-gh --workspace ~/projects
 ```
 
 `--no-service` registers projects without touching the service; `--yes` skips the interactive prompts; `--dry-run` validates each project and prints the plan without writing.
