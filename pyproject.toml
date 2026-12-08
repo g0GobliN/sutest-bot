@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sutest-bot"
-version = "0.1.5"
+version = "0.1.6"
 description = "An independent, local-first AI code reviewer that monitors your projects, reviews pull requests, and triages issues."
 readme = "README.md"
 requires-python = ">=3.9"

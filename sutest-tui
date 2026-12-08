@@ -387,7 +387,7 @@ def settings_lines(selected: int = 0) -> list[str]:
         host = urllib.parse.urlparse(str(provider.get("base_url") or "")).hostname or "?"
     except ValueError:
         host = "?"
-    roots = ", ".join(str(root) for root in workspace.get("roots") or [])
+    roots = ", ".join(short_path(root) for root in workspace.get("roots") or [])
     unit = HOME / ".config/systemd/user/sutest-watch.service"
     interval = f"{int(workspace.get('interval') or 120)}s"
     activity = f"{workspace.get('activity_hours')}h"
@@ -399,9 +399,9 @@ def settings_lines(selected: int = 0) -> list[str]:
         try:
             match = re.search(r"--interval\s+(\d+)", unit.read_text(encoding="utf-8"))
             interval = f"{match.group(1)}s" if match else interval
-            unit_state = str(unit)
+            unit_state = short_path(unit)
         except OSError:
-            unit_state = f"not installed ({unit})"
+            unit_state = f"not installed ({short_path(unit)})"
 
     def row(index: int, label: str, value: str) -> str:
         marker = "▸ " if index == selected else "  "
@@ -425,16 +425,31 @@ def settings_lines(selected: int = 0) -> list[str]:
         lines.append(row(index, label, value))
     lines.extend([
         f"  {'Workspace':<14}{roots}",
-        f"  {'Service unit':<14}{unit_state}",
-        f"  {'State':<14}{STATE}",
-        f"  {'Repos':<14}{REPOS}",
-        f"  {'Paused':<14}{PAUSED}",
-        f"  {'Log':<14}{LOG}",
+        f"  {'Service unit':<14}{short_path(unit_state)}",
+        f"  {'State':<14}{short_path(STATE)}",
+        f"  {'Repos':<14}{short_path(REPOS)}",
+        f"  {'Paused':<14}{short_path(PAUSED)}",
+        f"  {'Log':<14}{short_path(LOG)}",
         "",
         "↑ ↓ chooses a field, Enter changes it, Esc cancels. Saved immediately.",
         "The API key goes to the key file, never into the config.",
     ])
     return lines
+
+
+def short_path(value) -> str:
+    """A path with the home directory as ``~``: a screen should not carry a name."""
+    text = str(value)
+    home = str(HOME)
+    # Both spellings of the same directory: a config may have been written with
+    # forward slashes and the platform constant with backslashes, or the reverse.
+    for base in (home, home.replace("\\", "/")):
+        if text == base:
+            return "~"
+        for separator in ("/", "\\"):
+            if text.startswith(base + separator):
+                return "~" + text[len(base):]
+    return text
 
 
 def key_present() -> bool:

@@ -6,6 +6,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-08
+
+### Fixed
+
+- The dashboard no longer prints your account name. Every path in the Settings panel is
+  shown with the home directory as `~` (`~/.config/sutest-bot/config.json`,
+  `~\AppData\Local\sutest-bot\state.json`), so a screen — or a screenshot of one — can be
+  pasted into a bug report without carrying whose machine it came from.
+- The README screenshots were regenerated from demo data: the first set showed a real
+  Windows user name and a real GitHub handle in the frame, and both were published on
+  the project page and inside the source archive.
+
 ## [0.1.5] - 2026-12-08
 
 ### Changed
