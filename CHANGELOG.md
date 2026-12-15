@@ -6,12 +6,35 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-16
+
+### Added
+
+- Settings panel Provider, Interface and Model are selectable lists. Provider presets cover
+  CommandCode, OpenCode Zen, OpenCode Go, OpenAI, Anthropic, DeepSeek, Groq and OpenRouter,
+  plus custom endpoints; choosing a provider rewrites the endpoint, interface and API-key
+  environment variable and asks for that provider's API key. Settings shows a warning until
+  a key belonging to the current provider is set, and the reviewer ignores a shared key file
+  owned by another provider (`key_provider`). The Model list is fetched from the endpoint's
+  `/models` route and can be filtered, with manual typing as a fallback. The endpoint display
+  includes the full base URL.
+
 ### Changed
 
 - The commit status and every posted report are named `sutest-bot`. The status context was
   `bot-review`, so the check beside a commit and the first line of each review comment now
   carry the project's own name. Reports and statuses written under the old name are still
   recognised, so upgrading does not re-review a commit the tool already answered.
+- When the model request fails, the posted review is a single checks-only notice (the model
+  called in sick, the reason, and that the diff was never read and the report is not a full
+  review). Inline comments are skipped for that report, and the verdict is kept in a hidden
+  marker so reruns republish the correct commit status.
+
+### Fixed
+
+- Arrow keys no longer quit `sutest-tui` on Linux and other POSIX systems: keys are read
+  from the terminal descriptor instead of buffered stdin, so an escape sequence is parsed
+  whole.
 
 ## [0.1.6] - 2026-12-08
 
