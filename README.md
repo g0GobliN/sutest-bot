@@ -336,23 +336,32 @@ both platforms:
 | `a` | add a project (owner/name or a folder) |
 | `p` / `x` | pause or resume, or stop watching, the selected project |
 | `s` | leave the dashboard and run `sutest-bot setup` |
-| ↑ ↓ then Enter | in Settings: pick a setting, change it, Enter saves |
+| ↑ ↓ then Enter | in Settings: pick a setting; Enter opens a picker or edits it |
 | `?` | the key list |
 | `q`, Esc | quit |
 
 **Settings are editable in place.** In the Settings panel the arrows walk the fields —
 provider, interface, model, endpoint, owners, discovery, activity window and interval —
-and Enter opens the field with its current value already in it; Enter saves, Esc cancels.
-A value the reviewer cannot use (an interface that is not `openai`/`anthropic`, an
-interval under 30 seconds, an endpoint that is not a URL) is refused with the reason and
-nothing is written. Changes go to the same `config.json` the reviewer reads, written
-atomically, and `sutest-bot doctor` sees them on the next run.
+and Enter opens the field for editing. Provider and Interface open selectable pickers
+(CommandCode, OpenCode Zen, OpenCode Go, OpenAI, Anthropic, DeepSeek, Groq, OpenRouter
+and the custom compatible endpoints); while a picker is open, ↑↓ or `j`/`k` move,
+typing filters case-insensitively, Enter selects and Esc cancels. Model fetches the
+configured endpoint's model list and shows it in the same picker, with a custom model
+id option and a text fallback when the list cannot be fetched. A value the reviewer
+cannot use (an interface that is not `openai`/`anthropic`, an interval under 30
+seconds, an endpoint that is not a URL) is refused with the reason and nothing is
+written. Changes go to the same `config.json` the reviewer reads, written atomically,
+and `sutest-bot doctor` sees them on the next run.
 
 ![sutest-tui, the Settings panel](https://raw.githubusercontent.com/g0GobliN/sutest-bot/main/assets/screenshot/settings.png)
 
 The API key is the one field that is not typed visibly and not stored in the config: it
 is written to the key file (`~/.config/sutest-bot/key` on Linux, `%APPDATA%\sutest-bot\key`
-on Windows) as its only line, mode `600`, which is the file the reviewer reads.
+on Windows) as its only line, mode `600`, which is the file the reviewer reads. The
+config records which provider last stored that key (`key_provider`); switching provider
+presets never reassigns the old key. When the current provider has no key, the Settings
+panel shows a warning, prompts for the new provider's hidden key, and reviews remain
+checks-only until it is set.
 
 Add, pause and remove go through `sutest-watch`, so the files written are the ones the
 watcher reads. When nothing is configured yet the Dashboard says what is still missing
@@ -414,7 +423,8 @@ configuration.
 - `--dry-run` prints the plan and writes nothing. `--no-comment` and `--no-label` narrow
   an issue pass, `--no-review` a pull-request pass.
 - The model call never blocks a review: if the endpoint fails, the deterministic checks
-  still produce the report.
+  still produce the report, and the posted report states plainly that the model was
+  unavailable so the review is checks-only and no model read the diff.
 - The model's own cost line (model id, token counts) goes to stderr for the operator and
   never into the public comment.
 

@@ -345,6 +345,37 @@ class Keys(unittest.TestCase):
                           "home", "end"})
 
 
+@unittest.skipIf(os.name == "nt", "POSIX pty test")
+class PosixKeys(unittest.TestCase):
+    def read_key(self, payload: bytes) -> str:
+        import pty
+        import tty
+        master, slave = pty.openpty()
+        try:
+            tty.setraw(slave)
+            stream = open(os.dup(slave), "r", encoding="utf-8", newline="")
+            try:
+                os.write(master, payload)
+                terminal = tui.Terminal()
+                terminal.fd = slave
+                with mock.patch.object(sys, "stdin", stream):
+                    return terminal._posix_key()
+            finally:
+                stream.close()
+        finally:
+            os.close(master)
+            os.close(slave)
+
+    def test_an_arrow_sent_in_one_write_is_not_escape(self):
+        self.assertEqual(self.read_key(b"\x1b[A"), "up")
+
+    def test_a_plain_letter_still_decodes(self):
+        self.assertEqual(self.read_key(b"a"), "a")
+
+    def test_a_utf8_character_still_decodes(self):
+        self.assertEqual(self.read_key("é".encode("utf-8")), "é")
+
+
 class Actions(Offline):
     def test_a_number_jumps_to_that_panel(self):
         view = tui.apply_key(self.view(), "3")
@@ -480,22 +511,36 @@ class Settings(Offline):
 
     def test_enter_prefills_the_value_that_is_there_now(self):
         view = tui.apply_key(tui.apply_key(self.settings(), "down"), "down")
-        view = tui.apply_key(view, "enter")
+        with mock.patch.object(tui, "fetch_models", side_effect=OSError("offline")):
+            view = tui.apply_key(view, "enter")
         self.assertIn("model id", view["prompt"])
         self.assertEqual(view["buffer"], "deepseek/deepseek-v4.1-flash")
 
     def test_a_typed_model_is_saved_to_the_config(self):
         view = tui.apply_key(tui.apply_key(self.settings(), "down"), "down")
-        view = self.type_into(tui.apply_key(view, "enter"), "big-model")
+        with mock.patch.object(tui, "fetch_models", side_effect=OSError("offline")):
+            view = tui.apply_key(view, "enter")
+        view = self.type_into(view, "big-model")
         self.assertEqual(self.saved()["provider"]["model"], "big-model")
         self.assertEqual(view["message"], "model saved: big-model")
         self.assertTrue(any("big-model" in line for line in view["body"]))
 
     def test_what_cannot_be_used_is_refused_and_nothing_is_written(self):
         view = tui.apply_key(self.settings(), "down")
-        view = self.type_into(tui.apply_key(view, "enter"), "grpc")
-        self.assertIn("not saved", view["message"])
-        self.assertIn("openai or anthropic", view["message"])
+        view = tui.apply_key(view, "enter")
+        self.assertEqual(view["choices"]["kind"], "interface")
+        self.assertEqual([item["value"] for item in view["choices"]["items"]],
+                         ["openai", "anthropic"])
+        # A filter that matches no offered value cannot select or save anything.
+        for char in "grpc":
+            view = tui.apply_key(view, char)
+        view = tui.apply_key(view, "enter")
+        self.assertEqual(view["choices"]["kind"], "interface")
+        self.assertEqual(self.saved(), {})
+        # The same refusal still holds at the data layer.
+        with self.assertRaises(ValueError) as raised:
+            tui.save_setting("provider", "interface", "grpc")
+        self.assertIn("openai or anthropic", str(raised.exception))
         self.assertEqual(self.saved(), {})
 
     def test_the_interval_has_a_floor_and_a_ceiling(self):
@@ -541,6 +586,389 @@ class Settings(Offline):
                          "sk-live-123")
         self.assertNotIn("sk-live-123", self.config.read_text(encoding="utf-8"))
         self.assertIn("API key saved", view["message"])
+
+    def test_provider_picker_updates_preset_and_keeps_key_provider(self):
+        self.config.write_text(json.dumps({"provider": {
+            "name": "CommandCode", "key_provider": "CommandCode"}}), encoding="utf-8")
+        view = tui.apply_key(self.settings(), "enter")
+        self.assertEqual(view["choices"]["kind"], "provider")
+        self.assertIn("OpenCode Zen", [item["label"] for item in view["choices"]["items"]])
+        self.assertIn("OpenCode Go", [item["label"] for item in view["choices"]["items"]])
+        for char in "zen":
+            view = tui.apply_key(view, char)
+        view = tui.apply_key(view, "enter")
+        provider = self.saved()["provider"]
+        self.assertEqual(provider, {
+            "name": "OpenCode Zen", "interface": "openai",
+            "base_url": "https://opencode.ai/zen/v1", "model": "",
+            "key_env": "OPENCODE_API_KEY", "key_file": "",
+            "key_provider": "CommandCode"})
+        self.assertIsNone(view.get("choices"))
+        self.assertEqual(view["message"], "provider saved: OpenCode Zen")
+        self.assertIn("https://opencode.ai/zen/v1", "\n".join(view["body"]))
+        # The Go preset keeps a distinct endpoint on screen too.
+        view = tui.apply_key(view, "enter")
+        for char in "Go":
+            view = tui.apply_key(view, char)
+        view = tui.apply_key(view, "enter")
+        self.assertIn("https://opencode.ai/zen/go/v1", "\n".join(view["body"]))
+        self.assertEqual(self.saved()["provider"]["name"], "OpenCode Go")
+
+    def test_provider_without_key_prompts_hidden_and_escape_warns(self):
+        with mock.patch.object(tui, "key_present", return_value=False):
+            view = tui.apply_key(self.settings(), "enter")
+            for char in "openai":
+                view = tui.apply_key(view, char)
+            view = tui.apply_key(view, "enter")
+            self.assertEqual(view["prompt"], "API key for OpenAI (hidden): ")
+            self.assertTrue(view["secret"])
+            self.assertEqual(view["buffer"], "")
+            self.assertEqual(view["editing"], ("key", "value"))
+            body = "\n".join(view["body"])
+            self.assertIn("⚠ No API key for OpenAI", body)
+            self.assertIn("⚠ not set (OPENAI_API_KEY; value never shown)", body)
+            drawn = plain_text(tui.render(view, 100, 24, colour=False))
+            self.assertIn("API key for OpenAI (hidden): ", drawn)
+            view = tui.apply_key(view, "escape")
+            self.assertIsNone(view["prompt"])
+            self.assertEqual(
+                view["message"],
+                "⚠ no API key for OpenAI yet — press Enter on API key when ready")
+
+    def test_settings_lines_warn_when_missing_and_hide_when_present(self):
+        with mock.patch.object(tui, "key_present", return_value=False):
+            missing = "\n".join(tui.settings_lines(0))
+            self.assertIn("⚠ No API key for CommandCode", missing)
+            self.assertIn("⚠ not set (COMMANDCODE_API_KEY; value never shown)", missing)
+            self.assertIn("model key ⚠ missing", tui.status_line())
+        with mock.patch.object(tui, "key_present", return_value=True):
+            present = "\n".join(tui.settings_lines(0))
+            self.assertNotIn("⚠ No API key", present)
+            self.assertNotIn("⚠ not set", present)
+            self.assertIn("set (COMMANDCODE_API_KEY; value never shown)", present)
+            self.assertIn("model key set", tui.status_line())
+
+    def test_interface_picker_saves_anthropic(self):
+        view = tui.apply_key(self.settings(), "down")
+        view = tui.apply_key(view, "enter")
+        self.assertEqual(view["choices"]["kind"], "interface")
+        self.assertEqual([item["label"] for item in view["choices"]["items"]],
+                         ["openai", "anthropic"])
+        view = tui.apply_key(tui.apply_key(view, "down"), "enter")
+        self.assertEqual(self.saved()["provider"]["interface"], "anthropic")
+        self.assertIsNone(view.get("choices"))
+        self.assertEqual(view["message"], "interface saved: anthropic")
+
+    def test_model_enter_without_key_warns_and_opens_nothing(self):
+        view = tui.apply_key(tui.apply_key(self.settings(), "down"), "down")
+        with mock.patch.object(tui, "key_present", return_value=False):
+            view = tui.apply_key(view, "enter")
+        self.assertIsNone(view.get("prompt"))
+        self.assertIsNone(view.get("choices"))
+        self.assertIn("set the API key first", view["message"])
+        self.assertIn("model list needs it", view["message"])
+
+    def test_model_picker_lists_fetched_models_and_saves_selection(self):
+        self.config.write_text(json.dumps({"provider": {
+            "name": "CommandCode",
+            "model": "deepseek/deepseek-v4.1-flash"}}), encoding="utf-8")
+        view = tui.apply_key(tui.apply_key(self.settings(), "down"), "down")
+        models = ["alpha", "deepseek/deepseek-v4.1-flash", "zeta"]
+        with mock.patch.object(tui, "fetch_models", return_value=models) as fetch:
+            view = tui.apply_key(view, "enter")
+        fetch.assert_called_once()
+        self.assertEqual(view["choices"]["kind"], "model")
+        items = view["choices"]["items"]
+        self.assertIn("deepseek/deepseek-v4.1-flash  (current)",
+                      [item["label"] for item in items])
+        self.assertEqual(items[-1]["label"], "✎ type a custom model id…")
+        self.assertEqual(view["choices"]["index"], 1)
+        for char in "zeta":
+            view = tui.apply_key(view, char)
+        view = tui.apply_key(view, "enter")
+        self.assertEqual(self.saved()["provider"]["model"], "zeta")
+        self.assertEqual(view["message"], "model saved: zeta")
+        self.assertIsNone(view.get("choices"))
+
+    def test_model_picker_custom_item_opens_prefilled_prompt(self):
+        view = tui.apply_key(tui.apply_key(self.settings(), "down"), "down")
+        with mock.patch.object(tui, "fetch_models", return_value=["alpha"]):
+            view = tui.apply_key(view, "enter")
+        view = tui.apply_key(view, "end")
+        view = tui.apply_key(view, "enter")
+        self.assertIsNone(view.get("choices"))
+        self.assertEqual(view["prompt"], "model id: ")
+        self.assertEqual(view["buffer"], "deepseek/deepseek-v4.1-flash")
+        self.assertEqual(self.saved(), {})
+        view = self.type_into(view, "custom-model")
+        self.assertEqual(self.saved()["provider"]["model"], "custom-model")
+        self.assertIn("custom-model", view["message"])
+
+    def test_model_fetch_failure_falls_back_to_prefilled_prompt(self):
+        view = tui.apply_key(tui.apply_key(self.settings(), "down"), "down")
+        with mock.patch.object(tui, "fetch_models", side_effect=TimeoutError("timed out")):
+            view = tui.apply_key(view, "enter")
+        self.assertIsNone(view.get("choices"))
+        self.assertIn("model list failed", view["prompt"])
+        self.assertIn("timed out", view["prompt"])
+        self.assertEqual(view["buffer"], "deepseek/deepseek-v4.1-flash")
+        self.assertIn("timed out", view["message"])
+        view = self.type_into(view, "typed-model")
+        self.assertEqual(self.saved()["provider"]["model"], "typed-model")
+
+    def test_picker_navigation_filter_enter_escape_and_q_does_not_quit(self):
+        view = tui.apply_key(self.settings(), "enter")
+        choices = view["choices"]
+        self.assertEqual(choices["index"], 0)
+        for key in ("down", "j"):
+            view = tui.apply_key(view, key)
+        self.assertEqual(view["choices"]["index"], 2)
+        for key in ("k", "up"):
+            view = tui.apply_key(view, key)
+        self.assertEqual(view["choices"]["index"], 0)
+        view = tui.apply_key(view, "end")
+        self.assertEqual(view["choices"]["index"], len(choices["items"]) - 1)
+        view = tui.apply_key(view, "pageup")
+        self.assertEqual(view["choices"]["index"], 0)
+        view = tui.apply_key(view, "pagedown")
+        self.assertEqual(view["choices"]["index"], len(choices["items"]) - 1)
+        view = tui.apply_key(view, "home")
+        self.assertEqual(view["choices"]["index"], 0)
+        # A filter resets the highlight to the first match, case-insensitively.
+        view = tui.apply_key(view, "Z")
+        self.assertEqual(view["choices"]["filter"], "Z")
+        self.assertEqual(view["choices"]["index"], 0)
+        view = tui.apply_key(view, "e")
+        self.assertEqual(view["choices"]["filter"], "Ze")
+        view = tui.apply_key(view, "backspace")
+        self.assertEqual(view["choices"]["filter"], "Z")
+        self.assertEqual(tui.filtered_choices(view["choices"])[0]["label"],
+                         "OpenCode Zen")
+        # q is a filter character while the picker is open, never quit.
+        view = tui.apply_key(view, "q")
+        self.assertFalse(view.get("quit"))
+        self.assertEqual(view["choices"]["filter"], "Zq")
+        view = tui.apply_key(view, "escape")
+        self.assertIsNone(view.get("choices"))
+        self.assertFalse(view.get("quit"))
+        self.assertEqual(view["message"], "cancelled")
+
+    def test_picker_enter_selects_and_render_has_marker_and_hint(self):
+        view = tui.apply_key(self.settings(), "enter")
+        for char in "deep":
+            view = tui.apply_key(view, char)
+        drawn = plain_text(tui.render(view, 100, 24, colour=False))
+        self.assertIn("Select provider", drawn)
+        self.assertIn("filter: deep", drawn)
+        self.assertIn("▸ DeepSeek", drawn)
+        self.assertIn("↑↓ choose · type to filter · Enter select · Esc cancel", drawn)
+        self.assertEqual(len(drawn.split("\r\n")), 24)
+        for line in drawn.split("\r\n"):
+            self.assertEqual(len(line), 100)
+        view = tui.apply_key(view, "enter")
+        self.assertEqual(self.saved()["provider"]["name"], "DeepSeek")
+        self.assertEqual(self.saved()["provider"]["base_url"],
+                         "https://api.deepseek.com/v1")
+
+    def test_provider_api_key_prompt_sets_key_provider_on_enter(self):
+        with mock.patch.object(tui, "key_present", return_value=False):
+            view = tui.apply_key(self.settings(), "enter")
+            for char in "groq":
+                view = tui.apply_key(view, char)
+            view = tui.apply_key(view, "enter")
+            self.assertEqual(view["prompt"], "API key for Groq (hidden): ")
+        for char in "gsk-test-key":
+            view = tui.apply_key(view, char)
+        view = tui.apply_key(view, "enter")
+        self.assertEqual((self.home / "key").read_text(encoding="utf-8").strip(),
+                         "gsk-test-key")
+        saved = self.saved()["provider"]
+        self.assertEqual(saved["name"], "Groq")
+        self.assertEqual(saved["key_provider"], "Groq")
+        self.assertNotIn("gsk-test-key", self.config.read_text(encoding="utf-8"))
+
+
+class Entities(unittest.TestCase):
+    def test_provider_presets_cover_the_expected_providers(self):
+        self.assertEqual(list(tui.PROVIDER_PRESETS), [
+            "CommandCode", "OpenCode Zen", "OpenCode Go", "OpenAI", "Anthropic",
+            "DeepSeek", "Groq", "OpenRouter", "Custom OpenAI-compatible",
+            "Custom Anthropic-compatible"])
+        zen = tui.PROVIDER_PRESETS["OpenCode Zen"]
+        go = tui.PROVIDER_PRESETS["OpenCode Go"]
+        self.assertEqual(zen["base_url"], "https://opencode.ai/zen/v1")
+        self.assertEqual(go["base_url"], "https://opencode.ai/zen/go/v1")
+        self.assertEqual(zen["model"], "")
+        self.assertEqual(go["model"], "")
+        anthropic = tui.PROVIDER_PRESETS["Anthropic"]
+        self.assertEqual(anthropic["interface"], "anthropic")
+        self.assertEqual(anthropic["model"], "claude-sonnet-4-5")
+
+
+class FakeResponse:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return self.payload
+
+
+class Models(unittest.TestCase):
+    def test_models_url_builds_the_list_endpoint(self):
+        self.assertEqual(tui.models_url("openai", "https://api.openai.com/v1/"),
+                         "https://api.openai.com/v1/models")
+        self.assertEqual(
+            tui.models_url("openai", "https://api.example/v1/chat/completions"),
+            "https://api.example/v1/models")
+        self.assertEqual(
+            tui.models_url("anthropic", "https://api.anthropic.com/v1/messages"),
+            "https://api.anthropic.com/v1/models")
+        self.assertEqual(tui.models_url("openai", "https://opencode.ai/zen/v1"),
+                         "https://opencode.ai/zen/v1/models")
+        self.assertEqual(tui.models_url("openai", "https://opencode.ai/zen/go/v1"),
+                         "https://opencode.ai/zen/go/v1/models")
+
+    def test_parse_model_ids_dedupes_and_sorts(self):
+        payload = {"data": [{"id": "zeta"}, {"id": "alpha"}, {"id": "alpha"},
+                            {"id": ""}, {"other": "x"}]}
+        self.assertEqual(tui.parse_model_ids(json.dumps(payload)),
+                         ["alpha", "zeta"])
+        with self.assertRaises(ValueError):
+            tui.parse_model_ids("{}")
+        with self.assertRaises(ValueError):
+            tui.parse_model_ids("not json")
+
+    def test_fetch_models_openai_sends_bearer_and_parses_ids(self):
+        payload = json.dumps({"data": [{"id": "m2"}, {"id": "m1"},
+                                       {"id": "m1"}]}).encode()
+        provider = {"interface": "openai", "base_url": "https://api.openai.com/v1"}
+        with mock.patch("urllib.request.urlopen",
+                        return_value=FakeResponse(payload)) as urlopen:
+            models = tui.fetch_models(provider, "sk-secret")
+        self.assertEqual(models, ["m1", "m2"])
+        request = urlopen.call_args.args[0]
+        headers = {k.lower(): v for k, v in request.header_items()}
+        self.assertEqual(request.full_url, "https://api.openai.com/v1/models")
+        self.assertEqual(headers["authorization"], "Bearer sk-secret")
+        self.assertNotIn("x-api-key", headers)
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 10)
+
+    def test_fetch_models_anthropic_sends_its_headers(self):
+        payload = json.dumps({"data": [{"id": "claude-a"}]}).encode()
+        provider = {"interface": "anthropic",
+                    "base_url": "https://api.anthropic.com/v1/messages"}
+        with mock.patch("urllib.request.urlopen",
+                        return_value=FakeResponse(payload)) as urlopen:
+            models = tui.fetch_models(provider, "sk-ant")
+        self.assertEqual(models, ["claude-a"])
+        request = urlopen.call_args.args[0]
+        headers = {k.lower(): v for k, v in request.header_items()}
+        self.assertEqual(request.full_url, "https://api.anthropic.com/v1/models")
+        self.assertEqual(headers["x-api-key"], "sk-ant")
+        self.assertEqual(headers["anthropic-version"], "2023-06-01")
+        self.assertNotIn("authorization", headers)
+
+    def test_model_fetch_through_urlopen_caches_the_list(self):
+        payload = json.dumps({"data": [{"id": "alpha"}]}).encode()
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            config = home / "config.json"
+            config.write_text(json.dumps({"provider": {
+                "name": "OpenAI", "interface": "openai",
+                "base_url": "https://api.openai.com/v1", "model": "alpha",
+                "key_env": "SUTEST_TUI_MODEL_KEY", "key_file": "",
+                "key_provider": "OpenAI"}}), encoding="utf-8")
+            old = (tui.HOME, tui.CONFIG, tui.CREDENTIALS)
+            tui.HOME, tui.CONFIG, tui.CREDENTIALS = home, config, home / "key"
+            tui._CACHE.clear()
+            env = mock.patch.dict(os.environ, {"SUTEST_TUI_MODEL_KEY": "sk-env"})
+            env.start()
+            try:
+                view = {"panel": tui.SETTINGS_PANEL, "offset": 0, "selected": 0,
+                        "field": 2, "message": "", "prompt": None, "buffer": "",
+                        "body": [], "state": {}}
+                with mock.patch("urllib.request.urlopen",
+                                return_value=FakeResponse(payload)) as urlopen:
+                    view = tui.apply_key(tui.load(view), "enter")
+                    self.assertEqual(view["choices"]["kind"], "model")
+                    self.assertIn("models:openai:https://api.openai.com/v1",
+                                  tui._CACHE)
+                    view = tui.apply_key(view, "escape")
+                    with mock.patch.object(tui, "fetch_models") as fetch:
+                        view = tui.apply_key(view, "enter")
+                    fetch.assert_not_called()
+                    self.assertEqual(view["choices"]["kind"], "model")
+                    self.assertEqual(urlopen.call_count, 1)
+                # r clears the cache.
+                view = tui.apply_key(view, "escape")
+                with mock.patch.object(tui, "read_json", return_value={}):
+                    view = tui.apply_key(view, "r")
+                self.assertNotIn("models:openai:https://api.openai.com/v1",
+                                 tui._CACHE)
+            finally:
+                env.stop()
+                tui._CACHE.clear()
+                tui.HOME, tui.CONFIG, tui.CREDENTIALS = old
+
+
+class KeyOwnership(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name)
+        self.config = self.home / "config.json"
+        self.credentials = self.home / "key"
+        self.config.write_text(json.dumps({"provider": {
+            "name": "CommandCode", "interface": "openai",
+            "base_url": "https://api.commandcode.ai/provider/v1",
+            "model": "deepseek/deepseek-v4.1-flash",
+            "key_env": "SUTEST_TUI_OWN_KEY", "key_file": "",
+            "key_provider": "CommandCode"}}), encoding="utf-8")
+        self.credentials.write_text("sk-old\n", encoding="utf-8")
+        os.chmod(self.credentials, 0o600)
+        old = (tui.HOME, tui.CONFIG, tui.CREDENTIALS)
+        tui.HOME, tui.CONFIG, tui.CREDENTIALS = self.home, self.config, self.credentials
+        self.addCleanup(lambda: (setattr(tui, "HOME", old[0]),
+                                 setattr(tui, "CONFIG", old[1]),
+                                 setattr(tui, "CREDENTIALS", old[2])))
+        tui._CACHE.clear()
+        self.addCleanup(tui._CACHE.clear)
+        env = mock.patch.dict(os.environ, {"SUTEST_TUI_OWN_KEY": "",
+                                           "OPENCODE_API_KEY": ""})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def saved(self) -> dict:
+        return json.loads(self.config.read_text(encoding="utf-8"))
+
+    def test_switching_provider_ignores_stale_credentials_until_new_key_saved(self):
+        self.assertTrue(tui.key_present())
+        self.assertEqual(tui.configured_key_value(), "sk-old")
+        tui.save_provider_preset(tui.PROVIDER_PRESETS["OpenCode Go"])
+        saved = self.saved()["provider"]
+        self.assertEqual(saved["name"], "OpenCode Go")
+        self.assertEqual(saved["key_provider"], "CommandCode")
+        self.assertFalse(tui.key_present())
+        self.assertEqual(tui.configured_key_value(), "")
+        tui.save_setting("key", "value", "sk-new")
+        saved = self.saved()["provider"]
+        self.assertEqual(saved["key_provider"], "OpenCode Go")
+        self.assertTrue(tui.key_present())
+        self.assertEqual(tui.configured_key_value(), "sk-new")
+        self.assertEqual(self.credentials.read_text(encoding="utf-8").strip(),
+                         "sk-new")
+        self.assertNotIn("sk-new", self.config.read_text(encoding="utf-8"))
+
+    def test_environment_key_wins_without_touching_the_file(self):
+        with mock.patch.dict(os.environ, {"SUTEST_TUI_OWN_KEY": "sk-env"}):
+            self.assertTrue(tui.key_present())
+            self.assertEqual(tui.configured_key_value(), "sk-env")
 
 
 if __name__ == "__main__":

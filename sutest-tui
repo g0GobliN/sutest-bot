@@ -25,7 +25,9 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.error
 import urllib.parse
+import urllib.request
 from pathlib import Path
 
 
@@ -151,6 +153,66 @@ def _whole(low: int, high: int) -> callable:
     return parse
 
 
+# Provider presets offered by the Settings picker. The fields are the ones the
+# reviewer reads from config.json; switching a preset never changes key_provider,
+# so a key stored for the previous provider is not mistaken for the new one's.
+PROVIDER_PRESETS = {
+    "CommandCode": {
+        "interface": "openai", "name": "CommandCode",
+        "base_url": "https://api.commandcode.ai/provider/v1",
+        "model": "deepseek/deepseek-v4.1-flash",
+        "key_env": "COMMANDCODE_API_KEY", "key_file": "~/.dsh/.credentials.yaml",
+    },
+    "OpenCode Zen": {
+        "interface": "openai", "name": "OpenCode Zen",
+        "base_url": "https://opencode.ai/zen/v1", "model": "",
+        "key_env": "OPENCODE_API_KEY", "key_file": "",
+    },
+    "OpenCode Go": {
+        "interface": "openai", "name": "OpenCode Go",
+        "base_url": "https://opencode.ai/zen/go/v1", "model": "",
+        "key_env": "OPENCODE_API_KEY", "key_file": "",
+    },
+    "OpenAI": {
+        "interface": "openai", "name": "OpenAI",
+        "base_url": "https://api.openai.com/v1", "model": "gpt-4.1-mini",
+        "key_env": "OPENAI_API_KEY", "key_file": "",
+    },
+    "Anthropic": {
+        "interface": "anthropic", "name": "Anthropic",
+        "base_url": "https://api.anthropic.com/v1", "model": "claude-sonnet-4-5",
+        "key_env": "ANTHROPIC_API_KEY", "key_file": "",
+    },
+    "DeepSeek": {
+        "interface": "openai", "name": "DeepSeek",
+        "base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat",
+        "key_env": "DEEPSEEK_API_KEY", "key_file": "",
+    },
+    "Groq": {
+        "interface": "openai", "name": "Groq",
+        "base_url": "https://api.groq.com/openai/v1",
+        "model": "llama-3.3-70b-versatile",
+        "key_env": "GROQ_API_KEY", "key_file": "",
+    },
+    "OpenRouter": {
+        "interface": "openai", "name": "OpenRouter",
+        "base_url": "https://openrouter.ai/api/v1", "model": "openai/gpt-4.1-mini",
+        "key_env": "OPENROUTER_API_KEY", "key_file": "",
+    },
+    "Custom OpenAI-compatible": {
+        "interface": "openai", "name": "Custom OpenAI-compatible",
+        "base_url": "http://localhost:11434/v1", "model": "",
+        "key_env": "SUTEST_API_KEY", "key_file": "",
+    },
+    "Custom Anthropic-compatible": {
+        "interface": "anthropic", "name": "Custom Anthropic-compatible",
+        "base_url": "https://api.anthropic.com/v1", "model": "",
+        "key_env": "SUTEST_API_KEY", "key_file": "",
+    },
+}
+
+PROVIDER_FIELDS = ("name", "interface", "base_url", "model", "key_env", "key_file")
+
 # (label, section, key, what the prompt asks for, how the answer is read)
 # The order is the order the Settings panel lists them in, so the arrows walk
 # down the panel line by line. "key" is not a config key: it is the key file.
@@ -180,7 +242,8 @@ def load_config() -> dict:
                      "base_url": "https://api.commandcode.ai/provider/v1",
                      "model": "deepseek/deepseek-v4.1-flash",
                      "key_env": "COMMANDCODE_API_KEY",
-                     "key_file": "~/.dsh/.credentials.yaml"},
+                     "key_file": "~/.dsh/.credentials.yaml",
+                     "key_provider": ""},
         "workspace": {"roots": [str(HOME)], "discovery": True,
                       "activity_hours": 24, "interval": 120},
     }
@@ -342,13 +405,23 @@ def field_value(section: str, key: str) -> str:
     return "" if value is None else str(value)
 
 
+def write_config(saved: dict) -> None:
+    """Write config.json atomically, the way the reviewer reads it."""
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    temporary = CONFIG.with_suffix(".tmp")
+    temporary.write_text(json.dumps(saved, indent=2, sort_keys=True) + "\n",
+                         encoding="utf-8")
+    temporary.replace(CONFIG)
+
+
 def save_setting(section: str, key: str, text: str) -> str:
     """Write one setting and say what changed. ValueError refuses it.
 
     The config file is written atomically and only the keys it already had keep
     their place: the reviewer's defaults stay defaults until someone changes
     them here. The API key is the exception — it goes to the key file, mode 600,
-    as its only line, which is the file the reviewer reads.
+    as its only line, which is the file the reviewer reads, and the config
+    records which provider the shared key file belongs to.
     """
     row = next((item for item in EDITABLE if item[1] == section and item[2] == key), None)
     if row is None:
@@ -361,6 +434,16 @@ def save_setting(section: str, key: str, text: str) -> str:
             os.chmod(CREDENTIALS, 0o600)
         except OSError:
             pass
+        provider = load_config()["provider"]
+        provider_name = str(provider.get("name") or "CommandCode")
+        saved = read_json(CONFIG)
+        provider_saved = saved.get("provider")
+        if not isinstance(provider_saved, dict):
+            provider_saved = {}
+        provider_saved["key_provider"] = provider_name
+        saved["provider"] = provider_saved
+        saved.setdefault("version", 1)
+        write_config(saved)
         _CACHE.clear()
         return f"API key saved to {CREDENTIALS}"
     saved = read_json(CONFIG)
@@ -370,23 +453,36 @@ def save_setting(section: str, key: str, text: str) -> str:
     section_data[str(key)] = value
     saved[str(section)] = section_data
     saved.setdefault("version", 1)
-    CONFIG.parent.mkdir(parents=True, exist_ok=True)
-    temporary = CONFIG.with_suffix(".tmp")
-    temporary.write_text(json.dumps(saved, indent=2, sort_keys=True) + "\n",
-                         encoding="utf-8")
-    temporary.replace(CONFIG)
+    write_config(saved)
     _CACHE.clear()
     return f"{row[0].lower()} saved: {field_value(section, key)}"
+
+
+def save_provider_preset(preset: dict) -> str:
+    """Apply a provider preset in one atomic config write.
+
+    ``key_provider`` is deliberately not touched: the key file still belongs to
+    whichever provider last stored a key there, and the Settings warning tells
+    the user to supply the new provider's key.
+    """
+    saved = read_json(CONFIG)
+    provider = saved.get("provider")
+    if not isinstance(provider, dict):
+        provider = {}
+    for field in PROVIDER_FIELDS:
+        if field in preset:
+            provider[field] = preset[field]
+    saved["provider"] = provider
+    saved.setdefault("version", 1)
+    write_config(saved)
+    _CACHE.clear()
+    return f"provider saved: {provider.get('name', '')}"
 
 
 def settings_lines(selected: int = 0) -> list[str]:
     config = load_config()
     provider = config["provider"]
     workspace = config["workspace"]
-    try:
-        host = urllib.parse.urlparse(str(provider.get("base_url") or "")).hostname or "?"
-    except ValueError:
-        host = "?"
     roots = ", ".join(short_path(root) for root in workspace.get("roots") or [])
     unit = HOME / ".config/systemd/user/sutest-watch.service"
     interval = f"{int(workspace.get('interval') or 120)}s"
@@ -407,13 +503,14 @@ def settings_lines(selected: int = 0) -> list[str]:
         marker = "▸ " if index == selected else "  "
         return f"{marker}{label:<14}{value}"
 
+    present = key_present()
     lines = []
     for index, (label, section, key, _ask, _parse) in enumerate(EDITABLE):
         if section == "key":
-            state = ("set" if key_present() else "not set")
+            state = "set" if present else "⚠ not set"
             value = f"{state} ({provider.get('key_env')}; value never shown)"
         elif key == "base_url":
-            value = host
+            value = str(provider.get("base_url") or "") or "?"
         elif key == "activity_hours":
             value = activity
         elif key == "interval":
@@ -423,6 +520,12 @@ def settings_lines(selected: int = 0) -> list[str]:
         else:
             value = field_value(section, key)
         lines.append(row(index, label, value))
+    if not present:
+        name = str(provider.get("name") or "provider")
+        lines.extend([
+            "",
+            f"⚠ No API key for {name} — reviews will be checks-only until you set one.",
+        ])
     lines.extend([
         f"  {'Workspace':<14}{roots}",
         f"  {'Service unit':<14}{short_path(unit_state)}",
@@ -431,7 +534,7 @@ def settings_lines(selected: int = 0) -> list[str]:
         f"  {'Paused':<14}{short_path(PAUSED)}",
         f"  {'Log':<14}{short_path(LOG)}",
         "",
-        "↑ ↓ chooses a field, Enter changes it, Esc cancels. Saved immediately.",
+        "↑ ↓ chooses a field, Enter opens a list or edits it, Esc cancels. Saved immediately.",
         "The API key goes to the key file, never into the config.",
     ])
     return lines
@@ -462,38 +565,144 @@ def short_path(value) -> str:
     return text
 
 
-def key_present() -> bool:
-    """The same two sources the reviewer reads, without exposing either value."""
-    name, key_file = key_sources()
-    if os.environ.get(name, "").strip():
-        return True
-    try:
-        # Windows mode bits are not meaningful, so the per-user config directory is
-        # the protection there; the same rule the reviewer applies.
-        if (CREDENTIALS.exists()
-                and (os.name == "nt" or (CREDENTIALS.stat().st_mode & 0o077) == 0)
-                and CREDENTIALS.read_text(encoding="utf-8").strip()):
-            return True
-    except OSError:
-        pass
+def _credentials_allowed(provider: dict) -> bool:
+    """The shared key file belongs to the provider that last saved a key there."""
+    key_provider = str(provider.get("key_provider") or "")
+    current = str(provider.get("name") or "")
+    return not key_provider or key_provider == current
+
+
+def _legacy_key_value(name: str, key_file: Path) -> str:
     try:
         for line in key_file.read_text(encoding="utf-8").splitlines():
             stripped = line.strip()
             if stripped.startswith("#") or not stripped.startswith(name + ":"):
                 continue
             value = stripped.split(":", 1)[1].strip().strip("'\"")
-            return bool(value) and value not in ("null", "~", "None")
-        return False
+            if value and value not in ("null", "~", "None"):
+                return value
+        return ""
     except OSError:
+        return ""
+
+
+def key_present() -> bool:
+    """Whether the configured provider has a key, without exposing its value.
+
+    Order: environment, legacy provider key file, then the shared credentials
+    file only when it belongs to the current provider (or has no recorded owner).
+    """
+    provider = load_config()["provider"]
+    name, key_file = key_sources()
+    if os.environ.get(name, "").strip():
+        return True
+    if _legacy_key_value(name, key_file):
+        return True
+    if not _credentials_allowed(provider):
         return False
+    try:
+        # Windows mode bits are not meaningful, so the per-user config directory is
+        # the protection there; the same rule the reviewer applies.
+        path = CREDENTIALS
+        if (path.is_file() and not path.is_symlink()
+                and (os.name == "nt" or (os.stat(path).st_mode & 0o077) == 0)
+                and path.read_text(encoding="utf-8").strip()):
+            return True
+    except OSError:
+        pass
+    return False
 
 
 def key_sources() -> tuple[str, Path]:
     """The configured environment variable and legacy key file."""
     provider = load_config()["provider"]
     name = str(provider.get("key_env") or "COMMANDCODE_API_KEY")
-    key_file = Path(str(provider.get("key_file") or "~/.dsh/.credentials.yaml")).expanduser()
+    raw = str(provider.get("key_file") or "").strip()
+    key_file = Path(raw).expanduser() if raw else Path("")
     return name, key_file
+
+
+def configured_key_value() -> str:
+    """The configured key for the model list request. Never printed or stored."""
+    provider = load_config()["provider"]
+    name = str(provider.get("key_env") or "COMMANDCODE_API_KEY")
+    value = os.environ.get(name, "").strip()
+    if value:
+        return value
+    if _credentials_allowed(provider):
+        try:
+            path = CREDENTIALS
+            if (path.is_file() and not path.is_symlink()
+                    and (os.name == "nt" or (os.stat(path).st_mode & 0o077) == 0)):
+                stored = path.read_text(encoding="utf-8").strip()
+                if stored:
+                    return stored
+        except OSError:
+            pass
+    raw = str(provider.get("key_file") or "").strip()
+    if not raw:
+        return ""
+    return _legacy_key_value(name, Path(raw).expanduser())
+
+
+def models_url(interface: str, base_url: str) -> str:
+    """The model-list URL for a base URL, dropping a chat/messages suffix."""
+    base = str(base_url or "").strip().rstrip("/")
+    for suffix in ("/chat/completions", "/messages"):
+        if base.endswith(suffix):
+            base = base[:-len(suffix)].rstrip("/")
+            break
+    if base.endswith("/models"):
+        return base
+    return base + "/models"
+
+
+def parse_model_ids(payload) -> list[str]:
+    """Read model ids from an API reply, deduplicated and sorted."""
+    if isinstance(payload, (bytes, bytearray)):
+        payload = payload.decode("utf-8")
+    if isinstance(payload, str):
+        payload = json.loads(payload)
+    if not isinstance(payload, dict):
+        raise ValueError("the reply is not a JSON object")
+    data = payload.get("data")
+    if not isinstance(data, list):
+        raise ValueError("the reply has no data list")
+    ids = set()
+    for entry in data:
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str):
+            model_id = entry["id"].strip()
+            if model_id:
+                ids.add(model_id)
+    return sorted(ids)
+
+
+def fetch_models(provider: dict, key: str, timeout: float = 10.0) -> list[str]:
+    """GET the model list for a provider. Raises on network or reply errors."""
+    interface = str(provider.get("interface") or "openai").lower()
+    url = models_url(interface, str(provider.get("base_url") or ""))
+    headers = {"Accept": "application/json"}
+    if interface == "anthropic":
+        headers["x-api-key"] = key
+        headers["anthropic-version"] = "2023-06-01"
+    else:
+        headers["Authorization"] = f"Bearer {key}"
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        raw = response.read()
+    return parse_model_ids(raw)
+
+
+def error_text(error: Exception) -> str:
+    """One short reason line for the Settings footer, never a key."""
+    if isinstance(error, urllib.error.HTTPError):
+        text = f"HTTP {error.code}"
+    elif isinstance(error, urllib.error.URLError):
+        text = str(error.reason)
+    else:
+        text = str(error) or error.__class__.__name__
+    text = " ".join(text.split())
+    return text[:80] or "request failed"
 
 
 def service_state() -> str:
@@ -527,7 +736,7 @@ def status_line() -> str:
     config = load_config()
     owners = ", ".join(config["workspace"].get("owners") or []) or "none"
     gh = "ok" if shutil_which("gh") else "missing"
-    key = "set" if key_present() else "missing"
+    key = "set" if key_present() else "⚠ missing"
     return (f"gh {gh}   model key {key}   owners {owners}   "
             f"{len(entries(REPOS))} pinned   {len(entries(PAUSED))} paused")
 
@@ -734,6 +943,43 @@ def footer_line(inner: int) -> str:
     return " q quit "
 
 
+PICKER_HINT = "↑↓ choose · type to filter · Enter select · Esc cancel"
+
+
+def filtered_choices(choices: dict) -> list[dict]:
+    """Picker items matching the current case-insensitive substring filter."""
+    items = list(choices.get("items") or [])
+    query = str(choices.get("filter") or "").lower()
+    if not query:
+        return items
+    return [item for item in items
+            if query in str(item.get("label", "")).lower()]
+
+
+def picker_body(choices: dict, capacity: int) -> list[str]:
+    """The picker drawn in the content pane: title, filter and visible window."""
+    items = filtered_choices(choices)
+    lines = [str(choices.get("title") or "Select")]
+    query = str(choices.get("filter") or "")
+    if query:
+        lines.append(f"filter: {query}")
+    remaining = max(0, capacity - len(lines))
+    if not items:
+        lines.append("  (no matches)")
+        return lines[:capacity] if capacity > 0 else []
+    index = min(max(0, int(choices.get("index", 0))), len(items) - 1)
+    if remaining <= 0:
+        return lines[:capacity]
+    if len(items) <= remaining:
+        start = 0
+    else:
+        start = max(0, min(index - remaining // 2, len(items) - remaining))
+    for position in range(start, min(len(items), start + remaining)):
+        marker = "▸ " if position == index else "  "
+        lines.append(marker + str(items[position].get("label", "")))
+    return lines
+
+
 def render(view: dict, width: int, height: int, colour: bool = True) -> str:
     """The whole screen as one string, ready to write at the home position.
 
@@ -743,11 +989,17 @@ def render(view: dict, width: int, height: int, colour: bool = True) -> str:
     width = max(40, width)
     height = max(12, height)
     style = Styler(colour)
-    body = view.get("body") or ["(nothing here yet)"]
     panel = PANELS[view.get("panel", 0)]
     inner = width - 2
     content_width = max(10, inner - SIDE_WIDTH - 1)
     main_rows = max(1, height - 7)
+    choices = view.get("choices")
+    if choices:
+        body = picker_body(choices, max(1, main_rows - 2))
+        offset = 0
+    else:
+        body = view.get("body") or ["(nothing here yet)"]
+        offset = max(0, int(view.get("offset", 0)))
 
     def cell(text: str, columns: int) -> str:
         """One content cell; the selection mark is the only brass in the body."""
@@ -778,7 +1030,6 @@ def render(view: dict, width: int, height: int, colour: bool = True) -> str:
                              + BORDER["mid"][1] + BORDER["hline"] * content_width
                              + BORDER["mid"][2]))
 
-    offset = max(0, int(view.get("offset", 0)))
     selected = int(view.get("selected", 0))
     for row in range(main_rows):
         if row == 0:
@@ -819,12 +1070,15 @@ def render(view: dict, width: int, height: int, colour: bool = True) -> str:
         if view.get("secret"):  # a key is typed but never drawn
             buffer = "•" * len(buffer)
         footer = f" {prompt}{buffer}"
+    elif choices:
+        footer = " " + PICKER_HINT + " "
     elif view.get("message"):
         footer = " " + str(view["message"])
     else:
         footer = footer_line(inner)
     # A prompt is a question, so it is brass; a message is an aside, so it is not.
-    tail = style.accent(fit(footer, inner)) if prompt else style.dim(fit(footer, inner))
+    tail = (style.accent(fit(footer, inner)) if (prompt or choices)
+            else style.dim(fit(footer, inner)))
     lines.append(style.frame(BORDER["vline"]) + tail + style.frame(BORDER["vline"]))
     lines.append(style.frame(BORDER["bottom"][0] + BORDER["hline"] * inner
                              + BORDER["bottom"][2]))
@@ -916,6 +1170,7 @@ class Terminal:
 
     def __enter__(self) -> "Terminal":
         _enable_windows_vt()
+        self._pending = b""
         self.write("\x1b[?1049h\x1b[?25l\x1b[2J")
         self.saved = None
         if os.name != "nt":
@@ -962,18 +1217,57 @@ class Terminal:
         name, _ = decode_key(char)
         return name
 
-    def _posix_key(self) -> str:
-        import select
-        char = sys.stdin.read(1)
-        if char != "\x1b":
-            name, _ = decode_key(char)
-            return name
-        buffer = char
-        while len(buffer) < 3:
-            ready, _, _ = select.select([sys.stdin], [], [], 0.05)
+    def _take_byte(self, timeout: float | None) -> bytes:
+        """One byte from the terminal, waiting at most ``timeout`` seconds.
+
+        Reads from the descriptor itself so ``select`` sees the same bytes that
+        have not been consumed yet; anything read past the first byte waits in
+        ``self._pending`` for the next key.
+        """
+        pending = getattr(self, "_pending", b"")
+        if pending:
+            self._pending = pending[1:]
+            return pending[:1]
+        if timeout is not None:
+            import select
+            try:
+                ready, _, _ = select.select([self.fd], [], [], timeout)
+            except (OSError, ValueError):
+                return b""
             if not ready:
+                return b""
+        try:
+            chunk = os.read(self.fd, 64)
+        except OSError:
+            return b""
+        if not chunk:
+            return b""
+        self._pending = chunk[1:]
+        return chunk[:1]
+
+    def _posix_key(self) -> str:
+        import codecs
+        first = self._take_byte(None)
+        if not first:
+            return "escape"
+        if first != b"\x1b":
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            text = decoder.decode(first)
+            while not text:
+                extra = self._take_byte(0.05)
+                if not extra:
+                    break
+                text = decoder.decode(extra)
+            if not text:
+                text = decoder.decode(b"", final=True)
+            name, _ = decode_key(text[:1])
+            return name
+        buffer = "\x1b"
+        while len(buffer) < 3:
+            extra = self._take_byte(0.05)
+            if not extra:
                 break
-            buffer += sys.stdin.read(1)
+            buffer += extra.decode("latin-1")
         name, rest = decode_key(buffer)
         for extra in rest:  # a sequence longer than the table: drop the tail
             if extra not in "~":
@@ -995,6 +1289,129 @@ def watcher(*args: str) -> tuple[bool, str]:
     return proc.returncode == 0, (text[0] if text else "done")
 
 
+def key_missing_warning(name: str | None = None) -> str:
+    if name is None:
+        name = str(load_config()["provider"].get("name") or "provider")
+    return f"⚠ no API key for {name} yet — press Enter on API key when ready"
+
+
+def open_picker(view: dict, kind: str) -> dict:
+    provider = load_config()["provider"]
+    if kind == "provider":
+        names = list(PROVIDER_PRESETS)
+        items = [{"label": name, "value": name} for name in names]
+        current = str(provider.get("name") or "")
+        index = names.index(current) if current in names else 0
+        title = "Select provider"
+    elif kind == "interface":
+        items = [{"label": "openai", "value": "openai"},
+                 {"label": "anthropic", "value": "anthropic"}]
+        current = str(provider.get("interface") or "openai").lower()
+        index = 1 if current == "anthropic" else 0
+        title = "Select interface"
+    else:
+        return view
+    view["choices"] = {"title": title, "items": items, "index": index,
+                       "kind": kind, "filter": ""}
+    view["message"] = ""
+    return view
+
+
+def open_model_choice(view: dict) -> dict:
+    """Fetch the model list and open a picker, or fall back to a text prompt."""
+    if not key_present():
+        view["message"] = ("⚠ set the API key first (press Enter on API key) "
+                           "— the model list needs it")
+        return view
+    provider = load_config()["provider"]
+    interface = str(provider.get("interface") or "openai").lower()
+    base = str(provider.get("base_url") or "")
+    cache_key = f"models:{interface}:{base}"
+    current = str(provider.get("model") or "")
+    models = _CACHE.get(cache_key)
+    error = ""
+    if not isinstance(models, list) or not models:
+        models = None
+        try:
+            models = fetch_models(provider, configured_key_value())
+        except Exception as failure:
+            error = error_text(failure)
+            models = None
+        else:
+            if not models:
+                error = "empty model list"
+                models = None
+            else:
+                _CACHE[cache_key] = list(models)
+    if not models:
+        reason = error or "empty model list"
+        view["message"] = f"model list failed: {reason}"
+        view["prompt"] = f"model list failed ({reason}) — model id: "
+        view["buffer"] = current
+        view["action"] = "setting"
+        view["editing"] = ("provider", "model")
+        view["secret"] = False
+        return view
+    items = []
+    index = 0
+    for position, model_id in enumerate(models):
+        if model_id == current:
+            index = position
+        label = f"{model_id}  (current)" if model_id == current else model_id
+        items.append({"label": label, "value": model_id})
+    items.append({"label": "✎ type a custom model id…", "value": "", "custom": True})
+    view["choices"] = {"title": f"Model for {provider.get('name') or 'provider'}",
+                       "items": items, "index": index, "kind": "model", "filter": ""}
+    view["message"] = ""
+    return view
+
+
+def choose_item(view: dict, kind: str, item: dict) -> dict:
+    """Apply a selected picker item."""
+    if kind == "provider":
+        name = str(item.get("value") or "")
+        preset = PROVIDER_PRESETS.get(name)
+        if not preset:
+            return view
+        view["message"] = save_provider_preset(preset)
+        load(view)
+        if not key_present():
+            current = str(load_config()["provider"].get("name") or name)
+            view["prompt"] = f"API key for {current} (hidden): "
+            view["buffer"] = ""
+            view["action"] = "setting"
+            view["editing"] = ("key", "value")
+            view["secret"] = True
+            view["message"] = key_missing_warning(current)
+        return view
+    if kind == "interface":
+        try:
+            view["message"] = save_setting("provider", "interface",
+                                           str(item.get("value") or ""))
+        except ValueError as error:
+            view["message"] = f"not saved: {error}"
+        load(view)
+        return view
+    if kind == "model":
+        provider = load_config()["provider"]
+        current = str(provider.get("model") or "")
+        if item.get("custom"):
+            view["prompt"] = "model id: "
+            view["buffer"] = current
+            view["action"] = "setting"
+            view["editing"] = ("provider", "model")
+            view["secret"] = False
+            return view
+        try:
+            view["message"] = save_setting("provider", "model",
+                                           str(item.get("value") or ""))
+        except ValueError as error:
+            view["message"] = f"not saved: {error}"
+        load(view)
+        return view
+    return view
+
+
 def apply_key(view: dict, key: str) -> dict:
     """One key press. Returns the view to draw next."""
 
@@ -1007,9 +1424,15 @@ def apply_key(view: dict, key: str) -> dict:
     prompt = view.get("prompt")
     if prompt:
         if key == "escape":
+            was_key = (view.get("action") == "setting"
+                       and bool(view.get("editing"))
+                       and view["editing"][0] == "key")
             view["prompt"], view["buffer"] = None, ""
             view["secret"], view["action"], view["editing"] = False, None, None
-            view["message"] = "cancelled"
+            if was_key and not key_present():
+                view["message"] = key_missing_warning()
+            else:
+                view["message"] = "cancelled"
         elif key == "enter":
             entry = str(view.get("buffer", "")).strip()
             action = view.get("action") or "add"
@@ -1033,6 +1456,43 @@ def apply_key(view: dict, key: str) -> dict:
             view["buffer"] = str(view.get("buffer", "")) + key
         return view
 
+    choices = view.get("choices")
+    if choices:
+        items = filtered_choices(choices)
+        total = len(items)
+        index = min(max(0, int(choices.get("index", 0))), max(0, total - 1))
+        if key == "escape":
+            view["choices"] = None
+            view["message"] = "cancelled"
+        elif key == "enter":
+            if total:
+                item = items[index]
+                kind = str(choices.get("kind") or "")
+                view["choices"] = None
+                view["message"] = ""
+                choose_item(view, kind, item)
+        elif key in ("down", "j"):
+            choices["index"] = min(max(0, total - 1), index + 1)
+        elif key in ("up", "k"):
+            choices["index"] = max(0, index - 1)
+        elif key == "pagedown":
+            choices["index"] = min(max(0, total - 1), index + 10)
+        elif key == "pageup":
+            choices["index"] = max(0, index - 10)
+        elif key == "home":
+            choices["index"] = 0
+        elif key == "end":
+            choices["index"] = max(0, total - 1)
+        elif key == "backspace":
+            choices["filter"] = str(choices.get("filter") or "")[:-1]
+            choices["index"] = 0
+        elif key == "ctrl-c":
+            view["quit"] = True
+        elif len(key) == 1 and key.isprintable():
+            choices["filter"] = str(choices.get("filter") or "") + key
+            choices["index"] = 0
+        return view
+
     view["message"] = ""
     if key in ("q", "escape", "ctrl-c"):
         view["quit"] = True
@@ -1050,11 +1510,21 @@ def apply_key(view: dict, key: str) -> dict:
         load(view)
     elif view["panel"] == SETTINGS_PANEL and key == "enter":
         label, section, field_key, ask, _parse = EDITABLE[view.get("field", 0)]
-        view["prompt"] = f"{ask}: "
-        view["buffer"] = "" if section == "key" else field_value(section, field_key)
-        view["action"] = "setting"
-        view["editing"] = (section, field_key)
-        view["secret"] = section == "key"
+        if section == "provider" and field_key == "name":
+            open_picker(view, "provider")
+            load(view)
+        elif section == "provider" and field_key == "interface":
+            open_picker(view, "interface")
+            load(view)
+        elif section == "provider" and field_key == "model":
+            open_model_choice(view)
+            load(view)
+        else:
+            view["prompt"] = f"{ask}: "
+            view["buffer"] = "" if section == "key" else field_value(section, field_key)
+            view["action"] = "setting"
+            view["editing"] = (section, field_key)
+            view["secret"] = section == "key"
     elif key in ("down", "j"):
         view["offset"] = view.get("offset", 0) + 1
     elif key in ("up", "k"):

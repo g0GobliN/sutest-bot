@@ -1942,6 +1942,43 @@ class ConfigFiles(unittest.TestCase):
         stored.unlink()
         self.assertEqual(prcheck.configured_key(provider), "legacy")
 
+    def test_shared_key_is_used_when_key_provider_is_absent(self):
+        root = self.isolated()
+        stored = root / "key"
+        stored.write_text("stored\n", encoding="utf-8")
+        stored.chmod(0o600)
+        provider = {"name": "OpenAI", "key_env": "NOPE", "key_file": ""}
+        self.assertEqual(prcheck.configured_key(provider), "stored")
+
+    def test_shared_key_is_used_when_key_provider_matches(self):
+        root = self.isolated()
+        stored = root / "key"
+        stored.write_text("stored\n", encoding="utf-8")
+        stored.chmod(0o600)
+        provider = {"name": "OpenAI", "key_provider": "OpenAI",
+                    "key_env": "NOPE", "key_file": ""}
+        self.assertEqual(prcheck.configured_key(provider), "stored")
+
+    def test_shared_key_of_another_provider_is_ignored(self):
+        root = self.isolated()
+        stored = root / "key"
+        stored.write_text("other-provider-key\n", encoding="utf-8")
+        stored.chmod(0o600)
+        provider = {"name": "OpenAI", "key_provider": "Anthropic",
+                    "key_env": "SUTEST_TEST_KEY", "key_file": ""}
+        self.assertEqual(prcheck.configured_key(provider), "")
+        legacy = root / "legacy.yaml"
+        legacy.write_text("SUTEST_TEST_KEY: legacy\n", encoding="utf-8")
+        provider["key_file"] = str(legacy)
+        self.assertEqual(prcheck.configured_key(provider), "legacy")
+
+    def test_env_key_wins_even_when_key_provider_differs(self):
+        self.isolated()
+        provider = {"name": "OpenAI", "key_provider": "Anthropic",
+                    "key_env": "SUTEST_TEST_KEY", "key_file": ""}
+        with mock.patch.dict(os.environ, {"SUTEST_TEST_KEY": "env"}, clear=False):
+            self.assertEqual(prcheck.configured_key(provider), "env")
+
     def test_config_workspace_add_updates_the_roots(self):
         root = self.isolated()
         project = root / "project"
@@ -2125,6 +2162,113 @@ class GitHubCliInstall(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("install it yourself", detail)
 
+
+
+class ChecksOnlyReview(unittest.TestCase):
+    """A failed model call must not look like a real AI review on GitHub."""
+
+    CALLOUT = (
+        "> ⚠️ **Checks-only review — the model called in sick.** "
+        "{reason}. It never read this diff, so this is not a full review."
+    )
+
+    def assert_checks_only(self, text, reason, verdict):
+        callout = self.CALLOUT.format(reason=reason)
+        self.assertTrue(text.startswith(callout))
+        self.assertEqual(text.split("\n\n", 1)[0], callout)
+        self.assertIn(f"<!-- sutest-bot verdict={verdict} -->", text)
+        self.assertEqual(prcheck.stored_verdict(text), verdict)
+        for unwanted in ("**SUTEST-BOT", "**CI**", "**Code review**",
+                         "**Previous round**", "**Notes**", "**Review summary**",
+                         "**Final assessment**", "| severity |", "**Non-blocking observations**"):
+            self.assertNotIn(unwanted, text)
+
+    def test_pass_report_is_only_the_callout(self):
+        r = report(number=7, title="fix: x", changedFiles=1,
+                   checks=[{"bucket": "pass"}, {"bucket": "pass"}])
+        r.model_error = "HTTP 400 insufficient credits"
+        for text in (prcheck.render_pass(r), prcheck.render(r)):
+            self.assert_checks_only(text, "HTTP 400 insufficient credits", "PASS")
+        for text in (prcheck.render_pass(r), prcheck.render(r)):
+            self.assertIn("HTTP 400 insufficient credits", text)
+            self.assertIn("never read this diff", text)
+            self.assertIn("not a full review", text)
+            self.assertNotIn("everything below", text)
+            self.assertNotIn("smoke test", text)
+            self.assertNotIn("deterministic checks", text)
+
+    def test_findings_report_is_only_the_callout(self):
+        r = report(number=7, title="fix: x", changedFiles=1, baseRefName="main",
+                   headRefName="fix/x", additions=3, deletions=1,
+                   checks=[{"bucket": "pass"}],
+                   findings=[prcheck.Finding("high", "a.py:1", "p", "f")])
+        r.notes = ["code review: 1 source file(s)", "other reviewers: ok"]
+        r.carried = [{"where": "a.py:1", "problem": "p", "status": "fixed", "reason": ""}]
+        r.model_error = "the reply was not JSON"
+        for text in (prcheck.render(r), prcheck.render_pass(r)):
+            self.assert_checks_only(text, "the reply was not JSON", "NEEDS_REVISION")
+        self.assertNotIn("a.py:1", prcheck.render(r))
+
+    def test_block_report_still_reads_as_block(self):
+        r = report(number=7, title="fix: x", changedFiles=1, baseRefName="main",
+                   headRefName="fix/x", additions=3, deletions=1,
+                   findings=[prcheck.Finding("blocker", "a.py:1", "p", "f")])
+        r.model_error = "timeout"
+        for text in (prcheck.render(r), prcheck.render_pass(r)):
+            self.assert_checks_only(text, "timeout", "BLOCK")
+
+    def test_stored_verdict_reads_the_hidden_marker_with_trailing_whitespace(self):
+        for verdict in ("PASS", "NEEDS_REVISION", "BLOCK"):
+            body = f"> callout\n\n<!-- sutest-bot verdict={verdict} -->\n\n"
+            self.assertEqual(prcheck.stored_verdict(body), verdict)
+            self.assertEqual(prcheck.stored_verdict(body.strip()), verdict)
+
+    def test_inline_comments_are_suppressed_for_a_checks_only_report(self):
+        r = report(number=7, title="fix: x", changedFiles=1, baseRefName="main",
+                   headRefName="fix/x", findings=[prcheck.Finding("high", "a.py:1", "p", "f")])
+        r.model_error = "timeout"
+        self.assertEqual(prcheck.inline_comments(r, "o/r", "7"), [])
+
+    def test_post_review_posts_only_the_callout_without_inline_comments(self):
+        r = report(number=7, title="fix: x", changedFiles=1, baseRefName="main",
+                   headRefName="fix/x", findings=[prcheck.Finding("high", "a.py:1", "p", "f")])
+        r.model_error = "timeout"
+        sent = {}
+
+        def fake_post(path, payload):
+            sent["path"] = path
+            sent["payload"] = payload
+            return True, "ok"
+
+        with mock.patch.object(prcheck, "_gh_api_post", side_effect=fake_post), \
+                mock.patch.object(prcheck, "viewer_login", return_value="bot"), \
+                mock.patch.object(prcheck, "inline_comments",
+                                  side_effect=AssertionError("should not build inline comments")):
+            result = prcheck.post_review(r, "o/r", "7", "sha1")
+        self.assertIn("0 inline comment(s)", result)
+        self.assertNotIn("comments", sent["payload"])
+        body = sent["payload"]["body"]
+        self.assertTrue(body.startswith(self.CALLOUT.format(reason="timeout")))
+        self.assertIn("<!-- sutest-bot verdict=NEEDS_REVISION -->", body)
+        self.assertIn(prcheck.REVIEW_STAMP.format(sha="sha1"), body)
+        self.assertFalse(r.findings[0].threaded)
+
+    def test_model_error_note_sets_the_report_field(self):
+        r = prcheck.Report({"number": 1, "title": "t"})
+        with mock.patch.object(prcheck, "trim_diff", side_effect=lambda t, *a, **k: t), \
+                mock.patch.object(prcheck, "referenced_files", return_value=""), \
+                mock.patch.object(prcheck, "model_review",
+                                  return_value=("", [], [],
+                                                "model review unavailable: HTTP 400 insufficient credits")):
+            prcheck.review_with_model(r, [], "o/r", "1", "head", "", [], "", "diff")
+        self.assertEqual(r.model_error, "HTTP 400 insufficient credits")
+        self.assertIn("HTTP 400 insufficient credits", prcheck.render(r))
+
+    def test_diff_fetch_failure_sets_the_report_field(self):
+        r = prcheck.Report({"number": 1, "title": "t"})
+        with mock.patch.object(prcheck, "gh", side_effect=prcheck.GhError("gh pr diff failed")):
+            prcheck.review_with_model(r, [], "o/r", "1", "head", "", [], "", "")
+        self.assertEqual(r.model_error, "gh pr diff failed")
 
 if __name__ == "__main__":
     unittest.main()

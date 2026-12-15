@@ -116,6 +116,9 @@ class Report:
     # What the previous round said, and what this round decided about it.
     carried: list[dict] = field(default_factory=list)
     carried_commit: str = ""
+    # Why no model opinion exists this round, without the "model review unavailable:"
+    # prefix. Non-empty means the report is checks-only and must say so loudly.
+    model_error: str = ""
 
     def add(self, severity: str, where: str, problem: str, fix: str,
             threaded: bool = False) -> None:
@@ -852,6 +855,12 @@ def existing_report(repo: str, number: str, sha: str) -> dict:
 
 def stored_verdict(body: str) -> str:
     """The verdict a posted report states, so a rerun can exit with it."""
+    # A checks-only report has no visible verdict line, only a hidden marker, and
+    # the marker is authoritative wherever it appears in the body.
+    marker = re.search(r"<!--\s*sutest-bot\s+verdict=(PASS|NEEDS_REVISION|BLOCK)\s*-->",
+                       body)
+    if marker:
+        return marker.group(1)
     # A passing report opens with its verdict instead of a findings table, so the
     # opening line names it. The older paragraph shape said "all good to go".
     # The opening line carries the verdict, and the dash between the two words is
@@ -1420,20 +1429,25 @@ def configured_key(provider: dict | None = None) -> str:
     value = os.environ.get(name, "").strip()
     if value:
         return value
-    # A user-managed key file. It is read, never created, and a file that other
-    # users can read is refused rather than trusted.
-    path = credentials_path()
-    try:
-        # A regular file, never a symlink or a device, and on POSIX no group or
-        # other access. Windows mode bits are not meaningful, so the per-user
-        # config directory is the protection there.
-        if (path.is_file() and not path.is_symlink()
-                and (os.name == "nt" or (os.stat(path).st_mode & 0o077) == 0)):
-            stored = path.read_text(encoding="utf-8").strip()
-            if stored:
-                return stored
-    except OSError:
-        pass
+    # The shared key file belongs to whichever provider last stored a key in
+    # it. When that owner is recorded and names a different provider, the file
+    # is not this provider's key and must not be sent to it.
+    key_provider = str(provider.get("key_provider") or "")
+    if not key_provider or key_provider == str(provider.get("name") or ""):
+        # A user-managed key file. It is read, never created, and a file that
+        # other users can read is refused rather than trusted.
+        path = credentials_path()
+        try:
+            # A regular file, never a symlink or a device, and on POSIX no group
+            # or other access. Windows mode bits are not meaningful, so the
+            # per-user config directory is the protection there.
+            if (path.is_file() and not path.is_symlink()
+                    and (os.name == "nt" or (os.stat(path).st_mode & 0o077) == 0)):
+                stored = path.read_text(encoding="utf-8").strip()
+                if stored:
+                    return stored
+        except OSError:
+            pass
     legacy = str(provider.get("key_file") or "").strip()
     if not legacy:
         return ""
@@ -2373,6 +2387,7 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
         diff_text = trim_diff(diff_text, previous, MODEL_MAX_DIFF)
     except (SystemExit, GhError) as error:
         print(f"model review unavailable: {error}", file=sys.stderr)
+        report.model_error = str(error).strip()
         _carry_unchecked(report, previous)
         if comments:
             report.notes.append(
@@ -2386,6 +2401,8 @@ def review_with_model(report: Report, previous: list[dict] | None = None,
         context)
     if note:
         print(note, file=sys.stderr)
+        reason = note.removeprefix("model review unavailable: ").strip() or note.strip()
+        report.model_error = reason
         _carry_unchecked(report, previous)
         if comments:
             report.notes.append(
@@ -2571,8 +2588,25 @@ def dedupe_findings(findings: list[Finding]) -> list[Finding]:
     return unique
 
 
+def _checks_only_callout(report: Report) -> str:
+    """The loud banner for a report with no model opinion."""
+    reason = (report.model_error or "").strip().rstrip(". ") or "no reason was recorded"
+    return (
+        "> ⚠️ **Checks-only review — the model called in sick.** "
+        f"{reason}. It never read this diff, so this is not a full review."
+    )
+
+
+def _checks_only_body(report: Report) -> str:
+    """The visible callout plus the hidden verdict marker for a checks-only report."""
+    return (f"{_checks_only_callout(report)}\n\n"
+            f"<!-- sutest-bot verdict={report.verdict()} -->")
+
+
 def render_pass(report: Report) -> str:
     """A passing review: what was checked, the advisory notes, and the verdict."""
+    if report.model_error:
+        return _checks_only_body(report)
     pr = report.pr
     passing = len([c for c in report.checks if c.get("bucket") == "pass"])
     total = len(report.checks)
@@ -2598,10 +2632,16 @@ def render_pass(report: Report) -> str:
     lines = [
         "**SUTEST-BOT — PASS**",
         "",
+    ]
+    if report.model_error:
+        lines += [_checks_only_callout(report), ""]
+    lines += [
         f"Reviewed PR #{number} (`{title}`).",
         "",
         "**Review summary**",
-        "- No blocking correctness issues identified.",
+        ("- No blocking issues from deterministic checks "
+         "(the model did not review this diff).")
+        if report.model_error else "- No blocking correctness issues identified.",
     ]
     if not report.findings:
         lines.append("- No missing tests, debug artifacts, or exposed credentials detected.")
@@ -2635,6 +2675,18 @@ def render_pass(report: Report) -> str:
     else:
         assessment = ("**Final assessment:** No blocking issues identified. The PR is "
                       "eligible for merge based on the current reviewed code and passing CI.")
+    if report.model_error:
+        if not report.checks:
+            assessment = (assessment + " The model did not review this diff; this "
+                          "assessment is based on deterministic checks only.")
+        elif fails or pending or cancelled:
+            assessment = (assessment.replace("No blocking issues identified",
+                                             "No blocking issues from deterministic checks")
+                          + " The model did not review this diff.")
+        else:
+            assessment = ("**Final assessment:** No blocking issues from deterministic "
+                          "checks. The PR is eligible for merge based on deterministic "
+                          "checks and passing CI only — the model did not review this diff.")
     lines += ["", assessment]
     return "\n".join(lines)
 
@@ -2701,6 +2753,8 @@ def _drop_extra_lows(findings: list[Finding]) -> list[Finding]:
 
 
 def render(report: Report) -> str:
+    if report.model_error:
+        return _checks_only_body(report)
     pr = report.pr
     deduped = dedupe_findings(report.findings)
     # Count each cap separately: a mixed round hits both, and a note naming the
@@ -2729,6 +2783,8 @@ def render(report: Report) -> str:
         f"verdict **{report.verdict()}**"
     )
     out.append("")
+    if report.model_error:
+        out += [_checks_only_callout(report), ""]
 
     fails = [c for c in report.checks if c.get("bucket") == "fail"]
     cancelled = [c for c in report.checks if c.get("bucket") == "cancel"]
@@ -4160,6 +4216,8 @@ def inline_comments(
     posted is never posted twice. Each comment is returned with the finding it
     answers, so the caller marks exactly the findings that opened a thread.
     """
+    if report.model_error:
+        return []
     changed = changed_lines(report)
     posted = own_inline_comments(repo, number)
     # Keyed by path and body, not body alone: a finding on another file that renders
@@ -4231,7 +4289,7 @@ def post_review(report: Report, repo: str, number: str, sha: str) -> str:
     else:
         event = "REQUEST_CHANGES"
     body = render(report) + "\n\n" + REVIEW_STAMP.format(sha=sha)
-    pairs = inline_comments(report, repo, number)
+    pairs = [] if report.model_error else inline_comments(report, repo, number)
     # A post that was refused still changed what the pull request holds as soon as
     # the fallback lands, so the snapshot is dropped after any attempt, not only
     # after a clean one.
@@ -4364,6 +4422,7 @@ def review(args) -> int:
         review_with_model(report, prior, repo, number, sha, previous_commit,
                           comments, increment, whole)
     else:
+        report.model_error = "the model review was skipped (--no-model-review)"
         _carry_unchecked(report, prior)
     for item in settled:
         report.carried.insert(0, {**item, "status": "fixed"})
