@@ -5,7 +5,7 @@ def parse_optional_number(text):
     """Return an integer, or None when the value is not numeric.
 
     Preview fixture so the watcher reviews this pull request again with the
-    compact table layout.
+    compact table layout with colored severity.
     """
     try:
         return int(text)
