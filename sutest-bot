@@ -1387,7 +1387,10 @@ def load_config() -> dict:
         provider["key_env"] = "COMMANDCODE_API_KEY"
     if not provider.get("interface"):
         provider["interface"] = "openai"
-    if not provider.get("model"):
+    if not provider.get("model") and (
+            str(provider.get("base_url") or "") == LEGACY_MODEL_URL
+            or str(provider.get("name") or "") == "CommandCode"
+            or str(provider.get("key_env") or "") == "COMMANDCODE_API_KEY"):
         provider["model"] = LEGACY_MODEL_ID
     return config
 
@@ -1534,6 +1537,11 @@ def model_chat(system: str, user: str, max_tokens: int = 2000,
     headers = {"content-type": "application/json",
                "user-agent": "OpenAI/Python 1.60.0"}
     headers.update({str(k): str(v) for k, v in (provider.get("headers") or {}).items()})
+    if "opencode.ai/zen" in base.lower() and not any(
+            str(k).lower() == "x-opencode-session" for k in headers):
+        # The OpenCode Zen/Go gateway rejects a chat call that carries no
+        # session identifier. A user-supplied value above still wins.
+        headers.setdefault("x-opencode-session", "sutest-bot")
     if interface == "anthropic":
         payload = {
             "model": model,

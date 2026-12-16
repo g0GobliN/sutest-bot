@@ -6,6 +6,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-16
+
+### Fixed
+
+- OpenCode Go/Zen providers now send the required `x-opencode-session` header
+  automatically, so requests stop failing with HTTP 400 MissingSessionID.
+- The OpenCode Go provider preset now defaults to the valid model id
+  `deepseek-v4.1-flash`.
+- An empty model for a non-CommandCode provider no longer silently falls back to
+  CommandCode's legacy model id; it reports "no model configured" instead.
+
 ## [0.1.7] - 2026-12-16
 
 ### Added

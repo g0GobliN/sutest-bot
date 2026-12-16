@@ -1859,6 +1859,50 @@ class Providers(unittest.TestCase):
         _, _, error = prcheck.model_chat("s", "u", 4, self.config(interface="grpc"))
         self.assertIn("unsupported interface", error)
 
+    def test_opencode_go_gets_a_default_session_header(self):
+        self.isolated()
+        body = {"choices": [{"message": {"content": "ok"}}]}
+        provider = self.config(name="OpenCode Go",
+                               base_url="https://opencode.ai/zen/go/v1",
+                               model="deepseek-v4.1-flash")
+        with mock.patch.dict(os.environ, {"SUTEST_TEST_KEY": "k"}), \
+                mock.patch.object(prcheck.urllib.request, "urlopen",
+                                  return_value=FakeResponse(json.dumps(body).encode())) as call:
+            text, _, error = prcheck.model_chat("s", "u", 4, provider)
+        self.assertEqual((text, error), ("ok", ""))
+        self.assertEqual(call.call_args.args[0].headers.get("X-opencode-session"),
+                         "sutest-bot")
+
+    def test_a_user_opencode_session_header_is_preserved(self):
+        self.isolated()
+        body = {"choices": [{"message": {"content": "ok"}}]}
+        provider = self.config(name="OpenCode Go",
+                               base_url="https://opencode.ai/zen/go/v1",
+                               model="deepseek-v4.1-flash",
+                               headers={"x-opencode-session": "mine"})
+        with mock.patch.dict(os.environ, {"SUTEST_TEST_KEY": "k"}), \
+                mock.patch.object(prcheck.urllib.request, "urlopen",
+                                  return_value=FakeResponse(json.dumps(body).encode())) as call:
+            prcheck.model_chat("s", "u", 4, provider)
+        self.assertEqual(call.call_args.args[0].headers.get("X-opencode-session"), "mine")
+
+    def test_other_providers_get_no_opencode_session_header(self):
+        self.isolated()
+        body = {"choices": [{"message": {"content": "ok"}}]}
+        provider = self.config(name="OpenAI", base_url="https://api.openai.com/v1")
+        with mock.patch.dict(os.environ, {"SUTEST_TEST_KEY": "k"}), \
+                mock.patch.object(prcheck.urllib.request, "urlopen",
+                                  return_value=FakeResponse(json.dumps(body).encode())) as call:
+            prcheck.model_chat("s", "u", 4, provider)
+        headers = call.call_args.args[0].headers
+        self.assertFalse(any(str(k).lower() == "x-opencode-session" for k in headers))
+
+    def test_an_empty_model_is_a_clear_error(self):
+        self.isolated()
+        with mock.patch.dict(os.environ, {"SUTEST_TEST_KEY": "k"}):
+            _, _, error = prcheck.model_chat("s", "u", 4, self.config(model=""))
+        self.assertIn("no model configured", error)
+
 
 class ConfigFiles(unittest.TestCase):
     def isolated(self):
@@ -1895,6 +1939,23 @@ class ConfigFiles(unittest.TestCase):
         provider = prcheck.load_config()["provider"]
         self.assertEqual(provider["model"], "mine")
         self.assertEqual(provider["base_url"], prcheck.LEGACY_MODEL_URL)
+
+    def test_an_empty_model_stays_empty_for_a_non_commandcode_provider(self):
+        root = self.isolated()
+        (root / "config.json").write_text(json.dumps({"provider": {
+            "name": "OpenCode Go", "interface": "openai",
+            "base_url": "https://opencode.ai/zen/go/v1", "model": "",
+            "key_env": "OPENCODE_API_KEY", "key_file": ""}}), encoding="utf-8")
+        provider = prcheck.load_config()["provider"]
+        self.assertEqual(provider["model"], "")
+
+    def test_a_commandcode_empty_model_keeps_the_legacy_fallback(self):
+        root = self.isolated()
+        (root / "config.json").write_text(json.dumps({"provider": {
+            "name": "CommandCode", "base_url": prcheck.LEGACY_MODEL_URL,
+            "model": "", "key_env": "COMMANDCODE_API_KEY"}}), encoding="utf-8")
+        provider = prcheck.load_config()["provider"]
+        self.assertEqual(provider["model"], prcheck.LEGACY_MODEL_ID)
 
     def test_a_key_file_is_read_but_never_created(self):
         root = self.isolated()

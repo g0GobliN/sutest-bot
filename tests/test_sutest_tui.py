@@ -613,6 +613,7 @@ class Settings(Offline):
         view = tui.apply_key(view, "enter")
         self.assertIn("https://opencode.ai/zen/go/v1", "\n".join(view["body"]))
         self.assertEqual(self.saved()["provider"]["name"], "OpenCode Go")
+        self.assertEqual(self.saved()["provider"]["model"], "deepseek-v4.1-flash")
 
     def test_provider_without_key_prompts_hidden_and_escape_warns(self):
         with mock.patch.object(tui, "key_present", return_value=False):
@@ -799,7 +800,7 @@ class Entities(unittest.TestCase):
         self.assertEqual(zen["base_url"], "https://opencode.ai/zen/v1")
         self.assertEqual(go["base_url"], "https://opencode.ai/zen/go/v1")
         self.assertEqual(zen["model"], "")
-        self.assertEqual(go["model"], "")
+        self.assertEqual(go["model"], "deepseek-v4.1-flash")
         anthropic = tui.PROVIDER_PRESETS["Anthropic"]
         self.assertEqual(anthropic["interface"], "anthropic")
         self.assertEqual(anthropic["model"], "claude-sonnet-4-5")
