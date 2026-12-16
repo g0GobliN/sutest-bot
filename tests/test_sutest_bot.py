@@ -1716,6 +1716,23 @@ class DeterministicFindingsExplain(unittest.TestCase):
         self.assertEqual(carried[0]["problem"], "has `x | y` risk")
         self.assertEqual(carried[0]["fix"], "fix | it")
 
+    def test_table_colours_severity_and_round_trips_it(self):
+        r = report(number=7, title="fix: x", changedFiles=1, baseRefName="main",
+                   headRefName="fix/x", additions=1, deletions=1,
+                   checks=[{"bucket": "pass"}],
+                   findings=[prcheck.Finding(sev, f"a.py:{i}", "problem", "fix")
+                             for i, sev in enumerate(
+                                 ("low", "medium", "high", "blocker"), 1)])
+        body = prcheck.render(r)
+        self.assertIn("| severity | where | problem | fix |", body)
+        self.assertIn("| ⛔ **blocker** | `a.py:4` | problem | fix |", body)
+        self.assertIn("| 🔴 **high** | `a.py:3` | problem | fix |", body)
+        self.assertIn("| 🟡 **medium** | `a.py:2` | problem | fix |", body)
+        self.assertIn("| 🔵 **low** | `a.py:1` | problem | fix |", body)
+        carried = prcheck.previous_findings(body)
+        self.assertEqual([item["severity"] for item in carried],
+                         ["blocker", "high", "medium", "low"])
+
     def test_failing_check_explains_why_it_blocks(self):
         r = report(checks=[{"name": "unit", "bucket": "fail",
                             "state": "failure", "link": ""}])

@@ -71,6 +71,14 @@ HIGH = "high"
 MEDIUM = "medium"
 LOW = "low"
 ORDER = {BLOCK: 0, HIGH: 1, MEDIUM: 2, LOW: 3}
+SEVERITY_MARK = {BLOCK: "⛔", HIGH: "🔴", MEDIUM: "🟡", LOW: "🔵"}
+
+
+def severity_cell(severity: str) -> str:
+    """Render a severity for the review table, keeping the word parseable."""
+    word = str(severity).lower()
+    mark = SEVERITY_MARK.get(word)
+    return f"{mark} **{word}**" if mark else word
 
 SECRET = re.compile(
     r"(AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{36}|"
@@ -377,7 +385,12 @@ def previous_findings(body: str) -> list[dict]:
             continue
         cells = [cell.strip() for cell in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
         cells = [cell.replace("\\|", "|") for cell in cells]
-        if len(cells) != 4 or cells[0] not in (BLOCK, HIGH, MEDIUM, LOW):
+        if len(cells) != 4:
+            continue
+        # The severity cell carries an emoji and bold markers in newer reviews;
+        # read the lowercase word back so plain and coloured tables both carry.
+        sev = re.search(r"\b(blocker|high|medium|low)\b", cells[0].lower())
+        if not sev:
             continue
         where = cells[1].strip("`")
         if (where.startswith("CI") or cells[2].startswith("check finished")
@@ -393,7 +406,7 @@ def previous_findings(body: str) -> list[dict]:
             # close an issue" finding outlived the `Closes #16` that answered it,
             # because the model only ever sees the diff and cannot see a body edit.
             continue
-        found.append({"severity": cells[0], "where": where,
+        found.append({"severity": sev.group(1), "where": where,
                       "problem": cells[2], "fix": cells[3]})
     return found[:20]
 
@@ -3020,7 +3033,7 @@ def render(report: Report) -> str:
         out.append("| severity | where | problem | fix |")
         out.append("|---|---|---|---|")
         for f in sorted(report.findings, key=lambda f: ORDER[f.severity]):
-            out.append(f"| {f.severity} | `{_table_cell(f.where)}` | "
+            out.append(f"| {severity_cell(f.severity)} | `{_table_cell(f.where)}` | "
                        f"{_table_cell(f.problem)} | {_table_cell(f.fix)} |")
     else:
         out.append("")
