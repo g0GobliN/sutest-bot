@@ -28,6 +28,7 @@ import tempfile
 import shutil
 import base64
 import pathlib
+import random
 import re
 import subprocess
 import time
@@ -925,8 +926,9 @@ def stored_verdict(body: str) -> str:
     # string made an older PASS report read as NEEDS_REVISION.
     head = body.lstrip().split("\n", 1)[0].replace("\u2014", "-").replace("\u2013", "-")
     head = re.sub(r"\s+", " ", head).strip()
-    heading = re.match(r"^##\s*SUTEST-BOT\s*-\s*(blocked|needs revision|passed)$",
-                       head, re.I)
+    heading = re.match(
+        r"^##\s*SUTEST-BOT\s*-\s*(blocked|needs revision|passed)(?:\s*-\s*.*)?$",
+        head, re.I)
     if heading:
         return {"blocked": "BLOCK", "needs revision": "NEEDS_REVISION",
                 "passed": "PASS"}[heading.group(1).lower()]
@@ -2821,92 +2823,114 @@ def _checks_only_body(report: Report) -> str:
             f"<!-- sutest-bot verdict={report.verdict()} -->")
 
 
+PASS_PHRASES = (
+    "Ship it. Checked everything, nothing serious or blocking found — "
+    "it's ready to merge whenever you are.",
+    "LGTM. Checked everything, nothing serious or blocking found — "
+    "it's ready to merge whenever you are.",
+    "Clean. Go merge. Checked everything, nothing serious or blocking found — "
+    "it's ready to merge whenever you are.",
+    "Merge away. Checked everything, nothing serious or blocking found — "
+    "it's ready to merge whenever you are.",
+    "Looks good from here. Checked everything, nothing serious or blocking found — "
+    "it's ready to merge whenever you are.",
+    "No blockers. Carry on. Checked everything, nothing serious or blocking found — "
+    "it's ready to merge whenever you are.",
+    "Green across the board. Checked everything, nothing serious or blocking found — "
+    "it's ready to merge whenever you are.",
+    "Nothing to see here - merge away. Checked everything, nothing serious or "
+    "blocking found — it's ready to merge whenever you are.",
+)
+
+
+def _pass_line(report: Report, fails: int, pending: int, cancelled: int) -> str:
+    """The single line a passing report says, honest about the CI state."""
+    if not report.checks:
+        return "No blockers, but no checks were reported — verify before merging."
+    if fails:
+        return "No blockers, but CI has failing checks — hold off merging."
+    if pending:
+        noun = "check is" if pending == 1 else "checks are"
+        return f"No blockers, but {pending} {noun} still running — hold off merging."
+    if cancelled:
+        noun = "check was" if cancelled == 1 else "checks were"
+        return f"No blockers, but {cancelled} {noun} cancelled — rerun before merging."
+    return random.choice(PASS_PHRASES)
+
+
 def render_pass(report: Report) -> str:
-    """A passing review: what was checked, the advisory notes, and the verdict."""
+    """A passing review: one short line, the low findings, and collapsed details."""
     if report.model_error:
         return _checks_only_body(report)
     pr = report.pr
+    fails_list = [c for c in report.checks if c.get("bucket") == "fail"]
+    cancelled_list = [c for c in report.checks if c.get("bucket") == "cancel"]
     passing = len([c for c in report.checks if c.get("bucket") == "pass"])
-    total = len(report.checks)
-    skipped = len([c for c in report.checks if c.get("bucket") == "skipping"])
-    files = pr.get("changedFiles") or 0
-    scope = "1 file" if files == 1 else f"{files} files"
-    fails = len([c for c in report.checks if c.get("bucket") == "fail"])
-    cancelled = len([c for c in report.checks if c.get("bucket") == "cancel"])
-    if report.checks:
-        ci = f"{passing}/{total} checks passing"
-        if fails:
-            ci = f"{passing}/{total} checks passing, {fails} failing"
-        if cancelled:
-            ci += f", {cancelled} cancelled"
-        if skipped:
-            ci += f" ({skipped} skipped)"
-    else:
-        ci = "no checks reported"
-    pending = len([c for c in report.checks if c.get("bucket") == "pending"])
-    number = pr.get("number")
-    title = " ".join((pr.get("title") or "").split()).replace("`", "'")
-    title = title or "(untitled)"
-    lines = [
-        "**SUTEST-BOT — PASS**",
-        "",
-    ]
-    if report.model_error:
-        lines += [_checks_only_callout(report), ""]
-    lines += [
-        f"Reviewed PR #{number} (`{title}`).",
-        "",
-        "**Review summary**",
-        ("- No blocking issues from deterministic checks "
-         "(the model did not review this diff).")
-        if report.model_error else "- No blocking correctness issues identified.",
-    ]
-    if not report.findings:
-        lines.append("- No missing tests, debug artifacts, or exposed credentials detected.")
-    other = next((n for n in report.notes if n.startswith("other reviewers:")), "")
-    if other:
-        lines.append(f"- {other[0].upper() + other[1:]}.")
-    lines.append(f"- CI: {ci}.")
-    lines.append(f"- Changes reviewed across {scope}.")
+    skipped_list = [c for c in report.checks if c.get("bucket") == "skipping"]
+    pending_list = [c for c in report.checks if c.get("bucket") == "pending"]
+    fails = len(fails_list)
+    cancelled = len(cancelled_list)
+    skipped = len(skipped_list)
+    pending = len(pending_list)
+    line = _pass_line(report, fails, pending, cancelled)
+    out = [f"## SUTEST-BOT — Passed — {line}"]
+
     lows = dedupe_findings([f for f in report.findings if f.severity == LOW])
     if lows:
-        lines += ["", "**Non-blocking observations**", ""]
-        for n, f in enumerate(lows, 1):
-            lines.append(f"{n}. **`{f.where}`** — {f.problem}")
-            lines.append(f"   **Recommendation:** {f.fix}")
-            lines.append("")
-        lines.pop()
-    if not report.checks:
-        assessment = ("**Final assessment:** No CI checks were reported, so merge "
-                      "eligibility is unverified. Merge once the checks you rely on pass.")
-    elif fails:
-        assessment = ("**Final assessment:** CI has failing checks; this report does not "
-                      "certify the pull request. Resolve them and push again.")
-    elif pending:
-        assessment = (f"**Final assessment:** No blocking issues identified, but "
-                      f"{pending} check(s) were still running when this report was written. "
-                      "Merge once they pass.")
-    elif cancelled:
-        assessment = ("**Final assessment:** No blocking issues identified. "
-                      f"{cancelled} check(s) were cancelled before finishing; rerun them "
-                      "if they were meant to run.")
+        out.append("")
+        out.append("| severity | where | problem | fix |")
+        out.append("|---|---|---|---|")
+        for f in sorted(lows, key=lambda f: ORDER[f.severity]):
+            out.append(f"| {severity_cell(f.severity)} | `{_table_cell(f.where)}` | "
+                       f"{_table_cell(f.problem)} | {_table_cell(f.fix)} |")
+
+    blocks: list[str] = []
+    if report.checks:
+        ci = f"- CI: {passing} passing, {fails} failing, {skipped} skipped"
+        if cancelled:
+            ci += f", {cancelled} cancelled"
+        if pending:
+            ci += f", {pending} running"
+        blocks.append(ci)
     else:
-        assessment = ("**Final assessment:** No blocking issues identified. The PR is "
-                      "eligible for merge based on the current reviewed code and passing CI.")
-    if report.model_error:
-        if not report.checks:
-            assessment = (assessment + " The model did not review this diff; this "
-                          "assessment is based on deterministic checks only.")
-        elif fails or pending or cancelled:
-            assessment = (assessment.replace("No blocking issues identified",
-                                             "No blocking issues from deterministic checks")
-                          + " The model did not review this diff.")
-        else:
-            assessment = ("**Final assessment:** No blocking issues from deterministic "
-                          "checks. The PR is eligible for merge based on deterministic "
-                          "checks and passing CI only — the model did not review this diff.")
-    lines += ["", assessment]
-    return "\n".join(lines)
+        blocks.append("- CI: no checks reported")
+    check_bullets = []
+    for c in fails_list:
+        check_bullets.append(
+            f"- Failed: {c.get('name') or 'check'} — {c.get('state')} "
+            f"({c.get('link') or 'no link'})")
+    for c in cancelled_list:
+        check_bullets.append(
+            f"- Cancelled: {c.get('name') or 'check'} "
+            f"({c.get('link') or 'no link'})")
+    for c in skipped_list:
+        check_bullets.append(f"- Skipped: {c.get('name') or 'check'}")
+    if check_bullets:
+        blocks.append("\n".join(check_bullets))
+    logs = failed_log_excerpt(report)
+    if logs:
+        blocks.append("\n".join(["**Failed logs (excerpt)**", "```", *logs[:20], "```"]))
+    notes = [n.strip() for n in report.notes if n and n.strip()]
+    if notes:
+        rendered = []
+        for note in notes:
+            text = note[0].upper() + note[1:]
+            if text[-1] not in ".!?":
+                text += "."
+            rendered.append(f"- {text}")
+        blocks.append("\n".join(rendered))
+    out.append("")
+    out.append("<details>")
+    out.append("<summary>Checks and notes</summary>")
+    out.append("")
+    out.append("\n\n".join(blocks))
+    out.append("</details>")
+
+    head = str(pr.get("headRefOid") or "")[:7]
+    if head:
+        out.append("")
+        out.append(f"<sub>Reviewed commit `{head}` · push a new commit to re-review</sub>")
+    return "\n".join(out)
 
 
 def _thread_note(report: Report) -> str:

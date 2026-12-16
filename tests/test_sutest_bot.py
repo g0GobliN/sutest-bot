@@ -67,6 +67,10 @@ class StoredHeadingVerdicts(unittest.TestCase):
             prcheck.stored_verdict("## SUTEST-BOT — Blocked\n\nbody"), "BLOCK")
         self.assertEqual(
             prcheck.stored_verdict("## SUTEST-BOT — Passed\n\nbody"), "PASS")
+        self.assertEqual(
+            prcheck.stored_verdict(
+                "## SUTEST-BOT — Passed — Ship it. Checked everything, nothing serious "
+                "or blocking found — it's ready to merge whenever you are.\n\nbody"), "PASS")
 
     def test_old_shapes_still_read(self):
         self.assertEqual(
@@ -169,42 +173,74 @@ class StoredPassShapes(unittest.TestCase):
 
 
 class PassReport(unittest.TestCase):
-    def test_green_ci_has_the_report_shape(self):
+    def test_green_ci_has_the_one_line_shape(self):
         r = report(number=7, title="fix: x", changedFiles=1,
                    checks=[{"bucket": "pass"}, {"bucket": "pass"}, {"bucket": "skipping"}])
-        text = prcheck.render_pass(r)
-        self.assertTrue(text.startswith("**SUTEST-BOT — PASS**"))
-        self.assertIn("Reviewed PR #7 (`fix: x`).", text)
-        self.assertIn("**Review summary**", text)
-        self.assertIn("- No blocking correctness issues identified.", text)
-        self.assertIn("- CI: 2/3 checks passing (1 skipped).", text)
-        self.assertIn("- Changes reviewed across 1 file.", text)
-        self.assertIn("**Final assessment:**", text)
+        with mock.patch.object(prcheck.random, "choice",
+                               return_value=prcheck.PASS_PHRASES[0]) as pick:
+            text = prcheck.render_pass(r)
+        pick.assert_called_once_with(prcheck.PASS_PHRASES)
+        self.assertEqual(
+            text.splitlines()[0],
+            "## SUTEST-BOT — Passed — Ship it. Checked everything, nothing serious "
+            "or blocking found — it's ready to merge whenever you are.")
+        self.assertIn("<details>", text)
+        self.assertIn("<summary>Checks and notes</summary>", text)
+        self.assertIn("- CI: 2 passing, 0 failing, 1 skipped", text)
+        self.assertNotIn("**Review summary**", text)
+        self.assertNotIn("**Final assessment:**", text)
         self.assertNotIn("| severity |", text)
 
-    def test_low_findings_are_numbered_observations(self):
-        r = report(number=7, title="fix: x", changedFiles=2,
+    def test_clean_pass_has_no_emoji_or_old_paragraph(self):
+        r = report(number=7, title="fix: x", changedFiles=1, headRefOid="abcdef123",
+                   checks=[{"bucket": "pass"}])
+        with mock.patch.object(prcheck.random, "choice",
+                               return_value=prcheck.PASS_PHRASES[1]):
+            text = prcheck.render_pass(r)
+        self.assertEqual(text.splitlines()[0],
+                         "## SUTEST-BOT — Passed — " + prcheck.PASS_PHRASES[1])
+        self.assertEqual(text.count("## SUTEST-BOT"), 1)
+        for bad in ("✅", "⚠", "🔴", "🟡", "🔵", "⛔", "❌", "⏭", "⚪",
+                    "Reviewed PR #", "**Review summary**"):
+            self.assertNotIn(bad, text)
+        self.assertIn("<sub>Reviewed commit `abcdef1` · push a new commit to re-review</sub>",
+                      text)
+
+    def test_every_phrase_is_one_nonempty_line_without_emoji(self):
+        for phrase in prcheck.PASS_PHRASES:
+            self.assertNotIn("\n", phrase)
+            self.assertTrue(phrase.strip())
+            for bad in ("✅", "⚠", "🔴", "🟡", "🔵", "⛔"):
+                self.assertNotIn(bad, phrase)
+            self.assertIn("Checked everything", phrase)
+            self.assertIn("ready to merge whenever you are", phrase)
+
+    def test_low_findings_are_in_the_colored_table_under_the_pass_line(self):
+        r = report(number=7, title="fix: x", changedFiles=2, headRefOid="abcdef123",
                    checks=[{"bucket": "pass"}], findings=[
                        prcheck.Finding("low", "pr-check:1", "A note.", "Do the thing."),
                        prcheck.Finding("low", "pr-check:2", "Another note.", "Do the other.")])
-        text = prcheck.render_pass(r)
-        self.assertIn("**Non-blocking observations**", text)
-        self.assertIn("1. **`pr-check:1`** — A note.", text)
-        self.assertIn("   **Recommendation:** Do the thing.", text)
-        self.assertIn("2. **`pr-check:2`** — Another note.", text)
+        with mock.patch.object(prcheck.random, "choice",
+                               return_value=prcheck.PASS_PHRASES[0]):
+            text = prcheck.render_pass(r)
+        lines = text.splitlines()
+        self.assertTrue(lines[0].startswith("## SUTEST-BOT — Passed — "))
+        self.assertIn("| severity | where | problem | fix |", text)
+        self.assertIn("| 🔵 **low** | `pr-check:1` | A note. | Do the thing. |", text)
+        self.assertIn("| 🔵 **low** | `pr-check:2` | Another note. | Do the other. |", text)
+        self.assertEqual(prcheck.stored_verdict(text), "PASS")
 
     def test_failing_ci_never_certifies_the_pull_request(self):
         r = report(number=7, title="docs: x", changedFiles=1,
                    checks=[{"bucket": "pass"}, {"bucket": "fail"}])
         text = prcheck.render_pass(r)
+        self.assertEqual(
+            text.splitlines()[0],
+            "## SUTEST-BOT — Passed — No blockers, but CI has failing checks — "
+            "hold off merging.")
         self.assertIn("1 failing", text)
-        self.assertIn("does not certify", text)
-        self.assertNotIn("eligible for merge", text)
-
-    def test_title_backticks_cannot_break_the_code_span(self):
-        r = report(number=7, title="fix: `code` in title", changedFiles=1, checks=[])
-        text = prcheck.render_pass(r)
-        self.assertIn("`fix: 'code' in title`", text)
+        self.assertNotIn("ready to merge", text)
+        self.assertNotIn("Ship it", text)
 
     def test_missing_test_finding_drops_the_assurance_line(self):
         r = report(number=7, title="fix: x", changedFiles=1, checks=[{"bucket": "pass"}],
@@ -215,8 +251,12 @@ class PassReport(unittest.TestCase):
     def test_no_checks_does_not_claim_merge_eligibility(self):
         r = report(number=7, title="fix: x", changedFiles=1, checks=[])
         text = prcheck.render_pass(r)
-        self.assertIn("No CI checks were reported", text)
-        self.assertNotIn("eligible for merge", text)
+        self.assertEqual(
+            text.splitlines()[0],
+            "## SUTEST-BOT — Passed — No blockers, but no checks were reported — "
+            "verify before merging.")
+        self.assertNotIn("ready to merge", text)
+        self.assertIn("- CI: no checks reported", text)
 
 
 class Shape(unittest.TestCase):
@@ -1062,8 +1102,12 @@ class PassMentionsComments(unittest.TestCase):
         r = report(number=9, title="fix: x", changedFiles=1,
                    checks=[{"bucket": "pass"}])
         r.notes.append("other reviewers: 2 comment(s) were checked")
-        text = prcheck.render_pass(r)
+        with mock.patch.object(prcheck.random, "choice",
+                               return_value=prcheck.PASS_PHRASES[0]):
+            text = prcheck.render_pass(r)
         self.assertIn("- Other reviewers: 2 comment(s) were checked.", text)
+        self.assertLess(text.index("## SUTEST-BOT — Passed —"),
+                        text.index("- Other reviewers:"))
 
 
 
@@ -1596,8 +1640,10 @@ class CancelledCheckIsNotAFailure(unittest.TestCase):
                    checks=[{"name": "build", "bucket": "cancel",
                             "state": "cancelled", "link": ""}])
         body = prcheck.render(r)
-        self.assertNotIn("failing", body)
-        self.assertIn("were cancelled before finishing", body)
+        self.assertNotIn("failing", body.splitlines()[0])
+        self.assertIn("No blockers, but 1 check was cancelled — rerun before merging.",
+                      body.splitlines()[0])
+        self.assertNotIn("ready to merge", body)
 
     def test_the_rendered_findings_report_marks_a_cancellation_separately(self):
         r = report(number=7, title="fix: x", changedFiles=1, baseRefName="main",
@@ -1660,8 +1706,12 @@ class NoChecksIsNotAHighFinding(unittest.TestCase):
                    headRefName="fix/x", additions=1, deletions=1,
                    checks=[{"name": "unit", "bucket": "pending", "state": "in_progress"}])
         body = prcheck.render(r)
-        self.assertIn("still running when this report was written", body)
-        self.assertNotIn("eligible for merge", body)
+        self.assertEqual(
+            body.splitlines()[0],
+            "## SUTEST-BOT — Passed — No blockers, but 1 check is still running — "
+            "hold off merging.")
+        self.assertNotIn("ready to merge", body)
+        self.assertIn("0 passing, 0 failing, 0 skipped, 1 running", body)
 
     def test_an_http_workflow_count_is_read(self):
         with mock.patch.object(prcheck, "gh", return_value="2\n"):
