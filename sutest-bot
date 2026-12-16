@@ -927,7 +927,8 @@ def stored_verdict(body: str) -> str:
     head = body.lstrip().split("\n", 1)[0].replace("\u2014", "-").replace("\u2013", "-")
     head = re.sub(r"\s+", " ", head).strip()
     heading = re.match(
-        r"^(?:##\s*)?SUTEST-BOT\s*-\s*(blocked|needs revision|passed)(?:\s*-\s*.*)?$",
+        r"^(?:\*\*|##\s*)?SUTEST-BOT\s*-\s*(blocked|needs revision|passed)"
+        r"(?:\s*[.\-].*?)?\s*(?:\*\*)?$",
         head, re.I)
     if heading:
         return {"blocked": "BLOCK", "needs revision": "NEEDS_REVISION",
@@ -2823,43 +2824,90 @@ def _checks_only_body(report: Report) -> str:
             f"<!-- sutest-bot verdict={report.verdict()} -->")
 
 
-PASS_PHRASES = (
-    "Ship it. Checked everything, nothing serious or blocking found — "
-    "it's ready to merge whenever you are.",
-    "LGTM. Checked everything, nothing serious or blocking found — "
-    "it's ready to merge whenever you are.",
-    "Clean. Go merge. Checked everything, nothing serious or blocking found — "
-    "it's ready to merge whenever you are.",
-    "Merge away. Checked everything, nothing serious or blocking found — "
-    "it's ready to merge whenever you are.",
-    "Looks good from here. Checked everything, nothing serious or blocking found — "
-    "it's ready to merge whenever you are.",
-    "No blockers. Carry on. Checked everything, nothing serious or blocking found — "
-    "it's ready to merge whenever you are.",
-    "Green across the board. Checked everything, nothing serious or blocking found — "
-    "it's ready to merge whenever you are.",
-    "Nothing to see here - merge away. Checked everything, nothing serious or "
-    "blocking found — it's ready to merge whenever you are.",
+PASS_OPENERS = (
+    "Nothing to see here. Merge away!",
+    "LGTM. Ship it!",
+    "Clean. Go merge!",
+    "Looks good. Merge away!",
+    "No blockers. Carry on!",
+    "Nothing to see here - ship it!",
 )
 
 
-def _pass_line(report: Report, fails: int, pending: int, cancelled: int) -> str:
-    """The single line a passing report says, honest about the CI state."""
-    if not report.checks:
-        return "No blockers, but no checks were reported — verify before merging."
-    if fails:
-        return "No blockers, but CI has failing checks — hold off merging."
-    if pending:
-        noun = "check is" if pending == 1 else "checks are"
-        return f"No blockers, but {pending} {noun} still running — hold off merging."
+def _pass_counts(passing: int, fails: int, skipped: int,
+                 cancelled: int, pending: int) -> str:
+    """CI counts stated in the order the rest of the review reports uses."""
+    parts = [f"{passing} passed", f"{fails} failed", f"{skipped} skipped"]
     if cancelled:
+        parts.append(f"{cancelled} cancelled")
+    if pending:
+        parts.append(f"{pending} running")
+    return ", ".join(parts)
+
+
+def _pass_paragraph(report: Report, passing: int, fails: int, skipped: int,
+                    cancelled: int, pending: int, files: str,
+                    low_count: int) -> str:
+    """The compact summary paragraph, honest about a caveat pass."""
+    review = (f"the code review found no serious issues or merge-blocking concerns "
+              f"across the {files}")
+    low_note = ""
+    if low_count:
+        noun = "note is" if low_count == 1 else "notes are"
+        low_note = f" {low_count} low-severity advisory {noun} listed below."
+
+    healthy = bool(report.checks) and not fails and not cancelled and not pending
+    if healthy:
+        if skipped:
+            lead = ""
+            ci = (f"CI reported {_pass_counts(passing, fails, skipped, 0, 0)}, "
+                  f"and {review}.")
+        else:
+            if passing == 1:
+                passed = "CI passed its only check with zero failures or skips"
+            else:
+                passed = f"CI passed all {passing} checks with zero failures or skips"
+            ci = (f"{passed}, and {review}.")
+            lead = "All checks completed successfully. "
+        return (f"{lead}{ci}{low_note} "
+                "Everything looks good and is ready to merge whenever you're ready.")
+
+    if not report.checks:
+        ci = "No blocking findings, but no checks were reported — verify the change before merging."
+    elif fails and not cancelled and not pending:
+        noun = "check" if fails == 1 else "checks"
+        verb = "it passes" if fails == 1 else "they pass"
+        counts = _pass_counts(passing, fails, skipped, 0, 0)
+        ci = (f"No blocking findings, but CI has {fails} failing {noun} ({counts}) — "
+              f"hold off merging until {verb}.")
+    elif cancelled and not fails and not pending:
         noun = "check was" if cancelled == 1 else "checks were"
-        return f"No blockers, but {cancelled} {noun} cancelled — rerun before merging."
-    return random.choice(PASS_PHRASES)
+        verb = "it" if cancelled == 1 else "them"
+        counts = _pass_counts(passing, fails, skipped, cancelled, 0)
+        ci = (f"No blocking findings, but {cancelled} {noun} cancelled ({counts}) — "
+              f"rerun {verb} before merging.")
+    elif pending and not fails and not cancelled:
+        noun = "check is" if pending == 1 else "checks are"
+        verb = "it finishes" if pending == 1 else "they finish"
+        counts = _pass_counts(passing, fails, skipped, 0, pending)
+        ci = (f"No blocking findings, but {pending} {noun} still running ({counts}) — "
+              f"hold off merging until {verb}.")
+    else:
+        states = []
+        if fails:
+            states.append(f"{fails} failing")
+        if cancelled:
+            states.append(f"{cancelled} cancelled")
+        if pending:
+            states.append(f"{pending} running")
+        counts = _pass_counts(passing, fails, skipped, cancelled, pending)
+        ci = (f"No blocking findings, but CI has {', '.join(states)} ({counts}) — "
+              f"hold off merging until the checks are green.")
+    return f"The code review found no serious issues or merge-blocking concerns across the {files}. {ci}{low_note}"
 
 
 def render_pass(report: Report) -> str:
-    """A passing review: plain lines, the low findings, and no collapsed markup."""
+    """A passing review: a verdict heading, one summary paragraph and a footer."""
     if report.model_error:
         return _checks_only_body(report)
     pr = report.pr
@@ -2872,10 +2920,17 @@ def render_pass(report: Report) -> str:
     cancelled = len(cancelled_list)
     skipped = len(skipped_list)
     pending = len(pending_list)
-    line = _pass_line(report, fails, pending, cancelled)
-    out = [f"SUTEST-BOT — Passed — {line}"]
 
     lows = dedupe_findings([f for f in report.findings if f.severity == LOW])
+    changed = int(pr.get("changedFiles") or 0)
+    files = f"{changed} changed source {'file' if changed == 1 else 'files'}"
+
+    healthy = bool(report.checks) and not fails and not cancelled and not pending
+    opener = random.choice(PASS_OPENERS) if healthy else "Hold off for now."
+    out = [f"**SUTEST-BOT — Passed. {opener}**", ""]
+    out.append(_pass_paragraph(report, passing, fails, skipped, cancelled, pending,
+                               files, len(lows)))
+
     if lows:
         out.append("")
         out.append("| severity | where | problem | fix |")
@@ -2884,20 +2939,6 @@ def render_pass(report: Report) -> str:
             out.append(f"| {severity_cell(f.severity)} | `{_table_cell(f.where)}` | "
                        f"{_table_cell(f.problem)} | {_table_cell(f.fix)} |")
 
-    if report.checks:
-        ci = f"CI {passing} passing, {fails} failing, {skipped} skipped"
-        if cancelled:
-            ci += f", {cancelled} cancelled"
-        if pending:
-            ci += f", {pending} running"
-    else:
-        ci = "no checks reported"
-    changed = int(pr.get("changedFiles") or 0)
-    files = f"{changed} changed source {'file' if changed == 1 else 'files'}"
-    out.append("")
-    out.append(f"Checks and notes: {ci} · {files}.")
-
-    blocks: list[str] = []
     check_lines = []
     for c in fails_list:
         check_lines.append(
@@ -2910,14 +2951,16 @@ def render_pass(report: Report) -> str:
     for c in pending_list:
         check_lines.append(
             f"Pending check: {c.get('name') or 'check'} — {c.get('state')}")
-    for c in skipped_list:
-        check_lines.append(f"Skipped check: {c.get('name') or 'check'}")
     if check_lines:
-        blocks.append("\n".join(check_lines))
+        out.append("")
+        out.append("\n".join(check_lines))
     logs = failed_log_excerpt(report)
     if logs:
-        blocks.append("\n".join(["Failed logs (excerpt):", "```", *logs[:20], "```"]))
-    notes = [n.strip() for n in report.notes if n and n.strip()]
+        out.append("")
+        out.append("\n".join(["Failed logs (excerpt):", "```", *logs[:20], "```"]))
+
+    notes = [n.strip() for n in report.notes
+             if n and n.strip() and not n.strip().startswith("code review:")]
     if notes:
         rendered = []
         for note in notes:
@@ -2925,15 +2968,13 @@ def render_pass(report: Report) -> str:
             if text[-1] not in ".!?":
                 text += "."
             rendered.append(f"- {text}")
-        blocks.append("\n".join(rendered))
-    if blocks:
         out.append("")
-        out.append("\n\n".join(blocks))
+        out.append("\n".join(rendered))
 
     head = str(pr.get("headRefOid") or "")[:7]
     if head:
         out.append("")
-        out.append(f"Reviewed commit `{head}` · push a new commit to re-review")
+        out.append(f"Reviewed commit `{head}`. Push a new commit to trigger another review.")
     return "\n".join(out)
 
 

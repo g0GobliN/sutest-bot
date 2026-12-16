@@ -6,6 +6,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.12] - 2026-12-16
+
+### Changed
+
+- Reviews now lead with a verdict heading and a compact summary line, followed by
+  colored severity cells in the findings table (`⛔ blocker`, `🔴 high`,
+  `🟡 medium`, `🔵 low`).
+- Checks and notes are folded into a details block, the previous round stays
+  visible, and passing reviews use a plain message with a random opener, a short
+  summary paragraph, and a reviewed-commit footer.
+- Deterministic findings explain their context and impact like model findings.
+
 ## [0.1.11] - 2026-12-16
 
 ### Changed
