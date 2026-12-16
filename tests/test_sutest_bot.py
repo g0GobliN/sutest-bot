@@ -2143,6 +2143,43 @@ class ConfigFiles(unittest.TestCase):
         with mock.patch.dict(os.environ, {"SUTEST_TEST_KEY": "env"}, clear=False):
             self.assertEqual(prcheck.configured_key(provider), "env")
 
+    def test_provider_bound_shared_key_wins_over_env(self):
+        root = self.isolated()
+        stored = root / "key"
+        stored.write_text("saved-in-dashboard\n", encoding="utf-8")
+        stored.chmod(0o600)
+        provider = {"name": "OpenAI", "key_provider": "OpenAI",
+                    "key_env": "SUTEST_TEST_KEY", "key_file": ""}
+        with mock.patch.dict(os.environ,
+                             {"SUTEST_TEST_KEY": "stale-env"}, clear=False):
+            self.assertEqual(prcheck.configured_key(provider),
+                             "saved-in-dashboard")
+
+    def test_env_wins_when_key_provider_is_absent(self):
+        root = self.isolated()
+        stored = root / "key"
+        stored.write_text("stored\n", encoding="utf-8")
+        stored.chmod(0o600)
+        provider = {"name": "OpenAI", "key_env": "SUTEST_TEST_KEY",
+                    "key_file": ""}
+        with mock.patch.dict(os.environ,
+                             {"SUTEST_TEST_KEY": "env"}, clear=False):
+            self.assertEqual(prcheck.configured_key(provider), "env")
+
+    def test_env_is_used_when_provider_bound_file_is_missing_or_unreadable(self):
+        if os.name == "nt":
+            self.skipTest("Windows has no group and other permission bits to test")
+        root = self.isolated()
+        provider = {"name": "OpenAI", "key_provider": "OpenAI",
+                    "key_env": "SUTEST_TEST_KEY", "key_file": ""}
+        with mock.patch.dict(os.environ,
+                             {"SUTEST_TEST_KEY": "env"}, clear=False):
+            self.assertEqual(prcheck.configured_key(provider), "env")
+            stored = root / "key"
+            stored.write_text("stored\n", encoding="utf-8")
+            stored.chmod(0o644)
+            self.assertEqual(prcheck.configured_key(provider), "env")
+
     def test_config_workspace_add_updates_the_roots(self):
         root = self.isolated()
         project = root / "project"

@@ -359,9 +359,10 @@ The API key is the one field that is not typed visibly and not stored in the con
 is written to the key file (`~/.config/sutest-bot/key` on Linux, `%APPDATA%\sutest-bot\key`
 on Windows) as its only line, mode `600`, which is the file the reviewer reads. The
 config records which provider last stored that key (`key_provider`); switching provider
-presets never reassigns the old key. When the current provider has no key, the Settings
-panel shows a warning, prompts for the new provider's hidden key, and reviews remain
-checks-only until it is set.
+presets never reassigns the old key. For the provider that stored it, that saved key is
+used before the configured environment variable, so a stale variable cannot override it.
+When the current provider has no key, the Settings panel shows a warning, prompts for the
+new provider's hidden key, and reviews remain checks-only until it is set.
 
 Add, pause and remove go through `sutest-watch`, so the files written are the ones the
 watcher reads. When nothing is configured yet the Dashboard says what is still missing
@@ -434,10 +435,13 @@ configuration.
 
 - Authentication is delegated: `gh` holds the GitHub token, and this project never reads
   or stores it.
-- The key is read from the configured environment variable, then a
-  `~/.config/sutest-bot/key` file you create yourself (mode 600), then the legacy
-  `~/.dsh/.credentials.yaml` for a CommandCode install. This tool never writes a key; it
-  is never printed, stored in state, posted, logged or shown.
+- A key saved for the current provider from the dashboard is read from the key file
+  first, even when an environment variable with the same name is set. Otherwise the
+  configured environment variable is used, then the key file
+  (`~/.config/sutest-bot/key`, mode 600), then the legacy provider file
+  (`~/.dsh/.credentials.yaml` for a CommandCode install). A key file saved for a different
+  provider is never sent to the current one. This tool never prints, stores in state,
+  posts, logs or shows a key.
 - The deterministic checks run locally. When a model pass runs, the configured endpoint
   receives the pull-request title and body, the diff, the cited files and the other
   reviewers' comments; issue triage sends the issue title and body, its labels and the

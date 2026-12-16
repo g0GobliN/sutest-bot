@@ -6,6 +6,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-16
+
+### Fixed
+
+- A key saved for the current provider from the dashboard now takes precedence
+  over a stale environment variable with the same name, so manual doctor and
+  CLI runs use the saved key. The environment variable is still used when no
+  provider-bound key is saved.
+
 ## [0.1.9] - 2026-12-16
 
 ### Fixed

@@ -1424,33 +1424,53 @@ def key_file_hint(provider: dict | None = None) -> str:
             f"and the key as its only line")
 
 
+def _shared_key_value() -> str:
+    """Read the shared key file safely, or return an empty string.
+
+    A user-managed key file. It is read, never created, and a file that other
+    users can read is refused rather than trusted.
+    """
+    path = credentials_path()
+    try:
+        # A regular file, never a symlink or a device, and on POSIX no group
+        # or other access. Windows mode bits are not meaningful, so the
+        # per-user config directory is the protection there.
+        if (path.is_file() and not path.is_symlink()
+                and (os.name == "nt" or (os.stat(path).st_mode & 0o077) == 0)):
+            return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    return ""
+
+
 def configured_key(provider: dict | None = None) -> str:
-    """The configured key: environment, then the local credentials file, then
-    the legacy provider file. Never printed."""
+    """The configured key. Never printed.
+
+    When the shared key file is explicitly bound to this provider
+    (``key_provider`` equals ``name``), that saved key is used first, so a
+    stale environment variable cannot override a key stored from the
+    dashboard. Otherwise the order is the environment variable, then the
+    shared key file (when it has no recorded owner), then the legacy provider
+    file. The shared file is never sent to a provider it was not saved for.
+    """
     provider = provider if provider is not None else provider_config()
     name = str(provider.get("key_env") or "COMMANDCODE_API_KEY")
-    value = os.environ.get(name, "").strip()
-    if value:
-        return value
     # The shared key file belongs to whichever provider last stored a key in
     # it. When that owner is recorded and names a different provider, the file
     # is not this provider's key and must not be sent to it.
     key_provider = str(provider.get("key_provider") or "")
-    if not key_provider or key_provider == str(provider.get("name") or ""):
-        # A user-managed key file. It is read, never created, and a file that
-        # other users can read is refused rather than trusted.
-        path = credentials_path()
-        try:
-            # A regular file, never a symlink or a device, and on POSIX no group
-            # or other access. Windows mode bits are not meaningful, so the
-            # per-user config directory is the protection there.
-            if (path.is_file() and not path.is_symlink()
-                    and (os.name == "nt" or (os.stat(path).st_mode & 0o077) == 0)):
-                stored = path.read_text(encoding="utf-8").strip()
-                if stored:
-                    return stored
-        except OSError:
-            pass
+    current = str(provider.get("name") or "")
+    if key_provider and key_provider == current:
+        stored = _shared_key_value()
+        if stored:
+            return stored
+    value = os.environ.get(name, "").strip()
+    if value:
+        return value
+    if not key_provider or key_provider == current:
+        stored = _shared_key_value()
+        if stored:
+            return stored
     legacy = str(provider.get("key_file") or "").strip()
     if not legacy:
         return ""

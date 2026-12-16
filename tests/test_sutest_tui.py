@@ -966,9 +966,33 @@ class KeyOwnership(unittest.TestCase):
                          "sk-new")
         self.assertNotIn("sk-new", self.config.read_text(encoding="utf-8"))
 
-    def test_environment_key_wins_without_touching_the_file(self):
+    def test_provider_bound_saved_key_wins_over_environment(self):
         with mock.patch.dict(os.environ, {"SUTEST_TUI_OWN_KEY": "sk-env"}):
             self.assertTrue(tui.key_present())
+            self.assertEqual(tui.configured_key_value(), "sk-old")
+        self.assertEqual(self.credentials.read_text(encoding="utf-8").strip(),
+                         "sk-old")
+
+    def test_environment_key_used_when_provider_bound_file_missing(self):
+        self.credentials.unlink()
+        with mock.patch.dict(os.environ, {"SUTEST_TUI_OWN_KEY": "sk-env"}):
+            self.assertTrue(tui.key_present())
+            self.assertEqual(tui.configured_key_value(), "sk-env")
+
+    def test_environment_key_wins_when_key_provider_absent(self):
+        config = self.saved()
+        config["provider"].pop("key_provider", None)
+        self.config.write_text(json.dumps(config), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"SUTEST_TUI_OWN_KEY": "sk-env"}):
+            self.assertTrue(tui.key_present())
+            self.assertEqual(tui.configured_key_value(), "sk-env")
+
+    def test_shared_key_of_another_provider_is_ignored(self):
+        config = self.saved()
+        config["provider"]["key_provider"] = "Anthropic"
+        self.config.write_text(json.dumps(config), encoding="utf-8")
+        self.assertEqual(tui.configured_key_value(), "")
+        with mock.patch.dict(os.environ, {"SUTEST_TUI_OWN_KEY": "sk-env"}):
             self.assertEqual(tui.configured_key_value(), "sk-env")
 
 
