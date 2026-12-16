@@ -134,8 +134,10 @@ class Shape(unittest.TestCase):
     def test_reference_without_closing_is_reported(self):
         r = report(body=("Refs #3. A body long enough to pass the length check. " * 4))
         prcheck.review_shape(r)
-        self.assertEqual([f.problem for f in r.findings],
-                         ["the pull request does not close an issue"])
+        self.assertEqual(len(r.findings), 1)
+        self.assertTrue(r.findings[0].problem.startswith(
+            "the pull request does not close an issue:"))
+        self.assertIn("Closes #N", r.findings[0].problem)
 
 
 class Dedupe(unittest.TestCase):
@@ -1570,6 +1572,156 @@ class NoChecksIsNotAHighFinding(unittest.TestCase):
             self.assertTrue(prcheck.repo_has_workflows("o/r"))
         with mock.patch.object(prcheck, "gh", return_value="0\n"):
             self.assertFalse(prcheck.repo_has_workflows("o/r"))
+
+
+class DeterministicFindingsExplain(unittest.TestCase):
+    """A deterministic finding says where it is and why it matters, like a model one."""
+
+    def test_swallowed_handler_names_function_and_exception(self):
+        source = ("def foo():\n"
+                  "    try:\n"
+                  "        work()\n"
+                  "    except ValueError:\n"
+                  "        pass\n")
+        found = prcheck.python_findings("a.py", source, {4})
+        self.assertEqual(len(found), 1)
+        problem, fix = found[0][2], found[0][3]
+        self.assertIn("`foo()`", problem)
+        self.assertIn("`ValueError`", problem)
+        self.assertIn("does nothing", problem)
+        self.assertIn("caller can see", problem)
+        self.assertIn("re-raise", fix)
+
+    def test_bare_except_names_function_and_consequence(self):
+        source = ("def foo():\n"
+                  "    try:\n"
+                  "        work()\n"
+                  "    except:\n"
+                  "        pass\n")
+        found = prcheck.python_findings("a.py", source, {4})
+        self.assertEqual(len(found), 1)
+        self.assertIn("`foo()`", found[0][2])
+        self.assertIn("bare `except:`", found[0][2])
+        self.assertIn("SystemExit", found[0][2])
+        self.assertIn("interrupt or shutdown", found[0][2])
+
+    def test_long_function_says_why_length_matters(self):
+        source = "def big():\n" + "    x = 1\n" * 81
+        found = prcheck.python_findings("a.py", source, {1})
+        self.assertTrue(any("`big()`" in p and "hard to review" in p
+                            for _, _, p, _ in found))
+
+    def test_mutable_default_explains_shared_state(self):
+        source = "def foo(items=[]):\n    return items\n"
+        found = prcheck.python_findings("a.py", source, {1})
+        self.assertEqual(len(found), 1)
+        self.assertIn("`foo()`", found[0][2])
+        self.assertIn("mutations leak from one call to the next", found[0][2])
+
+    def test_high_risk_call_names_call_and_consequence(self):
+        source = "def run(cmd):\n    eval(cmd)\n"
+        found = prcheck.python_findings("a.py", source, {2})
+        self.assertEqual(len(found), 1)
+        self.assertIn("`run()`", found[0][2])
+        self.assertIn("`eval`", found[0][2])
+        self.assertIn("arbitrary Python", found[0][2])
+
+    def test_shell_true_explains_injection(self):
+        source = ("import subprocess\n"
+                  "def go(cmd):\n"
+                  "    subprocess.run(cmd, shell=True)\n")
+        found = prcheck.python_findings("a.py", source, {3})
+        self.assertEqual(len(found), 1)
+        self.assertIn("`go()`", found[0][2])
+        self.assertIn("`subprocess.run`", found[0][2])
+        self.assertIn("shell=True", found[0][2])
+        self.assertIn("inject another command", found[0][2])
+
+    def test_yaml_pickle_timeout_assert_explain_context_and_impact(self):
+        source = ("import yaml\n"
+                  "import pickle\n"
+                  "import requests\n"
+                  "def load(data):\n"
+                  "    obj = yaml.load(data)\n"
+                  "    pick = pickle.loads(data)\n"
+                  "    requests.get('https://example.test')\n"
+                  "    assert obj is not None\n")
+        found = prcheck.python_findings("a.py", source, {5, 6, 7, 8})
+        problems = " | ".join(p for _, _, p, _ in found)
+        self.assertIn("`load()`", problems)
+        self.assertIn("yaml.load", problems)
+        self.assertIn("arbitrary Python objects", problems)
+        self.assertIn("unpickles", problems)
+        self.assertIn("execute arbitrary code", problems)
+        self.assertIn("no timeout", problems)
+        self.assertIn("hang this request", problems)
+        self.assertIn("python -O", problems)
+        self.assertIn("silently disappears", problems)
+
+    def test_more_python_findings_explain_consequences(self):
+        import ast
+        source = ("import time\n"
+                  "def check(id, value):\n"
+                  "    if value == None:\n"
+                  "        return\n"
+                  "        x = 1\n"
+                  "    handle = open('x')\n"
+                  "    return handle\n"
+                  "async def wait():\n"
+                  "    time.sleep(1)\n")
+        tree = ast.parse(source)
+        found = prcheck.more_python_findings(tree, "a.py", set(range(1, 10)))
+        problems = " | ".join(p for _, _, p, _ in found)
+        self.assertIn("statement after a return or raise", problems)
+        self.assertIn("can never run", problems)
+        self.assertIn("custom `__eq__`", problems)
+        self.assertIn("without a `with` block", problems)
+        self.assertIn("file descriptor", problems)
+        self.assertIn("`wait()`", problems)
+        self.assertIn("blocks the event loop", problems)
+        self.assertIn("`check()`", problems)
+        self.assertIn("argument `id`", problems)
+        self.assertIn("shadows the builtin", problems)
+
+    def test_diff_findings_explain_impact(self):
+        diff = ("diff --git a/app.py b/app.py\n"
+                "--- a/app.py\n"
+                "+++ b/app.py\n"
+                "@@ -0,0 +1,3 @@\n"
+                "+key = 'AKIA" + "A" * 16 + "'\n"
+                "+print('debug')\n"
+                "+# TODO: later\n")
+        r = report(number=1, changedFiles=1)
+        with mock.patch.object(prcheck, "gh", return_value=diff):
+            prcheck.review_diff(r)
+        by_problem = " | ".join(f.problem for f in r.findings)
+        self.assertIn("committed credential", by_problem)
+        self.assertIn("read and reuse it", by_problem)
+        self.assertIn("debug statement left in `app.py`", by_problem)
+        self.assertIn("runs in production", by_problem)
+        self.assertIn("unfiled markers", by_problem)
+        self.assertIn("source changed with no test file", by_problem)
+        self.assertIn("regression will not be caught", by_problem)
+
+    def test_table_escapes_pipes_and_round_trips_them(self):
+        r = report(number=7, title="fix: x", changedFiles=1, baseRefName="main",
+                   headRefName="fix/x", additions=1, deletions=1,
+                   checks=[{"bucket": "pass"}],
+                   findings=[prcheck.Finding("high", "a.py:1",
+                                             "has `x | y` risk", "fix | it")])
+        body = prcheck.render(r)
+        self.assertIn("has `x \\| y` risk", body)
+        self.assertIn("fix \\| it", body)
+        carried = prcheck.previous_findings(body)
+        self.assertEqual(carried[0]["problem"], "has `x | y` risk")
+        self.assertEqual(carried[0]["fix"], "fix | it")
+
+    def test_failing_check_explains_why_it_blocks(self):
+        r = report(checks=[{"name": "unit", "bucket": "fail",
+                            "state": "failure", "link": ""}])
+        prcheck.check_ci(r)
+        self.assertIn("`unit`", r.findings[0].problem)
+        self.assertIn("red check blocks merge", r.findings[0].problem)
 
 
 class TlsVerificationIsNotDisabled(unittest.TestCase):

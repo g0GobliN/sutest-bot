@@ -375,11 +375,13 @@ def previous_findings(body: str) -> list[dict]:
     for line in body.splitlines():
         if not line.startswith("| ") or "severity | where" in line:
             continue
-        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        cells = [cell.strip() for cell in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
+        cells = [cell.replace("\\|", "|") for cell in cells]
         if len(cells) != 4 or cells[0] not in (BLOCK, HIGH, MEDIUM, LOW):
             continue
         where = cells[1].strip("`")
-        if where.startswith("CI") or cells[2].startswith("check finished"):
+        if (where.startswith("CI") or cells[2].startswith("check finished")
+                or re.match(r"check `[^`]+` finished ", cells[2])):
             # A check's state describes one commit: ``check_ci`` reads it again
             # for this head, so carrying it would make one red run permanent.
             continue
@@ -457,6 +459,11 @@ def _shorten(text: str, limit: int) -> str:
 
 def _problem_key(problem: str) -> str:
     return re.sub(r"\W+", " ", problem).strip().lower()[:80]
+
+
+def _table_cell(text: str) -> str:
+    """One markdown table cell: a pipe or newline must not break the row."""
+    return " ".join(str(text).splitlines()).replace("|", "\\|")
 
 
 def _carry_unchecked(report: Report, previous: list[dict] | None) -> None:
@@ -601,7 +608,9 @@ def check_ci(report: Report) -> None:
     cancelled = [c for c in report.checks if c.get("bucket") == "cancel"]
     pending = [c for c in report.checks if c.get("bucket") == "pending"]
     for c in failing:
-        report.add(BLOCK, f"CI: {c.get('name')}", f"check finished {c.get('state')}",
+        report.add(BLOCK, f"CI: {c.get('name')}",
+                   f"check `{c.get('name')}` finished {c.get('state')}: a red check blocks "
+                   "merge until the failure is fixed",
                    f"read the log at {c.get('link') or 'the run page'} and fix the failure")
     if cancelled:
         names = ", ".join(str(c.get("name")) for c in cancelled)
@@ -620,7 +629,8 @@ def check_ci(report: Report) -> None:
         has_workflows = repo_has_workflows(repo_of(report))
         if has_workflows is False:
             report.add(LOW, "CI",
-                       "no checks reported and the repository has no GitHub Actions workflow",
+                       "no checks reported and the repository has no GitHub Actions workflow: "
+                       "nothing verified this change before merge",
                        "add a test workflow so a change is verified before merge")
         elif has_workflows:
             report.notes.append(
@@ -669,20 +679,35 @@ def review_diff(report: Report) -> None:
     source_touched = [p for p, _, _ in added if is_source_path(p)]
     for path, _, line in added:
         if SECRET.search(line):
-            report.add(BLOCK, f"{path}", "looks like a committed credential", "remove it and rotate the secret")
+            report.add(BLOCK, f"{path}",
+                       f"`{path}` adds a line that looks like a committed credential: anyone "
+                       "with repository access can read and reuse it",
+                       "remove it and rotate the secret")
             break
     if MARKER.search("\n".join(ln for _, _, ln in added)):
-        report.add(BLOCK, "diff", "merge-conflict marker in added lines", "resolve the conflict")
+        report.add(BLOCK, "diff",
+                   "added lines contain a merge-conflict marker: unresolved conflict text "
+                   "breaks the code and leaves the merge unfinished",
+                   "resolve the conflict and remove the markers")
     for path, _, line in added:
         if DEBUG.search(line):
-            report.add(HIGH, path, f"debug statement left in: {line.strip()[:80]}", "delete it")
+            report.add(HIGH, path,
+                       f"debug statement left in `{path}`: {line.strip()[:80]} — it can "
+                       "halt execution or print data when this code runs in production",
+                       "delete it")
             break
     for path, _, _ in added:
         if FORBIDDEN.search(path):
-            report.add(BLOCK, path, "private or key material added", "keep it out of the repository")
+            report.add(BLOCK, path,
+                       f"`{path}` adds private or key material: a secret checked into git "
+                       "stays readable in history even after deletion",
+                       "keep it out of the repository and rotate it")
             break
         if ARTIFACT.search(path):
-            report.add(HIGH, path, "build output or dependency directory added", "untrack it and ignore it")
+            report.add(HIGH, path,
+                       f"`{path}` is build output or a dependency directory: tracked "
+                       "generated files bloat the repository and drift from the source",
+                       "untrack it and ignore it")
             break
     for path, offset, text in added:
         # Prose is not code: a README documenting `--force-review` is describing the
@@ -701,14 +726,20 @@ def review_diff(report: Report) -> None:
         if ESCAPE.search(text):
             where = f"{path}:{offset}" if offset else path
             report.add(MEDIUM, where,
-                       f"escape hatch in added code: {text.strip()[:80]}",
+                       f"escape hatch in added code: {text.strip()[:80]} — it bypasses a "
+                       "safety check the branch relies on",
                        "justify it in the PR body or remove it")
             break
     todos = [(p, ln) for p, _, ln in added if TODO.search(ln)]
     if todos:
-        report.add(LOW, todos[0][0], f"{len(todos)} new TODO/FIXME marker(s)", "open an issue or drop the marker")
+        report.add(LOW, todos[0][0],
+                   f"{len(todos)} new TODO/FIXME marker(s) added: unfiled markers tend to "
+                   "be forgotten; open an issue to track them",
+                   "open an issue or drop the marker")
     if source_touched and not tests_touched:
-        report.add(MEDIUM, "tests", "source changed with no test file in the diff",
+        report.add(MEDIUM, "tests",
+                   "source changed with no test file in the diff: the new behaviour is not "
+                   "covered, so a regression will not be caught",
                    "add or update a test that fails without this change")
 
 
@@ -733,21 +764,34 @@ def review_shape(report: Report) -> None:
     if bot:
         report.notes.append("automated pull request: issue-linking and body-length checks skipped")
     if not issues and not bot:
-        report.add(MEDIUM, "pull request body", "the pull request does not close an issue",
+        report.add(MEDIUM, "pull request body",
+                   "the pull request does not close an issue: without `Closes #N` the "
+                   "change cannot be traced back to a report",
                    "add `Closes #N` so the change is traceable")
     for issue in issues:
         state = str(issue.get("state") or "").upper()
         if state and state != "OPEN" and str(pr.get("state")) == "OPEN" and not str(body).lower().count("closes"):
-            report.add(LOW, f"issue #{issue.get('number')}", "the linked issue is already closed", "check the link")
+            report.add(LOW, f"issue #{issue.get('number')}",
+                       f"the linked issue #{issue.get('number')} is already closed: linking "
+                       "a finished issue hides which work this change resolves",
+                       "check the link")
     if len(body.strip()) < 80 and not bot:
-        report.add(MEDIUM, "body", f"the description is {len(body.strip())} characters",
+        report.add(MEDIUM, "body",
+                   f"the description is {len(body.strip())} characters: too short to show "
+                   "what changed and how it was validated",
                    "state the problem, the change and how it was validated")
     if pr.get("mergeable") == "CONFLICTING":
-        report.add(BLOCK, "branch", "the branch conflicts with its base", "rebase onto the base branch")
+        report.add(BLOCK, "branch",
+                   "the branch conflicts with its base: it cannot merge until the conflict "
+                   "is resolved",
+                   "rebase onto the base branch")
     if pr.get("isDraft"):
         report.notes.append("the pull request is still a draft")
     if pr.get("reviewDecision") in ("CHANGES_REQUESTED",):
-        report.add(HIGH, "review", "a reviewer requested changes", "address the review before merging")
+        report.add(HIGH, "review",
+                   "a reviewer requested changes: the pull request stays blocked until "
+                   "that review is resolved",
+                   "address the review before merging")
     if pr.get("changedFiles") and pr.get("additions", 0) > 800:
         report.notes.append(f"{pr.get('additions')} added lines across {pr.get('changedFiles')} files — a large diff")
 
@@ -1004,11 +1048,63 @@ def is_source_path(path: str) -> bool:
         return False
     return True
 HIGH_RISK_CALLS = {
-    "eval": "eval() runs caller-controlled text as code",
-    "exec": "exec() runs caller-controlled text as code",
-    "os.system": "os.system() goes through a shell",
-    "os.popen": "os.popen() goes through a shell",
+    "eval": ("runs its argument as code, so any text reaching it from a user "
+             "can execute arbitrary Python"),
+    "exec": ("executes its argument as code, so any text reaching it from a user "
+             "can execute arbitrary Python"),
+    "os.system": ("hands its command string to a shell, so untrusted input can "
+                  "inject extra commands"),
+    "os.popen": ("hands its command string to a shell, so untrusted input can "
+                 "inject extra commands"),
 }
+HIGH_RISK_FIXES = {
+    "eval": "replace it with an explicit parser or lookup table",
+    "exec": "replace it with an explicit parser or lookup table",
+    "os.system": "pass arguments as a list to subprocess.run without a shell",
+    "os.popen": "pass arguments as a list to subprocess.run and read its output",
+}
+
+
+def _parent_map(tree) -> dict[int, object]:
+    """Map every node's id to its parent, so a finding can name its scope."""
+    parents: dict[int, object] = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parents[id(child)] = node
+    return parents
+
+
+def _enclosing(node, parents: dict[int, object]) -> str:
+    """The qualified name of the function or class containing node, or ''."""
+    parts: list[str] = []
+    current = parents.get(id(node))
+    while current is not None:
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            parts.append(f"{current.name}()")
+        elif isinstance(current, ast.ClassDef):
+            parts.append(current.name)
+        current = parents.get(id(current))
+    if not parts:
+        return ""
+    return ".".join(reversed(parts))
+
+
+def _place(node, parents: dict[int, object]) -> str:
+    """The subject of a finding: the enclosing callable, or module-level code."""
+    owner = _enclosing(node, parents)
+    return f"`{owner}`" if owner else "module-level code"
+
+
+def _function_name(node, parents: dict[int, object]) -> str:
+    """The name of a function node, qualified by its enclosing class when it has one."""
+    classes: list[str] = []
+    current = parents.get(id(node))
+    while current is not None:
+        if isinstance(current, ast.ClassDef):
+            classes.append(current.name)
+        current = parents.get(id(current))
+    name = ".".join([*reversed(classes), node.name])
+    return f"{name}()"
 
 
 def http_aliases(tree) -> dict[str, str]:
@@ -1091,62 +1187,96 @@ def python_findings(path: str, source: str, changed: set[int]) -> list[tuple[str
     try:
         tree = ast.parse(source)
     except SyntaxError as error:
-        found.append((BLOCK, path, f"{error.lineno or 0}: the file does not parse: {error.msg}",
+        found.append((BLOCK, path,
+                      f"{error.lineno or 0}: the file does not parse: {error.msg} — "
+                      "no other check can run on a file with a syntax error",
                       "fix the syntax error"))
         return found
     aliases = http_aliases(tree)
+    parents = _parent_map(tree)
 
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fname = _function_name(node, parents)
             body = (node.end_lineno or node.lineno) - node.lineno
             if body > 80:
-                hit(node.lineno, LOW, f"`{node.name}` is {body} lines", "split it into smaller steps")
+                hit(node.lineno, LOW,
+                    f"`{fname}` is {body} lines: a function that long is hard to "
+                    "review and test as one unit",
+                    "split it into smaller steps with one job each")
             for default in list(node.args.defaults) + [d for d in node.args.kw_defaults if d is not None]:
                 if isinstance(default, (ast.List, ast.Dict, ast.Set)):
                     hit(node.lineno, MEDIUM,
-                        f"`{node.name}` has a mutable default argument shared between calls",
+                        f"`{fname}` has a mutable default argument: the same object "
+                        "is shared between calls, so mutations leak from one call to the next",
                         "default to None and build the value inside")
         if isinstance(node, ast.ExceptHandler):
+            place = _place(node, parents)
             if node.type is None:
-                hit(node.lineno, HIGH, "bare `except:` also catches Ctrl-C and SystemExit",
-                    "catch the narrowest exception type")
+                hit(node.lineno, HIGH,
+                    f"{place} has a bare `except:` that catches Ctrl-C and SystemExit "
+                    "too: an interrupt or shutdown can be mistaken for an ordinary failure",
+                    "catch the narrowest exception type and handle only that")
             elif all(isinstance(s, ast.Pass) for s in node.body):
-                hit(node.lineno, HIGH, "the handler swallows the error silently",
-                    "log it or re-raise, and handle it where it can be acted on")
+                try:
+                    caught = ast.unparse(node.type)
+                except Exception:  # noqa: BLE001 - unparse is best effort
+                    caught = "an exception"
+                hit(node.lineno, HIGH,
+                    f"{place} catches `{caught}` and does nothing: a failure disappears "
+                    "without a log or an error the caller can see",
+                    "catch the narrow exception, log what failed with context, or "
+                    "re-raise it to a layer that can act on it")
         if isinstance(node, ast.Call):
             try:
                 name = ast.unparse(node.func)
             except Exception:  # noqa: BLE001 - unparse is best effort
                 name = ""
             short = name.split(".")[-1]
+            place = _place(node, parents)
             for risky, why in HIGH_RISK_CALLS.items():
                 if name == risky or short == risky.split(".")[-1] and name.endswith(risky):
-                    hit(node.lineno, HIGH, why, "pass arguments as a list instead")
+                    hit(node.lineno, HIGH,
+                        f"{place} calls `{name}`, which {why}",
+                        HIGH_RISK_FIXES[risky])
             keywords = {k.arg for k in node.keywords if k.arg}
             if short in ("run", "Popen", "call", "check_output") and "shell" in keywords:
                 for keyword in node.keywords:
                     if keyword.arg == "shell" and isinstance(keyword.value, ast.Constant) \
                             and keyword.value.value is True:
-                        hit(node.lineno, HIGH, "`shell=True` hands the command line to a shell",
+                        hit(node.lineno, HIGH,
+                            f"{place} calls `{name}` with `shell=True`, handing the command "
+                            "line to a shell: a quote or metacharacter in an argument can "
+                            "inject another command",
                             "pass a list of arguments and keep shell off")
             if name.endswith("yaml.load") and "Loader" not in keywords:
-                hit(node.lineno, MEDIUM, "`yaml.load` without an explicit Loader can build arbitrary objects",
+                hit(node.lineno, MEDIUM,
+                    f"{place} calls `{name}` without an explicit Loader: it can construct "
+                    "arbitrary Python objects from the document and run their code",
                     "use yaml.safe_load")
             if short in ("load", "loads") and name.startswith("pickle"):
-                hit(node.lineno, MEDIUM, "unpickling data from outside the process is unsafe",
+                hit(node.lineno, MEDIUM,
+                    f"{place} calls `{name}`, which unpickles data into objects: a crafted "
+                    "payload can execute arbitrary code in this process",
                     "use a data format such as JSON")
             if short in ("get", "post", "put", "patch", "delete", "request") \
                     and is_http_call(name, aliases) and "timeout" not in keywords:
-                hit(node.lineno, MEDIUM, "the HTTP call has no timeout and can hang forever",
-                    "pass timeout=")
+                hit(node.lineno, MEDIUM,
+                    f"{place} calls `{name}` with no timeout: a stalled server can hang "
+                    "this request indefinitely",
+                    "pass timeout= so a slow server cannot block the caller")
             if is_http_call(name, aliases):
                 for keyword in node.keywords:
                     if keyword.arg == "verify" and isinstance(keyword.value, ast.Constant) \
                             and keyword.value.value is False:
-                        hit(node.lineno, HIGH, "TLS verification is disabled for this request",
+                        hit(node.lineno, HIGH,
+                            f"{place} calls `{name}` with `verify=False`: TLS certificates "
+                            "are not checked, so traffic can be intercepted or spoofed",
                             "remove verify=False and trust the system store")
         if isinstance(node, ast.Assert) and not is_test_path(path):
-            hit(node.lineno, LOW, "`assert` disappears under `python -O`",
+            hit(node.lineno, LOW,
+                f"{_place(node, parents)} uses `assert`: the check is stripped under "
+                "`python -O`, so this runtime guard silently disappears",
                 "raise a real exception for a runtime check")
     return found
 
@@ -1174,6 +1304,7 @@ def more_python_findings(tree, path: str, changed: set[int]) -> list[tuple[str, 
             for item in node.items:
                 if isinstance(item.context_expr, ast.Call):
                     managed.add(id(item.context_expr))
+    parents = _parent_map(tree)
 
     for node in ast.walk(tree):
         # statements that can never run
@@ -1186,13 +1317,18 @@ def more_python_findings(tree, path: str, changed: set[int]) -> list[tuple[str, 
             for index, statement in enumerate(block):
                 if isinstance(statement, (ast.Return, ast.Raise)) and index + 1 < len(block):
                     hit(block[index + 1].lineno, MEDIUM,
-                        "unreachable statement after a return or raise", "delete it or move it")
+                        f"{_place(node, parents)} has a statement after a return or raise: "
+                        "it can never run, which usually hides a logic error",
+                        "delete it or move it")
         # None comparisons
         if isinstance(node, ast.Compare) and len(node.ops) == 1 \
                 and isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
             for side in [node.left, *node.comparators]:
                 if isinstance(side, ast.Constant) and side.value is None:
-                    hit(node.lineno, LOW, "comparison against None with ==", "use `is None` / `is not None`")
+                    hit(node.lineno, LOW,
+                        f"{_place(node, parents)} compares against None with `==`/`!=`: "
+                        "a custom `__eq__` can change the result; use `is None` / `is not None`",
+                        "use `is None` / `is not None`")
         # files opened without a context manager
         if isinstance(node, ast.Call):
             try:
@@ -1200,10 +1336,13 @@ def more_python_findings(tree, path: str, changed: set[int]) -> list[tuple[str, 
             except Exception:  # noqa: BLE001 - best effort
                 name = ""
             if name == "open" and id(node) not in managed:
-                hit(node.lineno, MEDIUM, "file opened without a `with` block",
+                hit(node.lineno, MEDIUM,
+                    f"{_place(node, parents)} calls `open()` without a `with` block: the "
+                    "handle may stay open on an error and leak a file descriptor",
                     "use `with open(...) as handle` so it always closes")
         # blocking sleep inside a coroutine
         if isinstance(node, ast.AsyncFunctionDef):
+            fname = _function_name(node, parents)
             for inner in ast.walk(node):
                 if isinstance(inner, ast.Call):
                     try:
@@ -1211,14 +1350,19 @@ def more_python_findings(tree, path: str, changed: set[int]) -> list[tuple[str, 
                     except Exception:  # noqa: BLE001 - best effort
                         name = ""
                     if name in ("time.sleep", "sleep"):
-                        hit(inner.lineno, HIGH, "blocking `sleep` inside an async function",
+                        hit(inner.lineno, HIGH,
+                            f"`{fname}` calls `{name}` inside an async function: it blocks "
+                            "the event loop, so every other task stalls until it returns",
                             "await asyncio.sleep(...) instead")
         # arguments that shadow builtins
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fname = _function_name(node, parents)
             for argument in [*node.args.args, *node.args.kwonlyargs]:
                 if argument.arg in {"id", "list", "dict", "str", "int", "type", "input", "format"}:
-                    hit(node.lineno, LOW, f"argument `{argument.arg}` shadows a builtin",
-                        "rename it")
+                    hit(node.lineno, LOW,
+                        f"`{fname}` has an argument `{argument.arg}` that shadows the "
+                        "builtin: code inside calling the builtin fails or recurses",
+                        "rename the argument")
     return found
 
 
@@ -1286,7 +1430,9 @@ def review_code(report: Report) -> None:
             for offset, line in enumerate(text.splitlines(), start=1):
                 if offset in changed[path] and re.search(r"JSON\.parse\(", line) \
                         and not re.search(r"try|catch|safe", line):
-                    findings.append((LOW, path, f"{offset}: JSON.parse without a guard",
+                    findings.append((LOW, path,
+                                     f"{offset}: JSON.parse without a guard: malformed input "
+                                     "throws and crashes the caller",
                                      "wrap it or validate the payload first"))
         budget = {BLOCK: 99, HIGH: 99, MEDIUM: 5, LOW: 3}
         seen: set[str] = set()
@@ -2874,7 +3020,8 @@ def render(report: Report) -> str:
         out.append("| severity | where | problem | fix |")
         out.append("|---|---|---|---|")
         for f in sorted(report.findings, key=lambda f: ORDER[f.severity]):
-            out.append(f"| {f.severity} | `{f.where}` | {f.problem} | {f.fix} |")
+            out.append(f"| {f.severity} | `{_table_cell(f.where)}` | "
+                       f"{_table_cell(f.problem)} | {_table_cell(f.fix)} |")
     else:
         out.append("")
         out.append("No findings: no blocking problem, no test gap, no leftover debug output, no credential in the diff.")

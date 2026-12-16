@@ -6,6 +6,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.11] - 2026-12-16
+
+### Changed
+
+- Deterministic findings now explain context and impact like model findings,
+  naming the enclosing function and the caught exception or call where known, so
+  a check row says why the problem matters instead of only what matched.
+- Finding table cells escape pipes and newlines so a finding containing `|` stays
+  valid markdown and parses back correctly when a previous report is read.
+
+Severity and verdict logic are unchanged.
+
 ## [0.1.10] - 2026-12-16
 
 ### Fixed
