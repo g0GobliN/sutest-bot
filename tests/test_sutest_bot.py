@@ -1903,6 +1903,109 @@ class Providers(unittest.TestCase):
             _, _, error = prcheck.model_chat("s", "u", 4, self.config(model=""))
         self.assertIn("no model configured", error)
 
+    def test_reasoning_only_content_is_an_error_not_the_answer(self):
+        self.isolated()
+        body = {
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "reasoning_content": '{"summary": "made up", "findings": []}',
+                },
+                "finish_reason": "length",
+            }],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 2400},
+        }
+        with mock.patch.dict(os.environ, {"SUTEST_TEST_KEY": "k"}), \
+                mock.patch.object(prcheck.urllib.request, "urlopen",
+                                  return_value=FakeResponse(json.dumps(body).encode())):
+            text, usage, error = prcheck.model_chat("s", "u", 2400, self.config())
+        self.assertEqual(text, "")
+        self.assertEqual(usage, (100, 2400))
+        self.assertIn("finish_reason=length", error)
+        self.assertIn("2400", error)
+        self.assertIn("no answer text", error)
+        self.assertNotIn("made up", error)
+
+    def test_a_review_does_not_parse_reasoning_content_as_json(self):
+        self.isolated()
+        body = {
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "reasoning_content": '{"summary": "made up", "findings": []}',
+                },
+                "finish_reason": "length",
+            }],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 2400},
+        }
+        provider = self.config(name="OpenCode Go",
+                               base_url="https://opencode.ai/zen/go/v1",
+                               model="deepseek-v4.1-flash")
+        with mock.patch.dict(os.environ, {"SUTEST_TEST_KEY": "k"}), \
+                mock.patch.object(prcheck, "load_config", return_value=provider), \
+                mock.patch.object(prcheck.urllib.request, "urlopen",
+                                  return_value=FakeResponse(json.dumps(body).encode())):
+            summary, findings, resolved, note = prcheck.model_review(
+                "diff --git a/a.py b/a.py\n+print(1)\n",
+                {"number": 1, "title": "t", "body": "b"})
+        self.assertEqual((summary, findings, resolved), ("", [], []))
+        self.assertIn("model review unavailable", note)
+        self.assertIn("finish_reason=length", note)
+
+    def test_content_is_the_answer_when_reasoning_is_also_present(self):
+        self.isolated()
+        body = {
+            "choices": [{
+                "message": {"content": '{"ok": true}',
+                            "reasoning_content": "thinking about the answer"},
+                "finish_reason": "stop",
+            }],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 7},
+        }
+        with mock.patch.dict(os.environ, {"SUTEST_TEST_KEY": "k"}), \
+                mock.patch.object(prcheck.urllib.request, "urlopen",
+                                  return_value=FakeResponse(json.dumps(body).encode())):
+            text, usage, error = prcheck.model_chat("s", "u", 100, self.config())
+        self.assertEqual((text, usage, error), ('{"ok": true}', (5, 7), ""))
+
+    def test_opencode_go_turns_reasoning_off_and_review_allows_8000_tokens(self):
+        self.isolated()
+        body = {
+            "choices": [{
+                "message": {"content": '{"summary": "looks fine", "findings": []}'},
+                "finish_reason": "stop",
+            }],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 20},
+        }
+        provider = self.config(name="OpenCode Go",
+                               base_url="https://opencode.ai/zen/go/v1",
+                               model="deepseek-v4.1-flash")
+        with mock.patch.dict(os.environ, {"SUTEST_TEST_KEY": "k"}), \
+                mock.patch.object(prcheck, "load_config", return_value=provider), \
+                mock.patch.object(prcheck.urllib.request, "urlopen",
+                                  return_value=FakeResponse(json.dumps(body).encode())) as call:
+            summary, findings, resolved, note = prcheck.model_review(
+                "diff --git a/a.py b/a.py\n+print(1)\n",
+                {"number": 1, "title": "t", "body": "b"})
+        self.assertEqual((summary, findings, resolved, note), ("looks fine", [], [], ""))
+        payload = json.loads(call.call_args.args[0].data)
+        self.assertEqual(payload["max_tokens"], 8000)
+        self.assertEqual(payload["reasoning_effort"], "off")
+
+    def test_provider_params_still_override_the_reasoning_default(self):
+        self.isolated()
+        body = {"choices": [{"message": {"content": "ok"}}]}
+        provider = self.config(name="OpenCode Go",
+                               base_url="https://opencode.ai/zen/go/v1",
+                               model="deepseek-v4.1-flash",
+                               params={"reasoning_effort": "low"})
+        with mock.patch.dict(os.environ, {"SUTEST_TEST_KEY": "k"}), \
+                mock.patch.object(prcheck.urllib.request, "urlopen",
+                                  return_value=FakeResponse(json.dumps(body).encode())) as call:
+            prcheck.model_chat("s", "u", 4, provider)
+        payload = json.loads(call.call_args.args[0].data)
+        self.assertEqual(payload["reasoning_effort"], "low")
+
 
 class ConfigFiles(unittest.TestCase):
     def isolated(self):

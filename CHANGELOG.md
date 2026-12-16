@@ -6,6 +6,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-16
+
+### Fixed
+
+- OpenCode Zen/Go requests send `reasoning_effort: "off"` by default so
+  reasoning models (such as `deepseek-v4.1-flash`) return the actual answer
+  instead of spending the whole token budget on internal reasoning and
+  returning empty content.
+- Empty model content is no longer substituted with `reasoning_content`; a
+  cut-off reply now reports the finish reason and token count clearly instead
+  of failing as "the reply was not JSON".
+- Review and issue-triage completion budgets raised (review 2400 -> 8000,
+  triage 1200 -> 4000).
+
 ## [0.1.8] - 2026-12-16
 
 ### Fixed

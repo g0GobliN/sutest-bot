@@ -1567,6 +1567,13 @@ def model_chat(system: str, user: str, max_tokens: int = 2000,
             # Preserve the legacy request's reasoning setting; other providers
             # may reject an unknown parameter.
             payload.setdefault("reasoning_effort", "off")
+        elif "opencode.ai/zen" in base.lower():
+            # Reasoning models behind the OpenCode Zen/Go gateway can spend the
+            # whole max_tokens budget on reasoning_content and return an empty
+            # content string with finish_reason=length. The gateway accepts
+            # reasoning_effort off, which puts the answer in content; a value
+            # in the provider's params still overrides this below.
+            payload.setdefault("reasoning_effort", "off")
     payload.update({str(k): v for k, v in (provider.get("params") or {}).items()})
     request = urllib.request.Request(provider_endpoint(provider),
                                      data=json.dumps(payload).encode(), headers=headers)
@@ -1584,12 +1591,30 @@ def model_chat(system: str, user: str, max_tokens: int = 2000,
                   int(usage.get("output_tokens") or 0))
     else:
         try:
-            message = body["choices"][0]["message"]
+            choice = body["choices"][0]
+            message = choice["message"]
         except (KeyError, IndexError, TypeError):
             return "", (0, 0), f"{provider.get('name')}: the reply carried no message"
-        text = str(message.get("content") or message.get("reasoning_content") or "")
+        # Only content is the answer. reasoning_content is the model's private
+        # scratchpad: handing it back as the answer fed prose to callers that
+        # expect JSON and hid a truncated reply behind a parse error.
+        text = str(message.get("content") or "")
+        finish = str(choice.get("finish_reason") or "")
+        reasoning = str(message.get("reasoning_content") or "")
         tokens = (int(usage.get("prompt_tokens") or 0),
                   int(usage.get("completion_tokens") or 0))
+        if not text.strip():
+            if finish == "length":
+                detail = "finish_reason=length"
+                if reasoning:
+                    detail += ", reasoning spent the token budget"
+                return "", tokens, (f"{provider.get('name')}: the reply was cut off "
+                                    f"({detail}) at {tokens[1]} completion tokens with "
+                                    f"no answer text")
+            if reasoning:
+                return "", tokens, (f"{provider.get('name')}: the reply had no answer "
+                                    f"text (finish_reason={finish or 'unknown'}, "
+                                    f"{tokens[1]} completion tokens, reasoning only)")
     if not text.strip():
         return "", tokens, f"{provider.get('name')}: the reply was empty"
     return text, tokens, ""
@@ -2272,7 +2297,7 @@ def model_review(diff_text: str, pr: dict,
     answers the review before it instead of starting from nothing.
     """
     system, user = model_prompt(pr, previous, ci, comments, increment, diff_text, context)
-    answer, usage, error = model_chat(system, user, 2400)
+    answer, usage, error = model_chat(system, user, 8000)
     if error:
         return "", [], [], f"model review unavailable: {error}"
     globals()["_MODEL_USAGE"] = usage
@@ -3880,7 +3905,7 @@ def issue_triage(issue: dict, context: str) -> tuple[list[str], str, str, str]:
     )
     user = (f"Issue #{issue.get('number')}: {title}\n\n{body}\n\n"
         f"Recent comments:\n{tail or '(none)'}\n\nRepository context:\n{context}")
-    answer, _, error = model_chat(system, user, 1200)
+    answer, _, error = model_chat(system, user, 4000)
     if error:
         label, reason = rule_triage(issue)
         # The provider detail is an operator line on stderr; neither the note
