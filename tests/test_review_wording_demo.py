@@ -10,4 +10,4 @@ def parse_optional_number(text):
     try:
         return int(text)
     except ValueError:
-        pass
+        return None
