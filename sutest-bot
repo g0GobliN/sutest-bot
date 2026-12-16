@@ -923,8 +923,13 @@ def stored_verdict(body: str) -> str:
     # The opening line carries the verdict, and the dash between the two words is
     # an em dash in one shape and a plain hyphen in another; matching the exact
     # string made an older PASS report read as NEEDS_REVISION.
-    head = body.lstrip().split("\n", 1)[0].replace("\u2014", "-")
-    head = re.sub(r"\s+", " ", head)
+    head = body.lstrip().split("\n", 1)[0].replace("\u2014", "-").replace("\u2013", "-")
+    head = re.sub(r"\s+", " ", head).strip()
+    heading = re.match(r"^##\s*SUTEST-BOT\s*-\s*(blocked|needs revision|passed)$",
+                       head, re.I)
+    if heading:
+        return {"blocked": "BLOCK", "needs revision": "NEEDS_REVISION",
+                "passed": "PASS"}[heading.group(1).lower()]
     if head.startswith(("**SUTEST-BOT - PASS**", "**BOT-REVIEW - PASS**")):
         return "PASS"
     if head.startswith(("**SUTEST-BOT**", "**BOT-REVIEW**")) and "all good to go" in body:
@@ -1984,7 +1989,8 @@ def _own_artifact(body: str) -> bool:
     """
     head = body.lstrip()
     return (
-        head.startswith(("**SUTEST-BOT", "**BOT-REVIEW", "⏳ **sutest-bot**",
+        head.startswith(("**SUTEST-BOT", "## SUTEST-BOT", "**BOT-REVIEW",
+                         "⏳ **sutest-bot**",
                          "⏳ **sutra-review**", "<!-- sutest-bot", "<!-- sutra-review"))
         or (any(head.startswith(f"{severity} — ") for severity in OWN_INLINE_HEADS)
             and "\n\n→ " in body)
@@ -2988,13 +2994,10 @@ def render(report: Report) -> str:
             f"the worst are listed above")
     if report.verdict() == "PASS":
         return render_pass(report)
-    out = [f"**SUTEST-BOT** · #{pr.get('number')} {pr.get('title')}", ""]
-    out.append(
-        f"`{pr.get('baseRefName')}` ← `{pr.get('headRefName')}` · "
-        f"{pr.get('additions')}+ / {pr.get('deletions')}− in {pr.get('changedFiles')} file(s) · "
-        f"verdict **{report.verdict()}**"
-    )
-    out.append("")
+    verdict_word = {"BLOCK": "Blocked", "NEEDS_REVISION": "Needs revision"}.get(
+        report.verdict(), "Needs revision")
+    out = [f"## SUTEST-BOT — {verdict_word}", ""]
+
     if report.model_error:
         out += [_checks_only_callout(report), ""]
 
@@ -3003,30 +3006,42 @@ def render(report: Report) -> str:
     passing = [c for c in report.checks if c.get("bucket") == "pass"]
     skipped = [c for c in report.checks if c.get("bucket") == "skipping"]
     pending = [c for c in report.checks if c.get("bucket") == "pending"]
+
+    severity_counts = []
+    for word in (BLOCK, HIGH, MEDIUM, LOW):
+        count = len([f for f in report.findings if str(f.severity).lower() == word])
+        if count:
+            severity_counts.append(f"{count} {word}")
+    counts = f"**{' · '.join(severity_counts)}**" if severity_counts else "no findings"
+
     if report.checks:
-        status = f"**CI** — {len(passing)} passing, {len(fails)} failing, {len(skipped)} skipped"
+        ci = (f"**CI {len(passing)} passing, {len(fails)} failing, "
+              f"{len(skipped)} skipped")
         if cancelled:
-            status += f", {len(cancelled)} cancelled"
+            ci += f", {len(cancelled)} cancelled"
         if pending:
-            status += f", {len(pending)} running"
-        out.append(status)
-        for c in fails:
-            out.append(f"❌ {c.get('name')} — {c.get('state')} ({c.get('link') or 'no link'})")
-        for c in cancelled:
-            out.append(f"⚪ {c.get('name')} — cancelled, not a failure ({c.get('link') or 'no link'})")
-        for c in skipped:
-            out.append(f"⏭ {c.get('name')} — skipped")
+            ci += f", {len(pending)} running"
+        ci += "**"
     else:
-        out.append("**CI** — no checks reported")
+        ci = "**CI no checks reported**"
+
+    changed = int(pr.get("changedFiles") or 0)
+    files = f"{changed} file changed" if changed == 1 else f"{changed} files changed"
+    summary = [counts, ci, files]
+    additions, deletions = pr.get("additions"), pr.get("deletions")
+    if additions is not None and deletions is not None:
+        summary.append(f"+{additions}/−{deletions}")
+    out.append(" · ".join(summary))
+    for c in fails:
+        out.append(f"❌ {c.get('name')} — {c.get('state')} ({c.get('link') or 'no link'})")
 
     code_note = next((n for n in report.notes if n.startswith("code review:")), "")
+    code_detail = ""
     if code_note:
-        detail = code_note.split(":", 1)[1].strip()
+        code_detail = code_note.split(":", 1)[1].strip()
         count = len(report.findings)
-        if count and detail.endswith("source file(s)"):
-            detail += f", {count} finding(s)"
-        out.append("")
-        out.append(f"**Code review** — {detail}")
+        if count and code_detail.endswith("source file(s)"):
+            code_detail += f", {count} finding(s)"
 
     if report.findings:
         out.append("")
@@ -3072,14 +3087,20 @@ def render(report: Report) -> str:
         if hidden:
             out.append(f"- {hidden} finding(s) still present, listed above")
 
+    blocks: list[str] = []
+    check_bullets = []
+    for c in cancelled:
+        check_bullets.append(
+            f"- ⚪ {c.get('name')} — cancelled, not a failure ({c.get('link') or 'no link'})")
+    for c in skipped:
+        check_bullets.append(f"- ⏭ {c.get('name')} — skipped")
+    if check_bullets:
+        blocks.append("\n".join(check_bullets))
     logs = failed_log_excerpt(report)
     if logs:
-        out.append("")
-        out.append("**Failed logs (excerpt)**")
-        out.append("```")
-        out.extend(logs[:20])
-        out.append("```")
-
+        blocks.append("\n".join(["**Failed logs (excerpt)**", "```", *logs[:20], "```"]))
+    if code_detail:
+        blocks.append(f"- **Code review** — {code_detail}")
     notes = [n for n in report.notes if not n.startswith("code review:")]
     # Only a report with a pull request can answer which lines are added; a report
     # rendered without one (an offline dry run) has no diff to compare against.
@@ -3087,10 +3108,19 @@ def render(report: Report) -> str:
     if thread_note:
         notes.insert(0, thread_note)
     if notes:
+        blocks.append("\n".join(f"- {note}" for note in notes))
+    if blocks:
         out.append("")
-        out.append("**Notes**")
-        for note in notes:
-            out.append(f"- {note}")
+        out.append("<details>")
+        out.append("<summary>Checks and notes</summary>")
+        out.append("")
+        out.append("\n\n".join(blocks))
+        out.append("</details>")
+
+    head = str(pr.get("headRefOid") or "")[:7]
+    if head:
+        out.append("")
+        out.append(f"<sub>Reviewed commit `{head}` · push a new commit to re-review</sub>")
     return "\n".join(out)
 
 

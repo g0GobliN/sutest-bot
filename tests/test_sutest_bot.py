@@ -59,6 +59,101 @@ class StoredVerdict(unittest.TestCase):
         self.assertEqual(prcheck.stored_verdict(prcheck.render(r)), "NEEDS_REVISION")
 
 
+class StoredHeadingVerdicts(unittest.TestCase):
+    def test_new_headings_are_recognised(self):
+        self.assertEqual(
+            prcheck.stored_verdict("## SUTEST-BOT — Needs revision\n\nbody"), "NEEDS_REVISION")
+        self.assertEqual(
+            prcheck.stored_verdict("## SUTEST-BOT — Blocked\n\nbody"), "BLOCK")
+        self.assertEqual(
+            prcheck.stored_verdict("## SUTEST-BOT — Passed\n\nbody"), "PASS")
+
+    def test_old_shapes_still_read(self):
+        self.assertEqual(
+            prcheck.stored_verdict("**SUTEST-BOT** · #7 x\n\nverdict **BLOCK**"), "BLOCK")
+        self.assertEqual(
+            prcheck.stored_verdict("**SUTEST-BOT — PASS**\nbody"), "PASS")
+
+
+class FindingsLayout(unittest.TestCase):
+    def test_heading_counts_ci_files_and_diff_lead_the_report(self):
+        r = report(number=7, title="fix: x", changedFiles=3, baseRefName="main",
+                   headRefName="fix/x", additions=12, deletions=0,
+                   headRefOid="0a3cf42abcdef",
+                   checks=[{"bucket": "pass"}, {"bucket": "pass"},
+                           {"name": "unit", "bucket": "fail", "state": "failure",
+                            "link": "https://example.test/run/1"}],
+                   findings=[prcheck.Finding(sev, f"a.py:{i}", "p", "f")
+                             for i, sev in enumerate(("low", "medium", "high", "high"), 1)])
+        with mock.patch.object(prcheck, "changed_lines",
+                               return_value={"a.py": {1, 2, 3, 4}}):
+            body = prcheck.render(r)
+        lines = body.splitlines()
+        self.assertEqual(lines[0], "## SUTEST-BOT — Needs revision")
+        self.assertEqual(lines[1], "")
+        self.assertEqual(
+            lines[2],
+            "**2 high · 1 medium · 1 low** · **CI 2 passing, 1 failing, 0 skipped** · "
+            "3 files changed · +12/−0")
+        self.assertEqual(lines[3],
+                         "❌ unit — failure (https://example.test/run/1)")
+        self.assertIn("| 🔴 **high** | `a.py:4` | p | f |", body)
+        self.assertIn("| 🟡 **medium** | `a.py:2` | p | f |", body)
+        self.assertIn("| 🔵 **low** | `a.py:1` | p | f |", body)
+        self.assertEqual(body.count("<details>"), 0)
+        self.assertTrue(body.rstrip().endswith(
+            "<sub>Reviewed commit `0a3cf42` · push a new commit to re-review</sub>"))
+
+    def test_block_heading_and_no_checks_line(self):
+        r = report(number=7, changedFiles=1, baseRefName="main",
+                   headRefName="fix/x",
+                   findings=[prcheck.Finding("blocker", "a.py:1", "p", "f")])
+        body = prcheck.render(r)
+        self.assertTrue(body.startswith("## SUTEST-BOT — Blocked\n\n"))
+        self.assertIn("**1 blocker** · **CI no checks reported** · 1 file changed", body)
+        self.assertNotIn("reviewed commit", body.lower())
+        self.assertNotIn("<sub>", body)
+
+    def test_previous_round_stays_visible_and_noise_moves_into_details(self):
+        r = report(number=7, title="fix: x", changedFiles=1, baseRefName="main",
+                   headRefName="fix/x", additions=1, deletions=1,
+                   headRefOid="abcdef123",
+                   checks=[{"name": "build", "bucket": "cancel", "state": "cancelled",
+                            "link": "https://example.test/run/2"},
+                           {"name": "docs", "bucket": "skipping", "state": "skipped"}],
+                   findings=[prcheck.Finding("high", "a.py:1", "p", "f")])
+        r.carried = [{"where": "a.py:1", "problem": "old", "fix": "f",
+                      "status": "fixed", "reason": "done"}]
+        r.notes = ["code review: 2 source file(s)", "other reviewers: fine"]
+        with mock.patch.object(prcheck, "failed_log_excerpt",
+                               return_value=["Traceback: boom"]), \
+                mock.patch.object(prcheck, "changed_lines", return_value={"a.py": {1}}):
+            body = prcheck.render(r)
+        table = body.index("| severity | where | problem | fix |")
+        prev = body.index("**Previous round** —")
+        details = body.index("<details>")
+        self.assertLess(table, prev)
+        self.assertLess(prev, details)
+        self.assertIn("<summary>Checks and notes</summary>", body)
+        self.assertIn("- ⚪ build — cancelled, not a failure (https://example.test/run/2)", body)
+        self.assertIn("- ⏭ docs — skipped", body)
+        self.assertIn("Traceback: boom", body)
+        self.assertIn("- **Code review** — 2 source file(s), 1 finding(s)", body)
+        self.assertIn("- other reviewers: fine", body)
+        inside = body[details:body.index("</details>")]
+        self.assertNotIn("| severity |", inside)
+        self.assertIn("<sub>Reviewed commit `abcdef1`", body[body.index("</details>"):])
+
+    def test_details_are_omitted_when_there_is_nothing_to_say(self):
+        r = report(number=7, changedFiles=1, baseRefName="main",
+                   headRefName="fix/x",
+                   checks=[{"name": "unit", "bucket": "pass", "state": "success"}],
+                   findings=[prcheck.Finding("medium", "a.py:1", "p", "f")])
+        body = prcheck.render(r)
+        self.assertNotIn("<details>", body)
+        self.assertNotIn("Checks and notes", body)
+
+
 class StoredPassShapes(unittest.TestCase):
     def test_a_hyphen_dash_still_reads_as_a_pass(self):
         self.assertEqual(prcheck.stored_verdict("**BOT-REVIEW - PASS**\n\nbody"),
@@ -178,6 +273,7 @@ class NoDefect(unittest.TestCase):
 class OwnArtifacts(unittest.TestCase):
     def test_own_output_is_not_a_third_party_comment(self):
         for body in ("**SUTEST-BOT** · #1 x", "**BOT-REVIEW** · #1 x",
+                     "## SUTEST-BOT — Needs revision\n\nbody",
                      "⏳ **sutra-review** is reviewing…",
                      "**BOT-REVIEW — PASS**\n\nall good\n\n<!-- sutra-review sha=abc -->",
                      "**high** — the parser skips a check\n\n→ add the check",
