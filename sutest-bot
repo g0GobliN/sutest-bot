@@ -927,7 +927,7 @@ def stored_verdict(body: str) -> str:
     head = body.lstrip().split("\n", 1)[0].replace("\u2014", "-").replace("\u2013", "-")
     head = re.sub(r"\s+", " ", head).strip()
     heading = re.match(
-        r"^##\s*SUTEST-BOT\s*-\s*(blocked|needs revision|passed)(?:\s*-\s*.*)?$",
+        r"^(?:##\s*)?SUTEST-BOT\s*-\s*(blocked|needs revision|passed)(?:\s*-\s*.*)?$",
         head, re.I)
     if heading:
         return {"blocked": "BLOCK", "needs revision": "NEEDS_REVISION",
@@ -1991,8 +1991,8 @@ def _own_artifact(body: str) -> bool:
     """
     head = body.lstrip()
     return (
-        head.startswith(("**SUTEST-BOT", "## SUTEST-BOT", "**BOT-REVIEW",
-                         "⏳ **sutest-bot**",
+        head.startswith(("**SUTEST-BOT", "## SUTEST-BOT", "SUTEST-BOT —",
+                         "**BOT-REVIEW", "⏳ **sutest-bot**",
                          "⏳ **sutra-review**", "<!-- sutest-bot", "<!-- sutra-review"))
         or (any(head.startswith(f"{severity} — ") for severity in OWN_INLINE_HEADS)
             and "\n\n→ " in body)
@@ -2859,7 +2859,7 @@ def _pass_line(report: Report, fails: int, pending: int, cancelled: int) -> str:
 
 
 def render_pass(report: Report) -> str:
-    """A passing review: one short line, the low findings, and collapsed details."""
+    """A passing review: plain lines, the low findings, and no collapsed markup."""
     if report.model_error:
         return _checks_only_body(report)
     pr = report.pr
@@ -2873,7 +2873,7 @@ def render_pass(report: Report) -> str:
     skipped = len(skipped_list)
     pending = len(pending_list)
     line = _pass_line(report, fails, pending, cancelled)
-    out = [f"## SUTEST-BOT — Passed — {line}"]
+    out = [f"SUTEST-BOT — Passed — {line}"]
 
     lows = dedupe_findings([f for f in report.findings if f.severity == LOW])
     if lows:
@@ -2884,32 +2884,39 @@ def render_pass(report: Report) -> str:
             out.append(f"| {severity_cell(f.severity)} | `{_table_cell(f.where)}` | "
                        f"{_table_cell(f.problem)} | {_table_cell(f.fix)} |")
 
-    blocks: list[str] = []
     if report.checks:
-        ci = f"- CI: {passing} passing, {fails} failing, {skipped} skipped"
+        ci = f"CI {passing} passing, {fails} failing, {skipped} skipped"
         if cancelled:
             ci += f", {cancelled} cancelled"
         if pending:
             ci += f", {pending} running"
-        blocks.append(ci)
     else:
-        blocks.append("- CI: no checks reported")
-    check_bullets = []
+        ci = "no checks reported"
+    changed = int(pr.get("changedFiles") or 0)
+    files = f"{changed} changed source {'file' if changed == 1 else 'files'}"
+    out.append("")
+    out.append(f"Checks and notes: {ci} · {files}.")
+
+    blocks: list[str] = []
+    check_lines = []
     for c in fails_list:
-        check_bullets.append(
-            f"- Failed: {c.get('name') or 'check'} — {c.get('state')} "
+        check_lines.append(
+            f"Failed check: {c.get('name') or 'check'} — {c.get('state')} "
             f"({c.get('link') or 'no link'})")
     for c in cancelled_list:
-        check_bullets.append(
-            f"- Cancelled: {c.get('name') or 'check'} "
+        check_lines.append(
+            f"Cancelled check: {c.get('name') or 'check'} "
             f"({c.get('link') or 'no link'})")
+    for c in pending_list:
+        check_lines.append(
+            f"Pending check: {c.get('name') or 'check'} — {c.get('state')}")
     for c in skipped_list:
-        check_bullets.append(f"- Skipped: {c.get('name') or 'check'}")
-    if check_bullets:
-        blocks.append("\n".join(check_bullets))
+        check_lines.append(f"Skipped check: {c.get('name') or 'check'}")
+    if check_lines:
+        blocks.append("\n".join(check_lines))
     logs = failed_log_excerpt(report)
     if logs:
-        blocks.append("\n".join(["**Failed logs (excerpt)**", "```", *logs[:20], "```"]))
+        blocks.append("\n".join(["Failed logs (excerpt):", "```", *logs[:20], "```"]))
     notes = [n.strip() for n in report.notes if n and n.strip()]
     if notes:
         rendered = []
@@ -2919,17 +2926,14 @@ def render_pass(report: Report) -> str:
                 text += "."
             rendered.append(f"- {text}")
         blocks.append("\n".join(rendered))
-    out.append("")
-    out.append("<details>")
-    out.append("<summary>Checks and notes</summary>")
-    out.append("")
-    out.append("\n\n".join(blocks))
-    out.append("</details>")
+    if blocks:
+        out.append("")
+        out.append("\n\n".join(blocks))
 
     head = str(pr.get("headRefOid") or "")[:7]
     if head:
         out.append("")
-        out.append(f"<sub>Reviewed commit `{head}` · push a new commit to re-review</sub>")
+        out.append(f"Reviewed commit `{head}` · push a new commit to re-review")
     return "\n".join(out)
 
 
